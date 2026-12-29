@@ -198,6 +198,7 @@ object AgentRunner {
         runSeq.incrementAndGet()
         cancelled.set(true)
         SayHandCore.nativeCancelAgentStep()
+        PointerOverlay.active?.hideLater(250L)
         workerThread?.interrupt()
         if (status.state == STATE_RUNNING) {
             updateStatus(
@@ -381,6 +382,7 @@ object AgentRunner {
             when (action) {
                 "done" -> {
                     val summary = dec.optString("summary", "").ifBlank { "已完成" }
+                    PointerOverlay.active?.hideLater()
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, "✓ $summary")
                     updateStatus(
                         Status(
@@ -397,6 +399,7 @@ object AgentRunner {
                 }
                 "fail" -> {
                     val failReason = reason.ifBlank { "模型判断无法继续" }
+                    PointerOverlay.active?.hideLater()
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, failReason, isError = true)
                     updateStatus(
                         Status(
@@ -416,6 +419,10 @@ object AgentRunner {
                     val desc = "点击 ($x, $y)"
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    animatePointerSync { done ->
+                        val p = PointerOverlay.active
+                        if (p == null) done() else p.tapAt(x.toFloat(), y.toFloat(), done)
+                    }
                     val ok = execGestureSync { cb -> a11y.tap(x.toFloat(), y.toFloat(), cb) }
                     val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
                         if (reason.isNotBlank()) " · $reason" else ""
@@ -428,6 +435,10 @@ object AgentRunner {
                     val desc = "长按 ($x, $y)"
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    animatePointerSync { done ->
+                        val p = PointerOverlay.active
+                        if (p == null) done() else p.longPressAt(x.toFloat(), y.toFloat(), dur, done)
+                    }
                     val ok = execGestureSync { cb -> a11y.longPress(x.toFloat(), y.toFloat(), dur, cb) }
                     history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
                 }
@@ -440,6 +451,10 @@ object AgentRunner {
                     val desc = "滑动 ($x1,$y1→$x2,$y2)"
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    animatePointerSync { done ->
+                        val p = PointerOverlay.active
+                        if (p == null) done() else p.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, done)
+                    }
                     val ok = execGestureSync { cb ->
                         a11y.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, cb)
                     }
@@ -453,11 +468,81 @@ object AgentRunner {
                     val desc = "输入「${txt.take(16)}」"
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    if (x != null && y != null) {
+                        animatePointerSync { done ->
+                            val p = PointerOverlay.active
+                            if (p == null) done() else p.tapAt(x, y, done)
+                        }
+                    }
                     val ok = a11y.inputText(txt, x, y)
                     history.add(
                         "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
                             if (reason.isNotBlank()) " · $reason" else "",
                     )
+                }
+                "annotate" -> {
+                    val id = dec.optString("id", "mark_$step").ifBlank { "mark_$step" }
+                    val shape = dec.optString("shape", "circle")
+                    val x0 = dec.optDouble("x0", 0.0).toFloat()
+                    val y0 = dec.optDouble("y0", 0.0).toFloat()
+                    val x1 = dec.optDouble("x1", 0.0).toFloat()
+                    val y1 = dec.optDouble("y1", 0.0).toFloat()
+                    val text = dec.optString("text", "")
+                    val color = dec.optString("color", "violet")
+                    val stay = dec.optString("stay", "long")
+                    val ptsArr = dec.optJSONArray("points")
+                    val pts = mutableListOf<Pair<Float, Float>>()
+                    if (ptsArr != null) {
+                        for (i in 0 until ptsArr.length()) {
+                            val pair = ptsArr.optJSONArray(i) ?: continue
+                            if (pair.length() >= 2) {
+                                pts.add(pair.optDouble(0).toFloat() to pair.optDouble(1).toFloat())
+                            }
+                        }
+                    }
+                    val desc = when (shape) {
+                        "circle" -> "圈选目标${if (text.isNotBlank()) "「$text」" else ""}"
+                        "box" -> "框选目标${if (text.isNotBlank()) "「$text」" else ""}"
+                        "arrow" -> "箭头标注${if (text.isNotBlank()) "「$text」" else ""}"
+                        "line" -> "画线标注"
+                        else -> "屏幕文字「${text.take(16)}」"
+                    }
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val targetX = if (pts.isNotEmpty()) pts.first().first else (x0 + x1) * 0.5f
+                    val targetY = if (pts.isNotEmpty()) pts.first().second else (y0 + y1) * 0.5f
+                    animatePointerSync { done ->
+                        val p = PointerOverlay.active
+                        if (p == null) done() else p.moveTo(targetX, targetY, 0L, done)
+                    }
+                    val overlay = AnnotationOverlay.active
+                    if (overlay != null) {
+                        overlay.addMark(
+                            AnnotationOverlay.MarkSpec(
+                                id = id,
+                                shape = shape,
+                                x0 = x0,
+                                y0 = y0,
+                                x1 = x1,
+                                y1 = y1,
+                                points = pts,
+                                text = text,
+                                colorName = color,
+                                stay = stay,
+                            ),
+                        )
+                        history.add("$desc ($id) 已绘制${if (reason.isNotBlank()) " · $reason" else ""}")
+                    } else {
+                        history.add("$desc 失败（悬浮窗未运行）")
+                    }
+                }
+                "clear_annotations" -> {
+                    val id = dec.optString("id", "").ifBlank { null }
+                    AnnotationOverlay.active?.clear(id)
+                    val desc = if (id == null) "清除全部标注" else "清除标注 $id"
+                    SubtitleStore.append(SubtitleStore.Kind.STATUS, desc, replaceLastIfSameKind = true)
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    history.add(desc)
                 }
                 "press_key" -> {
                     val key = dec.optString("key", "")
@@ -527,6 +612,16 @@ object AgentRunner {
             }
         } catch (_: InterruptedException) {
             false to "已中断"
+        }
+    }
+
+    private fun animatePointerSync(trigger: (() -> Unit) -> Unit) {
+        if (PointerOverlay.active == null) return
+        val latch = CountDownLatch(1)
+        trigger { latch.countDown() }
+        try {
+            latch.await(900L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
         }
     }
 

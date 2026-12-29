@@ -45,9 +45,14 @@ class SubtitleOverlay(
     private var attached = false
     private var lastRenderedKey = ""
     private var bodyWidthPx = 0
+    private var currentStyle: SubtitleStyle.Config = SubtitleStyle.Config()
 
     private val storeListener: (List<SubtitleStore.Entry>) -> Unit = { entries ->
         render(entries)
+    }
+
+    private val styleListener: (SubtitleStyle.Config) -> Unit = { style ->
+        applyStyle(style)
     }
 
     fun show() {
@@ -96,12 +101,15 @@ class SubtitleOverlay(
 
         handleView = buildHandleView()
         bodyView = buildBodyView()
+        currentStyle = SubtitleStyle.load(context)
 
         try {
             windowManager.addView(bodyView, bodyParams)
             windowManager.addView(handleView, handleParams)
             attached = true
+            SubtitleStyle.addListener(styleListener)
             SubtitleStore.addListener(storeListener)
+            applyStyle(currentStyle)
             render(SubtitleStore.snapshot())
         } catch (t: Throwable) {
             Log.e(TAG, "subtitle overlay attach failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -110,8 +118,34 @@ class SubtitleOverlay(
     }
 
     fun hide() {
+        SubtitleStyle.removeListener(styleListener)
         SubtitleStore.removeListener(storeListener)
         detachSafe()
+    }
+
+    private fun applyStyle(style: SubtitleStyle.Config) {
+        currentStyle = style
+        if (!attached) return
+        if (::textView.isInitialized) {
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.fontSizeSp)
+            textView.setTextColor(style.textColor)
+        }
+        if (::bodyView.isInitialized) {
+            (bodyView.background as? GradientDrawable)?.apply {
+                setColor(style.bgArgb)
+                setStroke(if (style.bgOpacity <= 3) 0 else dp(1), style.borderArgb)
+            }
+        }
+        if (::handleView.isInitialized) {
+            (handleView.background as? GradientDrawable)?.apply {
+                setColor(style.handleBgArgb)
+                setStroke(dp(1), if (style.bgOpacity <= 3) Color.parseColor("#4494A3B8") else style.borderArgb)
+            }
+            val isLight = (0.299 * Color.red(style.bgBaseColor) + 0.587 * Color.green(style.bgBaseColor) + 0.114 * Color.blue(style.bgBaseColor)) > 150.0 && style.bgOpacity >= 40
+            handleView.setTextColor(if (isLight) Color.parseColor("#CC111827") else Color.parseColor("#CCF1F5F9"))
+        }
+        lastRenderedKey = ""
+        render(SubtitleStore.snapshot())
     }
 
     private fun detachSafe() {
@@ -185,7 +219,7 @@ class SubtitleOverlay(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     dragging = false
-                    (v.background as? GradientDrawable)?.setColor(Color.parseColor("#8A0B1018"))
+                    (v.background as? GradientDrawable)?.setColor(currentStyle.handleBgArgb)
                     prefs.edit()
                         .putInt(KEY_X, handleParams.x)
                         .putInt(KEY_Y, handleParams.y)
@@ -217,7 +251,7 @@ class SubtitleOverlay(
 
         scrollView = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxH = dp(MAX_BODY_HEIGHT_DP)
+                val maxH = dp(MAX_BODY_HEIGHT_DP).coerceAtLeast((currentStyle.fontSizeSp * 6.5f * context.resources.displayMetrics.density).toInt())
                 val hSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, hSpec)
             }
@@ -278,8 +312,8 @@ class SubtitleOverlay(
             sb.append(entry.text)
             val bodyColor = when {
                 entry.isError -> COLOR_BODY_ERROR
-                entry.kind == SubtitleStore.Kind.STATUS -> COLOR_BODY_STATUS
-                else -> COLOR_TEXT_BODY
+                entry.kind == SubtitleStore.Kind.STATUS -> currentStyle.textColor
+                else -> currentStyle.textColor
             }
             sb.setSpan(ForegroundColorSpan(bodyColor), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }

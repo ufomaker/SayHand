@@ -42,6 +42,8 @@ class FloatingBallService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var subtitleOverlay: SubtitleOverlay
+    private lateinit var pointerOverlay: PointerOverlay
+    private lateinit var annotationOverlay: AnnotationOverlay
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var rootView: FrameLayout
     private lateinit var ballRow: LinearLayout
@@ -137,6 +139,10 @@ class FloatingBallService : Service() {
 
         try {
             windowManager.addView(rootView, params)
+            pointerOverlay = PointerOverlay(this, windowManager)
+            pointerOverlay.show()
+            annotationOverlay = AnnotationOverlay(this, windowManager)
+            annotationOverlay.show()
             subtitleOverlay = SubtitleOverlay(this, windowManager)
             subtitleOverlay.show()
             isRunning = true
@@ -178,6 +184,12 @@ class FloatingBallService : Service() {
         handler.removeCallbacksAndMessages(null)
         if (::subtitleOverlay.isInitialized) {
             subtitleOverlay.hide()
+        }
+        if (::annotationOverlay.isInitialized) {
+            annotationOverlay.hide()
+        }
+        if (::pointerOverlay.isInitialized) {
+            pointerOverlay.hide()
         }
         if (::rootView.isInitialized && rootView.isAttachedToWindow) {
             try {
@@ -427,6 +439,14 @@ class FloatingBallService : Service() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, 0)
         }
+        val demoBtn = smallBtn("演示", COLOR_CHIP_BG, COLOR_ACCENT) {
+            setExpanded(false)
+            if (::annotationOverlay.isInitialized) annotationOverlay.runDemoCircle()
+            if (::pointerOverlay.isInitialized) pointerOverlay.runDemo()
+        }
+        val clearMarksBtn = smallBtn("清标注", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            if (::annotationOverlay.isInitialized) annotationOverlay.clear(null)
+        }
         val openAppBtn = smallBtn("主界面", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
             setExpanded(false)
             val res = KeepAliveHelper.safeStartActivity(
@@ -438,21 +458,13 @@ class FloatingBallService : Service() {
             )
             if (!res.first) showShortToast(res.second)
         }
-        val permBtn = smallBtn("权限", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
-            setExpanded(false)
-            val res = KeepAliveHelper.safeStartActivity(
-                this,
-                Intent(this, PermissionGuideActivity::class.java),
-                "权限引导页",
-            )
-            if (!res.first) showShortToast(res.second)
-        }
         val closeBtn = smallBtn("关闭球", COLOR_FAIL_BG, COLOR_FAIL) {
             userDismissed = true
             stopSelf()
         }
-        row2.addView(openAppBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
-        row2.addView(permBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+        row2.addView(demoBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        row2.addView(clearMarksBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        row2.addView(openAppBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
         row2.addView(closeBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         panel.addView(row2)
 

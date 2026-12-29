@@ -77,6 +77,36 @@ pub enum AndroidDecision {
         #[serde(default)]
         reason: String,
     },
+    Annotate {
+        #[serde(default)]
+        id: String,
+        /// "circle" | "box" | "arrow" | "line" | "text"
+        shape: String,
+        #[serde(default)]
+        x0: i32,
+        #[serde(default)]
+        y0: i32,
+        #[serde(default)]
+        x1: i32,
+        #[serde(default)]
+        y1: i32,
+        #[serde(default)]
+        points: Vec<[i32; 2]>,
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_annotate_color")]
+        color: String,
+        #[serde(default = "default_annotate_stay")]
+        stay: String,
+        #[serde(default)]
+        reason: String,
+    },
+    ClearAnnotations {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        reason: String,
+    },
     Done {
         #[serde(default)]
         summary: String,
@@ -95,6 +125,12 @@ fn default_swipe_ms() -> u64 {
 }
 fn default_wait_ms() -> u64 {
     900
+}
+fn default_annotate_color() -> String {
+    "violet".into()
+}
+fn default_annotate_stay() -> String {
+    "long".into()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,12 +212,13 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
 \n\
 规则：\n\
 1. 每步只调用一个最合适的动作工具，直接推进任务。\n\
-2. 忽略画面边缘的 SayHand 小悬浮球/停止条。\n\
-3. 如果历史动作显示某处点击未生效，请尝试换个位置、滑动或使用 press_key(back/home)。\n\
-4. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
-5. 涉及支付、转账、删除数据、发送不可撤回消息时，请停止并调用 fail 说明需要用户手动确认。\n\
-6. 如果实在无法完成或缺少权限/前置条件，调用 fail 说明原因。\n\
-7. reason/summary 均用简短中文。",
+2. 忽略画面边缘的 SayHand 小悬浮球/停止条/透明字幕条。\n\
+3. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，请调用 circle 或 annotate 工具在目标区域画圈/框选/箭头/文字标注（可先圈选，再在下一步调用 done 简短说明）。\n\
+4. 如果历史动作显示某处点击未生效，请尝试换个位置、滑动或使用 press_key(back/home)。\n\
+5. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
+6. 涉及支付、转账、删除数据、发送不可撤回消息时，请停止并调用 fail 说明需要用户手动确认。\n\
+7. 如果实在无法完成或缺少权限/前置条件，调用 fail 说明原因。\n\
+8. reason/summary/text 均用简短中文。",
         sw = sent.0,
         sh = sent.1,
         sw_m = sent.0.saturating_sub(1),
@@ -265,6 +302,61 @@ fn responses_tools() -> Value {
                     "reason": {"type": "string"}
                 },
                 "required": ["key", "reason"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "circle",
+            "description": "在屏幕上用手绘圈选出目标区域 (x0,y0) 到 (x1,y1)，用于向用户指出/教学位置",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "可选标记 ID，相同 ID 会覆盖更新"},
+                    "x0": {"type": "number", "description": "目标区域左上角 X 坐标"},
+                    "y0": {"type": "number", "description": "目标区域左上角 Y 坐标"},
+                    "x1": {"type": "number", "description": "目标区域右下角 X 坐标"},
+                    "y1": {"type": "number", "description": "目标区域右下角 Y 坐标"},
+                    "text": {"type": "string", "description": "可选：显示在圈旁的简短说明文字"},
+                    "color": {"type": "string", "enum": ["violet", "red", "orange", "yellow", "green", "blue", "pink", "white", "black", "gray"]},
+                    "stay": {"type": "string", "enum": ["short", "long", "keep"]},
+                    "reason": {"type": "string"}
+                },
+                "required": ["x0", "y0", "x1", "y1", "reason"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "annotate",
+            "description": "在屏幕上绘制标注（circle 圈选 / box 方框 / arrow 箭头 / line 连线 / text 文字标签）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "shape": {"type": "string", "enum": ["circle", "box", "arrow", "line", "text"]},
+                    "x0": {"type": "number"},
+                    "y0": {"type": "number"},
+                    "x1": {"type": "number"},
+                    "y1": {"type": "number"},
+                    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "text": {"type": "string"},
+                    "color": {"type": "string", "enum": ["violet", "red", "orange", "yellow", "green", "blue", "pink", "white", "black", "gray"]},
+                    "stay": {"type": "string", "enum": ["short", "long", "keep"]},
+                    "reason": {"type": "string"}
+                },
+                "required": ["shape", "reason"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "clear_annotations",
+            "description": "清除屏幕上已有的圈选或标注；留空 id 表示清除全部",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["reason"]
             }
         },
         {
@@ -447,6 +539,77 @@ pub fn parse_decision(
                 reason: f_str("reason"),
             })
         }
+        "circle" | "annotate" | "draw" | "label" => {
+            let shape = if kind == "circle" {
+                "circle".to_string()
+            } else if kind == "label" {
+                "text".to_string()
+            } else {
+                match f_str("shape").to_ascii_lowercase().as_str() {
+                    "circle" | "oval" | "ellipse" | "圈" => "circle".into(),
+                    "box" | "rect" | "rectangle" | "框" => "box".into(),
+                    "arrow" | "箭头" => "arrow".into(),
+                    "line" | "underline" | "线" => "line".into(),
+                    "text" | "label" | "文字" => "text".into(),
+                    _ => "circle".into(),
+                }
+            };
+            let mut pts = Vec::new();
+            if let Some(arr) = args.get("points").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(pair) = item.as_array()
+                        && pair.len() >= 2
+                        && let (Some(px), Some(py)) = (pair[0].as_f64(), pair[1].as_f64())
+                    {
+                        let (nx, ny) = map_point(px, py, sent, native);
+                        pts.push([nx, ny]);
+                    }
+                }
+            }
+            let (nx0, ny0, nx1, ny1) = if shape == "text" {
+                let x = f_num("x").or_else(|| f_num("x0")).unwrap_or(sent.0 as f64 * 0.5);
+                let y = f_num("y").or_else(|| f_num("y0")).unwrap_or(sent.1 as f64 * 0.4);
+                let (nx, ny) = map_point(x, y, sent, native);
+                (nx, ny, nx, ny)
+            } else if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (f_num("x0"), f_num("y0"), f_num("x1"), f_num("y1")) {
+                let (ax, ay) = map_point(x0, y0, sent, native);
+                let (bx, by) = map_point(x1, y1, sent, native);
+                (ax, ay, bx, by)
+            } else if pts.len() >= 2 {
+                (pts[0][0], pts[0][1], pts[pts.len() - 1][0], pts[pts.len() - 1][1])
+            } else if let (Some(cx), Some(cy)) = (f_num("x"), f_num("y")) {
+                let r = f_num("r").or_else(|| f_num("radius")).unwrap_or(36.0);
+                let (ax, ay) = map_point(cx - r, cy - r, sent, native);
+                let (bx, by) = map_point(cx + r, cy + r, sent, native);
+                (ax, ay, bx, by)
+            } else {
+                bail!("{kind} 缺少目标坐标 (x0,y0,x1,y1 或 points)");
+            };
+            let color = f_str("color").if_empty_then(default_annotate_color);
+            let stay = match f_str("stay").to_ascii_lowercase().as_str() {
+                "short" => "short",
+                "keep" => "keep",
+                _ => "long",
+            }
+            .to_string();
+            Ok(AndroidDecision::Annotate {
+                id: f_str("id"),
+                shape,
+                x0: nx0,
+                y0: ny0,
+                x1: nx1,
+                y1: ny1,
+                points: pts,
+                text: f_str("text"),
+                color,
+                stay,
+                reason: f_str("reason"),
+            })
+        }
+        "clear_annotations" | "clear_marks" | "wipe" => Ok(AndroidDecision::ClearAnnotations {
+            id: f_str("id"),
+            reason: f_str("reason"),
+        }),
         "wait" | "pause" => {
             let ms = f_num("ms").unwrap_or(900.0).round() as i64;
             Ok(AndroidDecision::Wait {
@@ -981,6 +1144,28 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(inp, AndroidDecision::InputText { .. }));
+
+        let circ = parse_decision(
+            "circle",
+            &json!({"x0": 100, "y0": 200, "x1": 300, "y1": 300, "text": "设置", "color": "red", "stay": "short", "reason": "圈出设置"}),
+            (400, 800),
+            (1200, 2400),
+        )
+        .unwrap();
+        match circ {
+            AndroidDecision::Annotate { shape, x0, y0, x1, y1, text, color, stay, .. } => {
+                assert_eq!(shape, "circle");
+                assert!((x0 - 301).abs() <= 2 && (y0 - 601).abs() <= 2);
+                assert!((x1 - 902).abs() <= 2 && (y1 - 901).abs() <= 2);
+                assert_eq!(text, "设置");
+                assert_eq!(color, "red");
+                assert_eq!(stay, "short");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let clr = parse_decision("clear_annotations", &json!({"reason": "清屏"}), (400, 800), (1200, 2400)).unwrap();
+        assert!(matches!(clr, AndroidDecision::ClearAnnotations { .. }));
     }
 
     #[test]

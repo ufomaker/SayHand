@@ -1,6 +1,28 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.7 / `versionCode=14` + Mac `feat-dock-app`）
+## 当前状态（Android `android-port` v1.0.9 / `versionCode=16` + Mac `feat-dock-app`）
+- **已完成双端 Skydive 对齐三项能力实现、Android Release/Debug APK 打包（vc16）、Mac 单测与 Release 二进制编译、Mac 设置页 440×672 渲染截图与指针波纹 PNG 目检。**
+- **待环境就绪后收尾的验证项**：
+  1. `adb devices -l` 与 `adb mdns services` 均无连接手机，未执行 `adb install -r` 装机、真机字幕自定义/指针动画/模型圈选截图验证。
+  2. Mac 登录钥匙串在当前非交互会话锁定（`User interaction is not allowed`），未执行 `WeChatMoments Local` 签名打包（`scripts/package-macos.sh`）与桌面实机重启 `SayHand.app` 联调。
+
+### 本次改动（v1.0.9, `versionCode 15 -> 16`）
+1. **Android 端（`android-port`）**：
+   - `PointerOverlay.kt`（新增）：全屏穿透 AI 手指/指针叠加层，贝塞尔曲线平滑移动、点击缩放波纹、长按脉冲环、滑动渐变拖尾、空闲自动淡出。
+   - `SubtitleStyle.kt`（新增）& `SubtitleOverlay.kt`：字体大小（10–28sp）、字体颜色、背景透明度（0–100%）、背景颜色持久化于 `SharedPreferences("sayhand_subtitle")` 并实时热更新到悬浮字幕窗（0% 透明自动去边框保留阴影）。
+   - `AnnotationOverlay.kt`（新增）：全屏穿透手绘屏幕标注（`circle` / `box` / `arrow` / `line` / `text`），带描边动画、色彩板、自动淡出与按 ID 清除。
+   - `src/android/agent_loop.rs` & `AgentRunner.kt`：新增 `circle` / `annotate` / `clear_annotations` 工具与坐标换算单测，执行动作前联动 `PointerOverlay`、标注动作联动 `AnnotationOverlay`。
+   - `SettingsActivity.kt` & `FloatingBallService.kt`：新增「悬浮字幕与屏幕标注」卡片（含实时透明预览、滑块、色板、hex 输入、恢复默认、「演示指针 & 画圈」）；悬浮球面板增加「演示」「清标注」按钮。
+   - 打包产物：`dist/SayHand-1.0.9-android-arm64-skydive-parity-release.apk`（SHA-256 `91f143ffbcf76ab3c049068257230931161eadf0123c281a1266b3ae0b0ab193`）与 `dist/SayHand-1.0.9-android-arm64-skydive-parity-debug.apk`（SHA-256 `e87231a63444f96d646a44d55b23e601aade7c6d867aee9bf77d49ffb6b9c89f`），`aapt2` 校验均为 `versionCode='16' versionName='1.0.9'`。
+2. **Mac 端（`.worktrees/mac-fix`, `feat-dock-app`）**：
+   - `src/overlay.rs`：升级指针柔和紫色光晕与点击扩散波纹（`overlay::tests::picture` 已目检 `rest.png`/`press.png`/`ripple.png`）。
+   - `src/config.rs`、`src/accounts.rs`、`src/app.rs`、`src/macos/ui_bridge.m`、`src/macos/ui_bridge.rs`：新增 `[subtitle]` 配置与 `sh_subtitle_set_style` 原生实时样式更新（含 `NSUserDefaults` 持久化与 0% 透明去边框）。
+   - `src/macos/settings_window.rs` & `assets/settings.html`：新增「字幕样式」子页（含棋盘格透明预览、滑块、色板、hex 输入、恢复默认）及「测试指针与画圈」演示入口（联动 `Overlay` 与 `annotate_window::Canvas`）；紧缩 `.rows.close` 行高确保 440×672 首页无溢出。
+   - 验证：`settings_window::tests` **5/5**、`overlay::tests` + `annotate_window::tests` + `accounts::tests::the_page_gets_everything_it_shows` **13/13**、release 编译 **0 errors**；Headless Chrome 440×672 精确渲染截图（`home` / `subtitle`）已目检无裁切。
+
+---
+
+## 历史记录（Android `android-port` v1.0.7 / `versionCode=14` + Mac `feat-dock-app`）
 - **已完成双端「透明悬浮字幕条（默认显示、听到的和模型回复滚动显示、无需点开、半透明不挡操作、左侧 `⋮⋮` 手柄可拖动且持久化位置）」代码实现、Android APK 打包（release + debug，vc14）、Mac release 二进制编译、Mac 单测与 Retina 半透明渲染截图目检。**
 - **待环境就绪后收尾的验证项**：
   1. `adb devices -l` 与 `adb mdns services` 均无连接手机（`Medium_Phone.avd` 缺少 `config.ini`），未执行 Android `adb install -r`、真机字幕条截图与真机拖动/穿透手势验证。

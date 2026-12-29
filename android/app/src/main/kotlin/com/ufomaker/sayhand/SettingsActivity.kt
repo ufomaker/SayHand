@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import androidx.core.view.ViewCompat
@@ -519,6 +520,10 @@ class SettingsActivity : Activity() {
         column.addView(audioCard)
         column.addView(spacer(14))
 
+        // ===== Section 3.5: Subtitle Overlay Style & Screen Demo (Skydive Parity) =====
+        column.addView(buildSubtitleStyleCard())
+        column.addView(spacer(14))
+
         // Primary Save Action
         val saveBtn = pillBtn("保存并应用", COLOR_ACCENT, Color.parseColor("#0B0F14")) { saveSettings() }.apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -995,6 +1000,14 @@ class SettingsActivity : Activity() {
             styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
             val badge = voiceBadgeMap[preset.id] ?: continue
             val (bText, bBg, bFg) = when (preset.id) {
+                "minicpm" -> {
+                    val dedicated = keySlotMap["minicpm_key"]
+                    when {
+                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                    }
+                }
                 "gpt_live" -> {
                     val dedicated = keySlotMap["voice_openai_key"]
                     val fallback = keySlotMap["official_openai_key"]
@@ -1030,13 +1043,21 @@ class SettingsActivity : Activity() {
         val vSlot = voiceKeySlot(selectedVoicePreset)
         if (vSlot != null) {
             val dedicated = keySlotMap[vSlot]
-            val fallbackSlot = if (vSlot == "voice_openai_key") "official_openai_key" else "official_deepseek_key"
-            val fallback = keySlotMap[fallbackSlot]
-            voiceKeyLabel.text = "${slotLabel(vSlot)}（独立 Keystore，可选）"
+            val fallbackSlot = when (vSlot) {
+                "voice_openai_key" -> "official_openai_key"
+                "voice_deepseek_key" -> "official_deepseek_key"
+                else -> null
+            }
+            val fallback = fallbackSlot?.let { keySlotMap[it] }
+            voiceKeyLabel.text = if (fallbackSlot == null) {
+                "${slotLabel(vSlot)}（独立 Keystore）"
+            } else {
+                "${slotLabel(vSlot)}（独立 Keystore，可选）"
+            }
             voiceKeyInput.isEnabled = true
             when {
                 dedicated?.has == true -> updateKeyHint(voiceKeyHint, true, dedicated.tail, dedicated.mask)
-                fallback?.has == true -> {
+                fallbackSlot != null && fallback?.has == true -> {
                     voiceKeyHint.text = "留空将自动复用${slotLabel(fallbackSlot)}（${fallback.tail}）"
                     voiceKeyHint.setTextColor(COLOR_ACCENT)
                 }
@@ -1055,15 +1076,17 @@ class SettingsActivity : Activity() {
 
     private fun updateSummaryPill() {
         val vLabel = ModelPresets.voiceShortLabel(selectedVoicePreset)
+        val vSlot = voiceKeySlot(selectedVoicePreset)
+        val vTail = vSlot?.let { keySlotMap[it] }?.takeIf { it.has && it.tail.isNotBlank() }?.tail?.let { "($it)" } ?: ""
         val isSub = selectedAuthMode == "chatgpt" || selectedModelPreset == "chatgpt_plan"
         summaryPill.text = if (isSub) {
             val stLabel = chatGptBadgeStyle().first
-            "当前：订阅 · ChatGPT（$stLabel） · $vLabel"
+            "当前：订阅 · ChatGPT（$stLabel） · $vLabel$vTail"
         } else {
             val mLabel = ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
             val st = keySlotMap[presetKeySlot(selectedModelPreset)]
             val tailLabel = if (st != null && st.has && st.tail.isNotBlank()) st.tail else "未存 Key"
-            "当前：API · $mLabel（$tailLabel） · $vLabel"
+            "当前：API · $mLabel（$tailLabel） · $vLabel$vTail"
         }
     }
 
@@ -1118,13 +1141,14 @@ class SettingsActivity : Activity() {
             else -> ModelPresets.modelById(selectedModelPreset).defaultModel
         }
         val resolvedLiveUrl = when (selectedVoicePreset) {
+            "minicpm" -> ModelPresets.MINICPM_URL
             "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> liveUrlInput.text.toString().trim()
         }
         val resolvedTranscribeUrl = when (selectedVoicePreset) {
-            "gpt_live" -> ModelPresets.OPENAI_URL
+            "minicpm", "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> transcribeUrlInput.text.toString().trim()
@@ -1506,6 +1530,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
+        "minicpm" -> "minicpm_key"
         "gpt_live" -> "voice_openai_key"
         "deepseek_open" -> "voice_deepseek_key"
         else -> null
@@ -1518,6 +1543,7 @@ class SettingsActivity : Activity() {
         "custom_key" -> "自定义主模型 API Key"
         "voice_openai_key" -> "官方 OpenAI 语音 Key"
         "voice_deepseek_key" -> "官方 DeepSeek 语音 Key"
+        "minicpm_key" -> "面壁 MiniCPM-o 5.5 API Key"
         "admin_key" -> "OpenAI Admin Key"
         else -> "API Key"
     }
@@ -1660,6 +1686,249 @@ class SettingsActivity : Activity() {
         cardBox.addView(subView)
         onCreated(cardBox, radioDot, badge, subView)
         return cardBox
+    }
+
+    private fun buildSubtitleStyleCard(): LinearLayout {
+        val styleCard = card()
+        styleCard.addView(sectionTitle("悬浮字幕与屏幕标注"))
+        styleCard.addView(TextView(this).apply {
+            text = "实时调整透明字幕的字体大小、颜色、背景透明度与颜色，改完立即生效"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(2), 0, dp(10))
+        })
+
+        var cfg = SubtitleStyle.load(this)
+
+        // Live preview box
+        val previewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        val previewLine = TextView(this).apply {
+            text = "听：帮我圈出设置图标\n答：已在右上角用紫圈标出"
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setShadowLayer(2.5f, 0f, 1f, Color.parseColor("#CC000000"))
+        }
+        previewBox.addView(previewLine)
+        // Checkerboard-tinted backing so background opacity 0%..100% is unmistakably visible
+        val previewFrame = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#243041"))
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        previewFrame.addView(previewBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        styleCard.addView(previewFrame)
+        styleCard.addView(spacer(10))
+
+        val fontSizeLabel = fieldLabel("")
+        val fontSizeSeek = SeekBar(this).apply {
+            max = ((SubtitleStyle.MAX_FONT_SIZE_SP - SubtitleStyle.MIN_FONT_SIZE_SP) * 2).toInt()
+        }
+        val opacityLabel = fieldLabel("")
+        val opacitySeek = SeekBar(this).apply {
+            max = 100
+        }
+        val textHexInput = EditText(this).apply {
+            hint = "#F1F5F9"
+            isSingleLine = true
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(COLOR_INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+        val bgHexInput = EditText(this).apply {
+            hint = "#0B1018"
+            isSingleLine = true
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(COLOR_INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+
+        val textSwatches = mutableMapOf<String, View>()
+        val bgSwatches = mutableMapOf<String, View>()
+
+        fun refreshPreview() {
+            fontSizeLabel.text = "字体大小：${"%.1f".format(cfg.fontSizeSp)} sp"
+            opacityLabel.text = "背景透明度：${cfg.bgOpacity}%${if (cfg.bgOpacity <= 3) "（全透明）" else ""}"
+            previewLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, cfg.fontSizeSp)
+            previewLine.setTextColor(cfg.textColor)
+            (previewBox.background as? GradientDrawable)?.apply {
+                setColor(cfg.bgArgb)
+                setStroke(if (cfg.bgOpacity <= 3) 0 else dp(1), cfg.borderArgb)
+            }
+            for ((hex, v) in textSwatches) {
+                val selected = hex.equals(cfg.textColorHex, ignoreCase = true)
+                (v.background as? GradientDrawable)?.setStroke(
+                    dp(if (selected) 3 else 1),
+                    if (selected) COLOR_ACCENT else COLOR_BORDER,
+                )
+            }
+            for ((hex, v) in bgSwatches) {
+                val selected = hex.equals(cfg.bgColorHex, ignoreCase = true)
+                (v.background as? GradientDrawable)?.setStroke(
+                    dp(if (selected) 3 else 1),
+                    if (selected) COLOR_ACCENT else COLOR_BORDER,
+                )
+            }
+        }
+
+        fun commitStyle(next: SubtitleStyle.Config, syncInputs: Boolean = false) {
+            cfg = SubtitleStyle.save(this, next)
+            if (syncInputs) {
+                fontSizeSeek.progress = ((cfg.fontSizeSp - SubtitleStyle.MIN_FONT_SIZE_SP) * 2).toInt()
+                opacitySeek.progress = cfg.bgOpacity
+                textHexInput.setText(cfg.textColorHex)
+                bgHexInput.setText(cfg.bgColorHex)
+            }
+            refreshPreview()
+        }
+
+        fontSizeSeek.progress = ((cfg.fontSizeSp - SubtitleStyle.MIN_FONT_SIZE_SP) * 2).toInt()
+        fontSizeSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val sp = SubtitleStyle.MIN_FONT_SIZE_SP + progress * 0.5f
+                commitStyle(cfg.copy(fontSizeSp = sp))
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        styleCard.addView(fontSizeLabel)
+        styleCard.addView(fontSizeSeek, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        styleCard.addView(spacer(6))
+
+        opacitySeek.progress = cfg.bgOpacity
+        opacitySeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                commitStyle(cfg.copy(bgOpacity = progress))
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        styleCard.addView(opacityLabel)
+        styleCard.addView(opacitySeek, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        styleCard.addView(spacer(8))
+
+        // Text color swatches + hex
+        styleCard.addView(fieldLabel("字体颜色"))
+        val textSwatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for ((label, hex) in SubtitleStyle.TEXT_COLOR_PRESETS) {
+            val dot = View(this).apply {
+                contentDescription = label
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(hex))
+                    setStroke(dp(1), COLOR_BORDER)
+                }
+                setOnClickListener {
+                    textHexInput.setText(hex)
+                    commitStyle(cfg.copy(textColorHex = hex))
+                }
+            }
+            textSwatches[hex] = dot
+            textSwatchRow.addView(dot, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) })
+        }
+        styleCard.addView(textSwatchRow)
+        styleCard.addView(spacer(6))
+        val textHexRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        textHexInput.setText(cfg.textColorHex)
+        textHexRow.addView(textHexInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        textHexRow.addView(pillBtn("应用字色", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            val norm = SubtitleStyle.normalizeHex(textHexInput.text.toString(), cfg.textColorHex)
+            textHexInput.setText(norm)
+            commitStyle(cfg.copy(textColorHex = norm))
+        })
+        styleCard.addView(textHexRow)
+        styleCard.addView(spacer(8))
+
+        // Background color swatches + hex
+        styleCard.addView(fieldLabel("背景颜色"))
+        val bgSwatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for ((label, hex) in SubtitleStyle.BG_COLOR_PRESETS) {
+            val dot = View(this).apply {
+                contentDescription = label
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(hex))
+                    setStroke(dp(1), COLOR_BORDER)
+                }
+                setOnClickListener {
+                    bgHexInput.setText(hex)
+                    commitStyle(cfg.copy(bgColorHex = hex))
+                }
+            }
+            bgSwatches[hex] = dot
+            bgSwatchRow.addView(dot, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) })
+        }
+        styleCard.addView(bgSwatchRow)
+        styleCard.addView(spacer(6))
+        val bgHexRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bgHexInput.setText(cfg.bgColorHex)
+        bgHexRow.addView(bgHexInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        bgHexRow.addView(pillBtn("应用底色", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            val norm = SubtitleStyle.normalizeHex(bgHexInput.text.toString(), cfg.bgColorHex)
+            bgHexInput.setText(norm)
+            commitStyle(cfg.copy(bgColorHex = norm))
+        })
+        styleCard.addView(bgHexRow)
+        styleCard.addView(spacer(10))
+
+        // Action row: Reset style / Demo pointer & circle
+        val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actRow.addView(
+            pillBtn("恢复字幕默认", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                commitStyle(SubtitleStyle.reset(this), syncInputs = true)
+                showStatus("已恢复字幕默认样式", isError = false)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        actRow.addView(
+            pillBtn("演示指针 & 画圈", COLOR_ACCENT_BG, COLOR_ACCENT) {
+                if (!android.provider.Settings.canDrawOverlays(this)) {
+                    showStatus("请先开启悬浮窗权限再演示", isError = true)
+                } else {
+                    if (!FloatingBallService.isRunning) FloatingBallService.start(this)
+                    uiHandler.postDelayed({
+                        AnnotationOverlay.active?.runDemoCircle()
+                        PointerOverlay.active?.runDemo()
+                    }, if (FloatingBallService.isRunning) 80L else 350L)
+                    showStatus("正在屏幕演示指针移动与紫圈标注", isError = false)
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f),
+        )
+        styleCard.addView(actRow)
+
+        refreshPreview()
+        return styleCard
     }
 
     private fun styleRadioCard(cardView: LinearLayout?, dotView: View?, active: Boolean) {
