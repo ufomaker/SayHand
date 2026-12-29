@@ -179,6 +179,8 @@ lines!(ProviderLines {
     url: String,
     key_env: String,
     live: String,
+    live_url: String,
+    live_key_env: String,
     transcribe: String,
     price: Price,
 });
@@ -215,6 +217,10 @@ pub struct Provider {
     /// The model that listens all the time. Empty: the microphone is only open while the user holds a key. The name of DeepSeek: it is always
     /// open, but without such a model, see `hears_all`.
     pub live: String,
+    /// Optional address for live (WebSocket/WebRTC) and transcription; None falls back to `url`.
+    pub live_url: Option<String>,
+    /// Optional environment variable name for live and transcription; None falls back to `key_env`.
+    pub live_key_env: Option<String>,
     /// Who writes down what is said, unless `live` is a model that listens by itself.
     pub transcribe: String,
     pub price: Price,
@@ -234,11 +240,11 @@ impl Provider {
         match api {
             Api::OpenAi => Self {
                 name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
-                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
+                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), live_url: None, live_key_env: None, transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
             },
             Api::DeepSeek => Self {
                 name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
-                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
+                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), live_url: None, live_key_env: None, transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
             },
         }
     }
@@ -436,6 +442,7 @@ impl Config {
         if own && (name.eq_ignore_ascii_case(LIVE) || name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '.'])) {
             return Err(format!("[provider.{name}]：名称不能用作文件夹名（对应 prompts/<name>/）"));
         }
+        let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         Ok(Provider {
             name: if own { found.map_or(name, |f| f.0).trim().into() } else { api.name().into() },
             api,
@@ -455,6 +462,8 @@ impl Config {
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
             live: l.live.unwrap_or(base.live).trim().into(),
+            live_url: non_empty(l.live_url),
+            live_key_env: non_empty(l.live_key_env),
             transcribe: l.transcribe.unwrap_or(base.transcribe),
             price: l.price.unwrap_or(base.price),
             loose: base.loose,
@@ -482,8 +491,8 @@ impl Config {
             model: self.provider.live.clone(),
             watch: l.watch,
             decide: l.decide.clone(),
-            url: l.url.clone().unwrap_or(home.url),
-            key_env: l.key_env.clone().unwrap_or(home.key_env),
+            url: l.url.clone().or_else(|| self.provider.live_url.clone()).or(home.live_url).unwrap_or(home.url),
+            key_env: l.key_env.clone().or_else(|| self.provider.live_key_env.clone()).or(home.live_key_env).unwrap_or(home.key_env),
             apps: Default::default(),
         })
     }
@@ -495,12 +504,14 @@ impl Config {
         let api = Api::named(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
         let home = if self.provider.api == api { self.provider.clone() } else { self.named(api.name())? };
+        // When a DeepSeek provider uses OpenAI `gpt-live-1.2`, its own `live_url`/`live_key_env` belong to Live, not DeepSeek ASR.
+        let use_home_live = !(api == Api::DeepSeek && self.provider.api == Api::DeepSeek && !self.provider.live.is_empty() && !self.hears_all());
         let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
         Ok(Transcribe {
             api,
             model: l.model.unwrap_or(model.into()),
-            url: l.url.unwrap_or(home.url),
-            key_env: l.key_env.unwrap_or(home.key_env),
+            url: l.url.or_else(|| use_home_live.then_some(home.live_url).flatten()).unwrap_or(home.url),
+            key_env: l.key_env.or_else(|| use_home_live.then_some(home.live_key_env).flatten()).unwrap_or(home.key_env),
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
             usd_per_hour: l.usd_per_hour.unwrap_or(usd),
@@ -520,6 +531,11 @@ impl Config {
         if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
+        if let Some(url) = &b.live_url
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return Err(format!("{section} live_url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
+        }
         for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(format!("{place} url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
@@ -530,6 +546,11 @@ impl Config {
         }
         if b.auth == AuthMode::Chatgpt && (b.api != Api::OpenAi || b.url.trim_end_matches('/') != OPENAI_URL) {
             return Err(format!("{section} auth = \"chatgpt\" 只能用于 {OPENAI}，且 url 必须是 {OPENAI_URL}"));
+        }
+        if let Some(key) = &b.live_key_env
+            && (key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk"))
+        {
+            return Err(format!("{section} live_key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
         }
         for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", &transcriber.key_env)] {
             if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
@@ -835,6 +856,64 @@ mod tests {
     }
 
     #[test]
+    fn live_url_and_live_key_env_override_or_fall_back() {
+        // unset: live and transcribe fall back to url / key_env
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"").unwrap();
+        let (l, t) = (c.duplex().unwrap(), c.transcriber().unwrap());
+        assert_eq!((c.provider.url.as_str(), c.provider.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+        assert_eq!((l.url.as_str(), l.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+        assert_eq!((t.url.as_str(), t.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+        assert_eq!((c.provider.live_url.as_deref(), c.provider.live_key_env.as_deref()), (None, None));
+
+        // empty / whitespace: treated as unset and falls back to url / key_env
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"\nlive_url = \"\"\nlive_key_env = \"  \"").unwrap();
+        let (l, t) = (c.duplex().unwrap(), c.transcriber().unwrap());
+        assert_eq!((l.url.as_str(), l.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+        assert_eq!((t.url.as_str(), t.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+
+        // both overridden: main model stays on gateway, live (WebSocket/WebRTC) and transcribe use official endpoint & key
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"").unwrap();
+        let (l, t) = (c.duplex().unwrap(), c.transcriber().unwrap());
+        assert_eq!((c.provider.url.as_str(), c.provider.key_env.as_str()), ("https://gw.example/v1", "GW_KEY"));
+        assert_eq!((l.url.as_str(), l.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        assert_eq!((t.url.as_str(), t.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+
+        // custom OpenAI-protocol provider split
+        let c = read("[model]\nprovider = \"xiaoma\"\n[provider.xiaoma]\napi = \"openai\"\nmodel = \"gpt-6.1-terra\"\nurl = \"https://xiaoma.example/v1\"\nkey_env = \"XIAOMA_KEY\"\nlive = \"gpt-live-1.2\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"").unwrap();
+        let (l, t) = (c.duplex().unwrap(), c.transcriber().unwrap());
+        assert_eq!((c.provider.url.as_str(), c.provider.key_env.as_str()), ("https://xiaoma.example/v1", "XIAOMA_KEY"));
+        assert_eq!((l.url.as_str(), l.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        assert_eq!((t.url.as_str(), t.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+
+        // partial overrides fall back independently
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"\nlive_url = \"https://api.openai.com/v1\"").unwrap();
+        assert_eq!((c.duplex().unwrap().url.as_str(), c.duplex().unwrap().key_env.as_str()), (OPENAI_URL, "GW_KEY"));
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), (OPENAI_URL, "GW_KEY"));
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"\nlive_key_env = \"OPENAI_API_KEY\"").unwrap();
+        assert_eq!((c.duplex().unwrap().url.as_str(), c.duplex().unwrap().key_env.as_str()), ("https://gw.example/v1", "OPENAI_API_KEY"));
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), ("https://gw.example/v1", "OPENAI_API_KEY"));
+
+        // explicit [live] and [transcribe.openai] still win over provider live_url / live_key_env
+        let c = read("[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive = \"gpt-live-1.2\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"\n[live]\nurl = \"https://live.example/v1\"\nkey_env = \"LIVE_KEY\"\n[transcribe.openai]\nurl = \"https://asr.example/v1\"\nkey_env = \"ASR_KEY\"").unwrap();
+        assert_eq!((c.duplex().unwrap().url.as_str(), c.duplex().unwrap().key_env.as_str()), ("https://live.example/v1", "LIVE_KEY"));
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), ("https://asr.example/v1", "ASR_KEY"));
+
+        // mixed DeepSeek provider with gpt-live-1.2: [provider.openai] live_url/live_key_env feeds duplex only
+        let c = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nlive = \"gpt-live-1.2\"\n[provider.openai]\nurl = \"https://gw.example/v1\"\nkey_env = \"GW_KEY\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"").unwrap();
+        assert_eq!((c.duplex().unwrap().url.as_str(), c.duplex().unwrap().key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), (DEEPSEEK_URL, "DEEPSEEK_API_KEY"));
+
+        // mixed DeepSeek provider with live_url/live_key_env on [provider.deepseek]: feeds duplex without hijacking DeepSeek ASR
+        let c = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nlive = \"gpt-live-1.2\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"").unwrap();
+        assert_eq!((c.duplex().unwrap().url.as_str(), c.duplex().unwrap().key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), (DEEPSEEK_URL, "DEEPSEEK_API_KEY"));
+
+        // DeepSeek open-mic ASR uses [provider.deepseek] live_url/live_key_env when set
+        let c = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nlive = \"deepseek\"\nlive_url = \"https://ds-asr.example\"\nlive_key_env = \"DS_ASR_KEY\"").unwrap();
+        assert_eq!((c.transcriber().unwrap().url.as_str(), c.transcriber().unwrap().key_env.as_str()), ("https://ds-asr.example", "DS_ASR_KEY"));
+    }
+
+    #[test]
     fn one_language_for_everything_the_user_reads() {
         assert_eq!((read("").unwrap().app.language, read("").unwrap().lang()), (Language::Auto, Lang::Zh));
         for (name, lang) in [("zh", Lang::Zh), ("en", Lang::En)] {
@@ -927,7 +1006,9 @@ mod tests {
             ("[provider.openai]\nauth = \"chatgpt\"\nurl = \"https://proxy/v1\"", OPENAI_URL),
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nauth = \"chatgpt\"", "auth"),
             ("[provider.openai]\nurl = \"api.openai.com\"", "https://"),
+            ("[provider.openai]\nlive_url = \"api.openai.com\"", "live_url"),
             ("[provider.openai]\nkey_env = \"sk-abc\"", "key_env"),
+            ("[provider.openai]\nlive_key_env = \"sk-abc\"", "live_key_env"),
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntier = \"fast\"", "tier"),
             ("[transcribe.other]\nmodel = \"a\"", "other"),
             ("[mouse]\nsize = 500", "12–64"),

@@ -71,6 +71,7 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 - `small_height` (600, 0): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes.
 - `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek is sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
+- `live_url`, `live_key_env` (optional): separate service address and key variable name for live voice (WebSocket/WebRTC) and transcription. When unset or empty, they fall back to `url` and `key_env`. Useful when the main model goes through a gateway/proxy while `live = "gpt-live-1.2"` connects directly to the official OpenAI API (e.g. `live_url = "https://api.openai.com/v1"`, `live_key_env = "OPENAI_API_KEY"`). `live_key_env` is a variable name, not the key itself. Explicit `url`/`key_env` under `[live]` or `[transcribe.*]` still take precedence.
 - `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek only, nothing is sent while nobody speaks.
 - `transcribe` (`"openai"`, `"deepseek"`): who writes down what is said. Not used with `live = "gpt-live-1.2"`.
 
