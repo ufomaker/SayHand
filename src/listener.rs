@@ -209,7 +209,12 @@ impl Listener {
         }
         let mut req = at(&self.model.url, "live/sessions").replacen("http", "ws", 1).into_client_request()?;
         req.headers_mut().insert("Authorization", self.key.bearer());
-        let connect = tokio::time::timeout(Duration::from_secs(10), crate::proxy::connect(req));
+        let connect_limit = if cfg!(target_os = "android") {
+            Duration::from_secs(18)
+        } else {
+            Duration::from_secs(10)
+        };
+        let connect = tokio::time::timeout(connect_limit, crate::proxy::connect(req));
         let (ws, _) = connect.await.context("连接 Live 超时")?.context("连接 Live 失败")?;
         let mut w = Wire::Socket(Box::new(ws));
         w.send(json!({"type": "session.start", "session": session(&self.model, &self.prompts)})).await?;
@@ -233,7 +238,12 @@ impl Listener {
         if started {
             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64, sees });
         }
-        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        let start_limit = if cfg!(target_os = "android") {
+            Duration::from_secs(18)
+        } else {
+            Duration::from_secs(10)
+        };
+        let deadline = tokio::time::sleep(start_limit);
         tokio::pin!(deadline);
         let (mut ping, mut alive) = (tokio::time::interval(Duration::from_secs(5)), Instant::now());
         let mut kinds = std::collections::HashSet::new();

@@ -825,7 +825,7 @@ class SettingsActivity : Activity() {
             val sourceLabel = q.optString("source_label", "未连接账号")
             val realAvail = q.optBoolean("real_balance_available", false)
             val realText = q.optString("real_balance_text", "无法获取")
-            val realReason = q.optString("real_balance_reason", "")
+            val realReason = if (q.isNull("real_balance_reason")) "" else q.optString("real_balance_reason", "")
             val refreshing = q.optBoolean("refreshing", false)
             val hasTotal = !q.isNull("total")
             val total = q.optDouble("total", 0.0)
@@ -837,9 +837,9 @@ class SettingsActivity : Activity() {
             val overAmount = q.optDouble("over_amount", 0.0)
             val hasRem = !q.isNull("remaining")
             val remaining = q.optDouble("remaining", 0.0)
-            val updatedAt = q.optString("updated_at", "")
-            val notice = q.optString("notice", "")
-            val lastErr = q.optString("last_error", "")
+            val updatedAt = if (q.isNull("updated_at")) "" else q.optString("updated_at", "")
+            val notice = if (q.isNull("notice")) "" else q.optString("notice", "")
+            val lastErr = if (q.isNull("last_error")) "" else q.optString("last_error", "")
 
             currentBillingUrl = when (provider) {
                 "deepseek" -> URL_DEEPSEEK_USAGE

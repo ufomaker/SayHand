@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -49,6 +50,7 @@ class MainActivity : Activity() {
     private var isResumed = false
     private var pttTouching = false
     private var pttToken: Long = 0L
+    private var openMicDispatching = false
     private var pendingRender = false
     private var lastVoiceState = "idle"
     private var noticeMessage: String = ""
@@ -59,6 +61,9 @@ class MainActivity : Activity() {
             if (!isFinishing && !isDestroyed) {
                 // Never rebuild the view tree on voice service transitions:
                 // removeAllViews() detaches the pressed PTT button and dispatches ACTION_CANCEL immediately.
+                if (VoiceForegroundService.isRunning || VoiceForegroundService.lastError.isNotEmpty()) {
+                    openMicDispatching = false
+                }
                 updateVoiceViewsOnly()
                 scheduleVoiceTickerIfNeeded()
             }
@@ -82,7 +87,7 @@ class MainActivity : Activity() {
         override fun run() {
             if (!isResumed || isFinishing || isDestroyed) return
             updateVoiceViewsOnly()
-            if (pttTouching || VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting") {
+            if (pttTouching || VoiceForegroundService.isRunning || openMicDispatching || lastVoiceState == "transcribing" || lastVoiceState == "connecting") {
                 uiHandler.postDelayed(this, 100L)
             }
         }
@@ -241,7 +246,7 @@ class MainActivity : Activity() {
 
     private fun scheduleVoiceTickerIfNeeded() {
         uiHandler.removeCallbacks(voiceTicker)
-        if (isResumed && (pttTouching || VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting")) {
+        if (isResumed && (pttTouching || VoiceForegroundService.isRunning || openMicDispatching || lastVoiceState == "transcribing" || lastVoiceState == "connecting")) {
             uiHandler.postDelayed(voiceTicker, 100L)
         }
     }
@@ -804,8 +809,6 @@ class MainActivity : Activity() {
             }
         }
         voiceErrorView = errView
-        voiceCard.addView(spacer(6))
-        voiceCard.addView(errView)
         voiceCard.addView(spacer(10))
 
         // Voice controls: Hold-to-talk + Always-on toggle + Settings
@@ -832,6 +835,7 @@ class MainActivity : Activity() {
                             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
                         } else {
                             val token = VoiceForegroundService.startPtt(this@MainActivity)
+                            Log.i("SayHandVoice", "MainActivity PTT ACTION_DOWN token=$token prevMode=${VoiceForegroundService.currentMode} prevRunning=${VoiceForegroundService.isRunning}")
                             if (token != 0L) {
                                 pttTouching = true
                                 pttToken = token
@@ -857,6 +861,7 @@ class MainActivity : Activity() {
                             pttToken = 0L
                             v.isPressed = false
                             text = "按住说话"
+                            Log.i("SayHandVoice", "MainActivity PTT ${if (event.actionMasked == MotionEvent.ACTION_CANCEL) "ACTION_CANCEL" else "ACTION_UP"} token=$tok")
                             VoiceForegroundService.stopPtt(this@MainActivity, tok)
                         }
                         if (pendingRender) {
@@ -890,11 +895,17 @@ class MainActivity : Activity() {
                 val runningOpen = VoiceForegroundService.isRunning &&
                     VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
                 if (runningOpen) {
+                    openMicDispatching = false
                     VoiceForegroundService.stop(this@MainActivity)
                 } else if (!SayHandCore.hasRecordAudioPermission(this@MainActivity)) {
+                    openMicDispatching = false
                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
                 } else {
-                    VoiceForegroundService.startOpenMic(this@MainActivity)
+                    openMicDispatching = true
+                    val ok = VoiceForegroundService.startOpenMic(this@MainActivity)
+                    if (!ok) {
+                        openMicDispatching = false
+                    }
                 }
                 scheduleVoiceTickerIfNeeded()
                 updateVoiceViewsOnly()
@@ -921,6 +932,9 @@ class MainActivity : Activity() {
         row.addView(openBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginEnd = dp(8) })
         row.addView(cfgBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f))
         voiceCard.addView(row)
+        // Place error box below the button row so showing/clearing errors never shifts buttons under the thumb.
+        voiceCard.addView(spacer(8))
+        voiceCard.addView(errView)
         return voiceCard
     }
 
@@ -959,11 +973,11 @@ class MainActivity : Activity() {
         acctCard.addView(kvRow("ChatGPT 账号", if (signedIn) (if (email.isEmpty()) "已登录" else email) else "未登录"))
         acctCard.addView(kvRow("双发 / 代理", "twice=${if (twice) "开" else "关"} · ${if (proxy.isEmpty()) "直连/系统" else proxy}"))
 
-        val sourceLabel = quotaJson?.optString("source_label", "未连接账号").orEmpty()
-        val realBal = quotaJson?.optString("real_balance_text", "无法获取").orEmpty()
-        val ballText = quotaJson?.optJSONObject("ball")?.optString("text", "").orEmpty()
-        val acctErr = accountJson?.optString("error", "").orEmpty()
-        val quotaErr = quotaJson?.optString("last_error", "").orEmpty()
+        val sourceLabel = quotaJson?.optNonNullString("source_label", "未连接账号").orEmpty()
+        val realBal = quotaJson?.optNonNullString("real_balance_text", "无法获取").orEmpty()
+        val ballText = quotaJson?.optJSONObject("ball")?.optNonNullString("text", "").orEmpty()
+        val acctErr = accountJson?.optNonNullString("error", "").orEmpty()
+        val quotaErr = quotaJson?.optNonNullString("last_error", "").orEmpty()
         acctCard.addView(kvRow("官方真实余额", realBal))
         acctCard.addView(kvRow("额度来源", if (ballText.isNotEmpty()) "$sourceLabel ($ballText)" else sourceLabel))
         if (acctErr.isNotEmpty()) {
@@ -1055,8 +1069,12 @@ class MainActivity : Activity() {
         val pttSecs = vs?.optDouble("ptt_seconds", 0.0) ?: 0.0
         val caption = vs?.optString("live_caption").orEmpty()
         val lastTranscript = vs?.optString("last_transcript").orEmpty()
-        val rustErr = vs?.optString("last_error").orEmpty()
-        val err = rustErr.ifEmpty { VoiceForegroundService.lastError }
+        val rustErr = vs?.optNonNullString("last_error", "").orEmpty()
+        val svcErr = VoiceForegroundService.lastError
+        val err = when {
+            svcErr.isNotEmpty() -> svcErr
+            else -> rustErr
+        }
 
         val (pillLabel, pillBg, pillFg) = when (state) {
             "recording" -> Triple("录音中 ${"%.1f".format(pttSecs)}s", COLOR_FAIL_BG, COLOR_FAIL_TEXT)
@@ -1090,7 +1108,11 @@ class MainActivity : Activity() {
 
         val openRunning = VoiceForegroundService.isRunning &&
             VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
-        openBtn.text = if (openRunning) "停止常开" else "常开语音"
+        openBtn.text = when {
+            openRunning -> "停止常开"
+            openMicDispatching -> "启动中..."
+            else -> "常开语音"
+        }
         openBtn.setTextColor(if (openRunning) COLOR_FAIL_TEXT else COLOR_TEXT_PRIMARY)
         (openBtn.background as? GradientDrawable)?.apply {
             setColor(if (openRunning) COLOR_FAIL_BG else COLOR_CHIP_BG)
@@ -1348,6 +1370,9 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+            if (isNull(key)) fallback else optString(key, fallback)
+
         private const val REQ_MEDIA_PROJECTION = 1001
         private const val REQ_RECORD_AUDIO = 1002
         private const val REQ_POST_NOTIFICATIONS = 1003

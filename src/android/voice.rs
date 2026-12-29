@@ -87,6 +87,7 @@ struct EngineInner {
     open_mic_stop: Option<oneshot::Sender<()>>,
     gate: Gate,
     generation: u64,
+    session_start: Option<Instant>,
 }
 
 impl EngineInner {
@@ -101,6 +102,7 @@ impl EngineInner {
             open_mic_stop: None,
             gate: Gate::default(),
             generation: 0,
+            session_start: None,
         }
     }
 
@@ -218,6 +220,9 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.monitor = Monitor::new(Instant::now());
         g.reset_chunker(rate);
         g.generation += 1;
+        g.session_start = Some(Instant::now());
+        g.stats.frames_in = 0;
+        g.stats.chunks_24k = 0;
         g.stats.peak_level = 0.0;
         g.stats.level = 0.0;
         g.stats.db = -100;
@@ -383,8 +388,15 @@ fn spawn_open_mic_listener(
                         g.open_mic_tx = None;
                         g.open_mic_stop = None;
                         if let Some(err) = error {
-                            g.stats.state = "error".into();
-                            g.stats.last_error = settings::redact_text(&err);
+                            // Keep local level monitoring alive so mic pickup remains visible even when Live times out.
+                            let safe_err = settings::redact_text(&err);
+                            if g.stats.mode == "open_mic" && g.stats.service_running {
+                                g.stats.state = "listening_local".into();
+                                g.stats.last_error = format!("Live 连接失败（已切本地拾音监听）：{safe_err}");
+                            } else {
+                                g.stats.state = "error".into();
+                                g.stats.last_error = safe_err;
+                            }
                         } else if g.stats.mode == "open_mic" {
                             g.stats.state = "idle".into();
                             g.stats.mode = "idle".into();
@@ -405,9 +417,15 @@ fn update_live_error(session_id: u64, msg: String) {
     if let Ok(mut g) = engine().lock()
         && g.generation == session_id
     {
-        g.stats.state = "error".into();
+        let safe_err = settings::redact_text(&msg);
+        if g.stats.mode == "open_mic" && g.stats.service_running {
+            g.stats.state = "listening_local".into();
+            g.stats.last_error = format!("Live 初始化失败（已切本地拾音监听）：{safe_err}");
+        } else {
+            g.stats.state = "error".into();
+            g.stats.last_error = safe_err;
+        }
         g.stats.network_active = false;
-        g.stats.last_error = settings::redact_text(&msg);
         g.open_mic_tx = None;
         g.open_mic_stop = None;
         g.touch();
@@ -439,7 +457,7 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
         let mut any_voice = false;
         let is_ptt = g.stats.mode == "ptt";
         let is_open_mic = g.stats.mode == "open_mic";
-        let is_local_vad = is_open_mic && g.open_mic_tx.is_none();
+        let is_local_vad = is_open_mic && g.open_mic_tx.is_none() && g.stats.state == "listening_local";
 
         for chunk in produced {
             let p = peak(&chunk);
@@ -498,12 +516,30 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
 }
 
 pub fn stop_session() -> VoiceStats {
+    let early = {
+        let Ok(mut g) = engine().lock() else {
+            return VoiceStats::default();
+        };
+        if g.stats.mode == "idle" && g.open_mic_stop.is_none() && g.open_mic_tx.is_none() {
+            g.stats.service_running = false;
+            g.touch();
+            Some(g.stats.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(st) = early {
+        return st;
+    }
+
     let (session_id, mode, samples, stop_tx) = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
         let mode = g.stats.mode.clone();
         let stop_tx = g.open_mic_stop.take();
+        let elapsed_ms = g.session_start.take().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        let frames_in = g.stats.frames_in;
         g.open_mic_tx = None;
         g.stats.service_running = false;
         g.stats.voice_active = false;
@@ -521,12 +557,21 @@ pub fn stop_session() -> VoiceStats {
         if mode == "ptt" {
             if transcriber::speaks(&samples) {
                 g.stats.state = "transcribing".into();
+                // Mark mode idle once samples are handed off so a duplicate stop_session()
+                // from Service.onDestroy() cannot drain-check an empty buffer and overwrite errors.
+                g.stats.mode = "idle".into();
                 g.stats.last_error.clear();
             } else {
                 g.stats.state = "idle".into();
                 g.stats.mode = "idle".into();
                 g.stats.last_error = if samples.is_empty() {
-                    "未采集到音频数据".into()
+                    if frames_in == 0 && elapsed_ms < 250 {
+                        format!("按住时间过短，尚未采到首帧音频（{elapsed_ms}ms，请长按 0.5 秒以上）")
+                    } else if frames_in == 0 {
+                        "未采集到音频数据（本次读取 0 帧，请检查麦克风占用/系统静音/澎湃OS后台录音限制）".into()
+                    } else {
+                        format!("未形成有效 24kHz 音频块（本次读取 {frames_in} 帧，{elapsed_ms}ms，请长按重试）")
+                    }
                 } else {
                     "未检测到有效语音（录音过短或过于安静）".into()
                 };
@@ -684,5 +729,40 @@ mod tests {
         assert!(st.frames_in >= 1 && st.chunks_24k >= 10, "{st:?}");
         let stopped = stop_session();
         assert!(stopped.ptt_seconds > 0.3, "{stopped:?}");
+    }
+
+    #[test]
+    fn start_session_resets_counters_and_reports_short_ptt_clearly() {
+        let _ = start_session("ptt", 16000);
+        let tone: Vec<i16> = (0..1600)
+            .map(|i| ((i as f64 * 0.2).sin() * 9000.0) as i16)
+            .collect();
+        let _ = push_pcm16(&tone, 16000);
+        assert!(stats().frames_in >= 1);
+
+        let restarted = start_session("ptt", 16000);
+        assert_eq!(restarted.frames_in, 0);
+        assert_eq!(restarted.chunks_24k, 0);
+
+        let stopped = stop_session();
+        assert!(stopped.last_error.contains("过短") || stopped.last_error.contains("0 帧"), "unexpected: {}", stopped.last_error);
+    }
+
+    #[test]
+    fn duplicate_stop_after_valid_ptt_does_not_clobber_state() {
+        let _ = start_session("ptt", 16000);
+        let tone: Vec<i16> = (0..16000)
+            .map(|i| ((i as f64 * 0.2).sin() * 9000.0) as i16)
+            .collect();
+        let _ = push_pcm16(&tone, 16000);
+        let first = stop_session();
+        assert_eq!(first.mode, "idle");
+        let second = stop_session();
+        assert_eq!(second.mode, "idle");
+        assert!(
+            !second.last_error.contains("0ms") && !second.last_error.contains("未采集到音频数据"),
+            "duplicate stop clobbered error: {}",
+            second.last_error
+        );
     }
 }

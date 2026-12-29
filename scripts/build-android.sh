@@ -6,7 +6,7 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 API=26
 PROFILE="${PROFILE:-all}" # all | release | debug
-APP_VERSION="1.0.0"
+APP_VERSION="1.0.1"
 MILESTONE="a4"
 
 if [[ ! -d "$NDK" ]]; then

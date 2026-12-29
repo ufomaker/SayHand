@@ -152,7 +152,7 @@ class VoiceForegroundService : Service() {
             return
         }
 
-        val (record, actualRate, readBufSize) = opened
+        val (record, actualRate, readBufSize, sourceName) = opened
 
         // Re-check release race in case openAudioRecord() took tens of milliseconds.
         if (mode == MODE_PTT && pttToken != 0L && activePttToken.get() != pttToken) {
@@ -193,13 +193,29 @@ class VoiceForegroundService : Service() {
             return
         }
 
+        // Re-check release race after startRecording() so we never open an empty Rust PTT session.
+        if (mode == MODE_PTT && pttToken != 0L && activePttToken.get() != pttToken) {
+            Log.i(TAG, "PTT released during startRecording token=$pttToken active=${activePttToken.get()}")
+            releaseAudioRecordQuietly(record)
+            activePttServiceToken = 0L
+            isRunning = false
+            currentMode = MODE_IDLE
+            notifyStateChanged()
+            removeForegroundAndStop()
+            return
+        }
+
         audioRecord = record
         activeSampleRate = actualRate
+        activeAudioSource = sourceName
         activePttServiceToken = if (mode == MODE_PTT) pttToken else 0L
         currentMode = mode
         isRunning = true
         lastError = ""
         currentLevel = 0f
+        lastReadFrames = 0L
+        lastZeroSampleFrames = 0L
+        lastMaxPeak = 0f
 
         if (SayHandCore.isLoaded) {
             try {
@@ -219,14 +235,21 @@ class VoiceForegroundService : Service() {
         val loopId = activeCaptureId.incrementAndGet()
         val loopActive = AtomicBoolean(true)
         loopActiveFlag = loopActive
-        Log.i(TAG, "capture started mode=$mode rate=$actualRate bufShorts=$readBufSize loopId=$loopId token=$pttToken")
+        Log.i(
+            TAG,
+            "capture started mode=$mode rate=$actualRate source=$sourceName sessionId=${record.audioSessionId} bufShorts=$readBufSize loopId=$loopId token=$pttToken",
+        )
         notifyStateChanged()
 
         captureThread = thread(name = "SayHandAudioCapture-$loopId", isDaemon = true) {
             val buf = ShortArray(readBufSize.coerceAtLeast(1024))
             var lastUiPushMs = 0L
             var consecutiveZeros = 0
+            var consecutiveAllZeroSamples = 0
+            var warnedAllZero = false
             var totalSamples = 0L
+            var readFrames = 0L
+            var maxPeakSeen = 0f
             var unexpectedErr: String? = null
 
             while (loopActive.get() && activeCaptureId.get() == loopId) {
@@ -242,7 +265,29 @@ class VoiceForegroundService : Service() {
 
                 if (n > 0) {
                     consecutiveZeros = 0
+                    readFrames += 1
                     totalSamples += n
+                    val rawPeak = computePeak(buf, n)
+                    if (rawPeak > maxPeakSeen) maxPeakSeen = rawPeak
+                    if (rawPeak == 0f) {
+                        consecutiveAllZeroSamples += 1
+                        if (consecutiveAllZeroSamples >= MAX_CONSECUTIVE_SILENCE_FRAMES && !warnedAllZero) {
+                            warnedAllZero = true
+                            setError("麦克风连续返回静音零值（可能被系统静音/澎湃OS后台录音限制拦截）")
+                            notifyStateChanged()
+                        }
+                    } else {
+                        consecutiveAllZeroSamples = 0
+                        if (warnedAllZero) {
+                            warnedAllZero = false
+                            lastError = ""
+                            notifyStateChanged()
+                        }
+                    }
+                    lastReadFrames = readFrames
+                    lastZeroSampleFrames = consecutiveAllZeroSamples.toLong()
+                    lastMaxPeak = maxPeakSeen
+
                     val lvl = if (SayHandCore.isLoaded) {
                         try {
                             SayHandCore.nativePushPcm16(buf, n, actualRate)
@@ -250,10 +295,10 @@ class VoiceForegroundService : Service() {
                             if (lastError.isEmpty()) {
                                 setError("音频送入核心异常（已回退本地电平）: ${t.javaClass.simpleName}: ${t.message}")
                             }
-                            computePeak(buf, n)
+                            rawPeak
                         }
                     } else {
-                        computePeak(buf, n)
+                        rawPeak
                     }
                     if (lvl >= 0f) {
                         currentLevel = lvl
@@ -280,7 +325,10 @@ class VoiceForegroundService : Service() {
                 }
             }
 
-            Log.i(TAG, "capture loop exit loopId=$loopId totalSamples=$totalSamples err=$unexpectedErr")
+            Log.i(
+                TAG,
+                "capture loop exit loopId=$loopId source=$sourceName frames=$readFrames totalSamples=$totalSamples maxPeak=${"%.4f".format(maxPeakSeen)} err=$unexpectedErr",
+            )
             if (unexpectedErr != null && loopActive.get() && activeCaptureId.get() == loopId) {
                 val errMsg = unexpectedErr
                 setError(errMsg)
@@ -295,8 +343,15 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private data class OpenedRecord(
+        val record: AudioRecord,
+        val rate: Int,
+        val chunkShorts: Int,
+        val sourceName: String,
+    )
+
     @SuppressLint("MissingPermission")
-    private fun openAudioRecord(preferredRate: Int): Pair<Triple<AudioRecord, Int, Int>?, String> {
+    private fun openAudioRecord(preferredRate: Int): Pair<OpenedRecord?, String> {
         val rates = if (preferredRate == 48000) listOf(48000, 16000) else listOf(16000, 48000)
         val sources = listOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
@@ -327,7 +382,7 @@ class VoiceForegroundService : Service() {
                     )
                     if (rec.state == AudioRecord.STATE_INITIALIZED) {
                         Log.i(TAG, "openAudioRecord ok rate=$rate source=$srcName bufferBytes=$bufferBytes")
-                        return Triple(rec, rate, chunkShorts) to ""
+                        return OpenedRecord(rec, rate, chunkShorts, srcName) to ""
                     }
                     attempts += "${rate}Hz/$srcName:state=${rec.state}"
                     rec.release()
@@ -384,7 +439,7 @@ class VoiceForegroundService : Service() {
         captureThread = null
         if (th != null && th !== Thread.currentThread()) {
             try {
-                th.join(300L)
+                th.join(400L)
             } catch (_: InterruptedException) {
             }
         }
@@ -393,8 +448,9 @@ class VoiceForegroundService : Service() {
 
     private fun stopEverything(preserveError: Boolean = false) {
         val savedError = if (preserveError) lastError else ""
+        val wasActive = isRunning || currentMode != MODE_IDLE
         stopAudioLoop()
-        if (SayHandCore.isLoaded) {
+        if (wasActive && SayHandCore.isLoaded) {
             try {
                 SayHandCore.nativeStopVoiceSession()
             } catch (_: Throwable) {
@@ -422,7 +478,9 @@ class VoiceForegroundService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "onDestroy isRunning=$isRunning mode=$currentMode")
         activePttServiceToken = 0L
-        stopEverything(preserveError = lastError.isNotEmpty())
+        if (isRunning || currentMode != MODE_IDLE || audioRecord != null || captureThread != null) {
+            stopEverything(preserveError = lastError.isNotEmpty())
+        }
         super.onDestroy()
     }
 
@@ -498,6 +556,7 @@ class VoiceForegroundService : Service() {
         private const val CHANNEL_ID = "sayhand_voice_capture"
         private const val NOTIFICATION_ID = 1002
         private const val MAX_CONSECUTIVE_ZERO_READS = 60
+        private const val MAX_CONSECUTIVE_SILENCE_FRAMES = 50 // ~2s of exact digital zeros
 
         private val pttSeq = AtomicLong(0L)
         private val activePttToken = AtomicLong(0L)
@@ -513,6 +572,22 @@ class VoiceForegroundService : Service() {
 
         @Volatile
         var activeSampleRate: Int = 16000
+            private set
+
+        @Volatile
+        var activeAudioSource: String = ""
+            private set
+
+        @Volatile
+        var lastReadFrames: Long = 0L
+            private set
+
+        @Volatile
+        var lastZeroSampleFrames: Long = 0L
+            private set
+
+        @Volatile
+        var lastMaxPeak: Float = 0f
             private set
 
         @Volatile

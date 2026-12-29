@@ -163,7 +163,11 @@ pub fn client() -> Result<reqwest::Client> {
     Ok(crate::proxy::client()
         // the APIs never redirect; whatever does shall not get a screenshot
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(if cfg!(target_os = "android") {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(5)
+        })
         .read_timeout(SILENT_THINKING)
         .pool_idle_timeout(Duration::from_secs(300))
         .http2_keep_alive_interval(Duration::from_secs(20))
