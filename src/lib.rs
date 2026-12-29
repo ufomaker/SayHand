@@ -68,6 +68,8 @@ mod log;
 #[cfg(target_os = "android")]
 mod memory;
 #[cfg(target_os = "android")]
+mod minicpm_duplex;
+#[cfg(target_os = "android")]
 mod overlay;
 #[cfg(target_os = "android")]
 mod phrases;

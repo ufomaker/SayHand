@@ -475,3 +475,55 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeRefreshQuota<
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeDrainMiniCpmAudio<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    max_samples: jint,
+) -> jni::objects::JFloatArray<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<jni::objects::JFloatArray<'caller>, jni::errors::Error> {
+        let samples = voice::drain_minicpm_audio(max_samples.max(0) as usize);
+        let arr = env.new_float_array(samples.len())?;
+        if !samples.is_empty() {
+            arr.set_region(env, 0, &samples)?;
+        }
+        Ok(arr)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeTakeMiniCpmInterruptFlag<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jboolean {
+    voice::take_minicpm_interrupt()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePollMiniCpmToolCall<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let s = voice::poll_minicpm_tool_call().unwrap_or_default();
+        JString::from_str(env, s)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSubmitMiniCpmToolResult<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    tool_call_id: JString<'caller>,
+    content: JString<'caller>,
+) -> jboolean {
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let id = tool_call_id.to_string();
+        let body = content.to_string();
+        Ok(voice::submit_minicpm_tool_result(&id, &body))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}

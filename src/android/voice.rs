@@ -50,6 +50,12 @@ pub struct VoiceStats {
     pub last_transcript: String,
     pub last_transcript_seq: u64,
     pub live_caption: String,
+    pub live_reply_caption: String,
+    pub live_reply_seq: u64,
+    pub minicpm_session_id: String,
+    pub minicpm_connect_ms: u64,
+    pub minicpm_first_audio_ms: u64,
+    pub minicpm_unit_rtt_ms: u64,
     pub last_error: String,
     pub transcribe_elapsed_s: f32,
     pub transcribe_timeout_s: u64,
@@ -78,6 +84,12 @@ impl Default for VoiceStats {
             last_transcript: String::new(),
             last_transcript_seq: 0,
             live_caption: String::new(),
+            live_reply_caption: String::new(),
+            live_reply_seq: 0,
+            minicpm_session_id: String::new(),
+            minicpm_connect_ms: 0,
+            minicpm_first_audio_ms: 0,
+            minicpm_unit_rtt_ms: 0,
             last_error: String::new(),
             transcribe_elapsed_s: 0.0,
             transcribe_timeout_s: TRANSCRIBE_HARD_TIMEOUT.as_secs(),
@@ -98,6 +110,10 @@ struct EngineInner {
     transcribe_cancel: Option<oneshot::Sender<()>>,
     open_mic_tx: Option<mpsc::UnboundedSender<Vec<i16>>>,
     open_mic_stop: Option<oneshot::Sender<()>>,
+    minicpm_cmd_tx: Option<mpsc::UnboundedSender<crate::minicpm_duplex::DuplexCmd>>,
+    minicpm_audio_out: std::collections::VecDeque<f32>,
+    minicpm_interrupt: bool,
+    minicpm_pending_tools: std::collections::VecDeque<crate::minicpm_duplex::ToolCallRequest>,
     gate: Gate,
     generation: u64,
     session_start: Option<Instant>,
@@ -116,6 +132,10 @@ impl EngineInner {
             transcribe_cancel: None,
             open_mic_tx: None,
             open_mic_stop: None,
+            minicpm_cmd_tx: None,
+            minicpm_audio_out: std::collections::VecDeque::new(),
+            minicpm_interrupt: false,
+            minicpm_pending_tools: std::collections::VecDeque::new(),
             gate: Gate::default(),
             generation: 0,
             session_start: None,
@@ -292,6 +312,15 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.stats.transcribe_elapsed_s = 0.0;
         g.stats.last_error.clear();
         g.stats.live_caption.clear();
+        g.stats.live_reply_caption.clear();
+        g.stats.minicpm_session_id.clear();
+        g.stats.minicpm_connect_ms = 0;
+        g.stats.minicpm_first_audio_ms = 0;
+        g.stats.minicpm_unit_rtt_ms = 0;
+        g.minicpm_cmd_tx = None;
+        g.minicpm_audio_out.clear();
+        g.minicpm_interrupt = false;
+        g.minicpm_pending_tools.clear();
         g.stats.service_running = true;
 
         if is_open_mic {
@@ -332,10 +361,216 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
     if should_spawn_live
         && let Some(audio_rx) = audio_rx_opt
     {
-        spawn_open_mic_listener(session_id, cfg, audio_rx);
+        if cfg.live_model.eq_ignore_ascii_case(settings::MINICPM_MODEL) {
+            spawn_minicpm_listener(session_id, cfg, audio_rx);
+        } else {
+            spawn_open_mic_listener(session_id, cfg, audio_rx);
+        }
     }
 
     stats()
+}
+
+fn spawn_minicpm_listener(
+    session_id: u64,
+    cfg: settings::AndroidSettings,
+    audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+) {
+    let key = match settings::effective_voice_key(&cfg, &cfg.live_url) {
+        Ok(k) => k,
+        Err(e) => {
+            update_live_error(session_id, e.to_string());
+            return;
+        }
+    };
+    let rt = match runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            update_live_error(session_id, e.to_string());
+            return;
+        }
+    };
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    if let Ok(mut g) = engine().lock()
+        && g.generation == session_id
+    {
+        g.open_mic_stop = Some(stop_tx);
+        g.minicpm_cmd_tx = Some(cmd_tx.clone());
+    }
+    let endpoint = crate::minicpm_duplex::resolve_endpoint(&cfg.live_url);
+    let duplex_cfg = crate::minicpm_duplex::DuplexConfig {
+        endpoint,
+        fc_duplex: true,
+        ..Default::default()
+    };
+    let runner = crate::minicpm_duplex::MiniCpmRunner {
+        cfg: duplex_cfg,
+        key,
+    };
+    rt.spawn(async move {
+        use crate::minicpm_duplex::{DuplexCmd, DuplexEvent, execute_builtin_tool};
+        runner
+            .run(audio_rx, RATE, cmd_rx, stop_rx, move |ev| {
+                if let DuplexEvent::ToolCall(req) = &ev {
+                    if let Some(content) = execute_builtin_tool(req) {
+                        let _ = cmd_tx.send(DuplexCmd::ToolResult {
+                            tool_call_id: req.tool_call_id.clone(),
+                            content,
+                        });
+                        return;
+                    }
+                }
+                let Ok(mut g) = engine().lock() else { return };
+                if g.generation != session_id {
+                    return;
+                }
+                match ev {
+                    DuplexEvent::SessionCreated {
+                        session_id: sid,
+                        connect_ms,
+                    } => {
+                        g.stats.state = "listening".into();
+                        g.stats.network_active = true;
+                        g.stats.minicpm_session_id = sid;
+                        g.stats.minicpm_connect_ms = connect_ms;
+                        g.stats.last_error.clear();
+                    }
+                    DuplexEvent::UnitCommitted { rtt_ms, .. } => {
+                        if let Some(ms) = rtt_ms {
+                            g.stats.minicpm_unit_rtt_ms = ms;
+                        }
+                    }
+                    DuplexEvent::SpokenDelta {
+                        text,
+                        audio_pcm_f32,
+                        first_audio_ms,
+                        ..
+                    } => {
+                        if let Some(ms) = first_audio_ms {
+                            g.stats.minicpm_first_audio_ms = ms;
+                        }
+                        if !text.is_empty() {
+                            g.stats.live_reply_caption.push_str(&text);
+                            if g.stats.live_reply_caption.chars().count() > 280 {
+                                let tail: String = g
+                                    .stats
+                                    .live_reply_caption
+                                    .chars()
+                                    .rev()
+                                    .take(280)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect();
+                                g.stats.live_reply_caption = tail;
+                            }
+                            g.stats.live_reply_seq += 1;
+                        }
+                        if let Some(pcm) = audio_pcm_f32 {
+                            const MAX_SAMPLES: usize = 24_000 * 12;
+                            for s in pcm {
+                                if g.minicpm_audio_out.len() >= MAX_SAMPLES {
+                                    g.minicpm_audio_out.pop_front();
+                                }
+                                g.minicpm_audio_out.push_back(s);
+                            }
+                        }
+                    }
+                    DuplexEvent::SpokenEnd {
+                        full_text,
+                        turn_done,
+                        ..
+                    } => {
+                        if turn_done {
+                            if let Some(ft) = full_text.filter(|s| !s.trim().is_empty()) {
+                                g.stats.live_reply_caption = ft;
+                                g.stats.live_reply_seq += 1;
+                            }
+                            g.stats.last_transcript = g.stats.live_reply_caption.clone();
+                        }
+                    }
+                    DuplexEvent::Interrupt => {
+                        g.minicpm_audio_out.clear();
+                        g.minicpm_interrupt = true;
+                    }
+                    DuplexEvent::ToolCall(req) => {
+                        g.minicpm_pending_tools.push_back(req);
+                    }
+                    DuplexEvent::Reconnecting {
+                        attempt,
+                        delay_ms,
+                        reason,
+                    } => {
+                        g.stats.state = "connecting".into();
+                        g.stats.last_error =
+                            format!("MiniCPM 重连中 #{attempt} ({delay_ms}ms): {}", settings::redact_text(&reason));
+                    }
+                    DuplexEvent::Warning(w) => {
+                        g.stats.last_error = settings::redact_text(&w);
+                    }
+                    DuplexEvent::Closed { error, .. } => {
+                        g.stats.network_active = false;
+                        g.open_mic_tx = None;
+                        g.open_mic_stop = None;
+                        g.minicpm_cmd_tx = None;
+                        if let Some(err) = error {
+                            g.stats.state = "error".into();
+                            g.stats.last_error = settings::redact_text(&err);
+                        } else if g.stats.mode == "open_mic" {
+                            g.stats.state = "idle".into();
+                            g.stats.mode = "idle".into();
+                        }
+                    }
+                    _ => {}
+                }
+                g.touch();
+            })
+            .await;
+    });
+}
+
+pub fn drain_minicpm_audio(max_samples: usize) -> Vec<f32> {
+    let Ok(mut g) = engine().lock() else {
+        return Vec::new();
+    };
+    let take = max_samples.min(g.minicpm_audio_out.len());
+    g.minicpm_audio_out.drain(..take).collect()
+}
+
+pub fn take_minicpm_interrupt() -> bool {
+    let Ok(mut g) = engine().lock() else {
+        return false;
+    };
+    std::mem::take(&mut g.minicpm_interrupt)
+}
+
+pub fn poll_minicpm_tool_call() -> Option<String> {
+    let mut g = engine().lock().ok()?;
+    let req = g.minicpm_pending_tools.pop_front()?;
+    Some(
+        serde_json::json!({
+            "tool_call_id": req.tool_call_id,
+            "name": req.name,
+            "arguments": req.arguments,
+        })
+        .to_string(),
+    )
+}
+
+pub fn submit_minicpm_tool_result(tool_call_id: &str, content: &str) -> bool {
+    let Ok(g) = engine().lock() else {
+        return false;
+    };
+    if let Some(tx) = &g.minicpm_cmd_tx {
+        tx.send(crate::minicpm_duplex::DuplexCmd::ToolResult {
+            tool_call_id: tool_call_id.to_string(),
+            content: content.to_string(),
+        })
+        .is_ok()
+    } else {
+        false
+    }
 }
 
 fn spawn_open_mic_listener(

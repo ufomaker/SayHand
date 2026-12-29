@@ -90,6 +90,12 @@ object SayHandCore {
     external fun nativeQuotaStatus(): String
     external fun nativeRefreshQuota(): String
 
+    // MiniCPM-o 5.5 full-duplex audio output, barge-in interrupt & FC tool bridge
+    external fun nativeDrainMiniCpmAudio(maxSamples: Int): FloatArray
+    external fun nativeTakeMiniCpmInterruptFlag(): Boolean
+    external fun nativePollMiniCpmToolCall(): String
+    external fun nativeSubmitMiniCpmToolResult(toolCallId: String, content: String): Boolean
+
     fun getScreenMetrics(context: Context): Triple<Int, Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dpi = context.resources.displayMetrics.densityDpi
@@ -160,7 +166,8 @@ object SayHandCore {
         val defaultXiaomaUrl = BuildConfig.DEFAULT_XIAOMA_URL.trim()
         val defaultXiaomaKey = BuildConfig.DEFAULT_XIAOMA_KEY.trim()
         val defaultOfficialKey = BuildConfig.DEFAULT_OFFICIAL_OPENAI_KEY.trim()
-        if (defaultXiaomaUrl.isEmpty() && defaultXiaomaKey.isEmpty() && defaultOfficialKey.isEmpty()) {
+        val defaultMiniCpmKey = BuildConfig.DEFAULT_MINICPM_KEY.trim()
+        if (defaultXiaomaUrl.isEmpty() && defaultXiaomaKey.isEmpty() && defaultOfficialKey.isEmpty() && defaultMiniCpmKey.isEmpty()) {
             return
         }
 
@@ -174,6 +181,7 @@ object SayHandCore {
             val keysObj = current.optJSONObject("keys")
             val hasXiaoma = keysObj?.optJSONObject("xiaoma_key")?.optBoolean("has", false) == true
             val hasOfficial = keysObj?.optJSONObject("official_openai_key")?.optBoolean("has", false) == true
+            val hasMiniCpm = keysObj?.optJSONObject("minicpm_key")?.optBoolean("has", false) == true
             val curProviderUrl = current.optString("provider_url", "").trim()
             val curProviderModel = current.optString("provider_model", "").trim()
             val curXiaomaUrl = current.optString("xiaoma_url", "").trim()
@@ -196,6 +204,9 @@ object SayHandCore {
             if (defaultOfficialKey.isNotEmpty() && !hasOfficial) {
                 patch.put("official_openai_key", defaultOfficialKey)
             }
+            if (defaultMiniCpmKey.isNotEmpty() && !hasMiniCpm) {
+                patch.put("minicpm_key", defaultMiniCpmKey)
+            }
 
             if (patch.length() == 0) {
                 prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
@@ -212,19 +223,22 @@ object SayHandCore {
             val updatedKeys = updated.optJSONObject("keys")
             val xiaomaObj = updatedKeys?.optJSONObject("xiaoma_key")
             val officialObj = updatedKeys?.optJSONObject("official_openai_key")
+            val miniCpmObj = updatedKeys?.optJSONObject("minicpm_key")
             val xiaomaOk = defaultXiaomaKey.isEmpty() || xiaomaObj?.optBoolean("has", false) == true
             val officialOk = defaultOfficialKey.isEmpty() || officialObj?.optBoolean("has", false) == true
-            if (xiaomaOk && officialOk) {
+            val miniCpmOk = defaultMiniCpmKey.isEmpty() || miniCpmObj?.optBoolean("has", false) == true
+            if (xiaomaOk && officialOk && miniCpmOk) {
                 prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
                 Log.i(
                     TAG,
                     "preset defaults seeded: provider_url=${updated.optString("provider_url")} " +
                         "xiaoma_tail=${xiaomaObj?.optString("tail", "")} " +
                         "official_tail=${officialObj?.optString("tail", "")} " +
+                        "minicpm_tail=${miniCpmObj?.optString("tail", "")} " +
                         "plaintext_on_disk=${updated.optBoolean("plaintext_keys_on_disk", false)}",
                 )
             } else {
-                Log.w(TAG, "preset defaults seed incomplete: xiaomaOk=$xiaomaOk officialOk=$officialOk")
+                Log.w(TAG, "preset defaults seed incomplete: xiaomaOk=$xiaomaOk officialOk=$officialOk minicpmOk=$miniCpmOk")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "preset defaults seed error: ${t.javaClass.simpleName}: ${t.message}")

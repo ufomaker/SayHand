@@ -34,6 +34,7 @@ class VoiceForegroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
+    private var miniCpmPumpThread: Thread? = null
     private var loopActiveFlag: AtomicBoolean? = null
     private val activeCaptureId = AtomicLong(0L)
     private var activePttServiceToken: Long = 0L
@@ -241,6 +242,9 @@ class VoiceForegroundService : Service() {
             "capture started mode=$mode rate=$actualRate source=$sourceName sessionId=${record.audioSessionId} bufShorts=$readBufSize loopId=$loopId token=$pttToken",
         )
         notifyStateChanged()
+        if (mode == MODE_OPEN_MIC && SayHandCore.isLoaded) {
+            startMiniCpmPump(loopId, loopActive)
+        }
 
         captureThread = thread(name = "SayHandAudioCapture-$loopId", isDaemon = true) {
             val buf = ShortArray(readBufSize.coerceAtLeast(1024))
@@ -445,6 +449,84 @@ class VoiceForegroundService : Service() {
             }
         }
         currentLevel = 0f
+        miniCpmPumpThread?.interrupt()
+        miniCpmPumpThread = null
+        MiniCpmAudioPlayer.release()
+    }
+
+    private fun startMiniCpmPump(loopId: Long, loopActive: AtomicBoolean) {
+        miniCpmPumpThread?.interrupt()
+        miniCpmPumpThread = thread(name = "MiniCpmPump-$loopId", isDaemon = true) {
+            var lastReplySeq = 0L
+            while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
+                try {
+                    if (SayHandCore.nativeTakeMiniCpmInterruptFlag()) {
+                        MiniCpmAudioPlayer.flush()
+                        SubtitleStore.append(SubtitleStore.Kind.STATUS, "已打断播放", replaceLastIfSameKind = true)
+                    }
+                    val pcm = SayHandCore.nativeDrainMiniCpmAudio(4800)
+                    if (pcm.isNotEmpty()) {
+                        MiniCpmAudioPlayer.enqueue(pcm, 24000)
+                    }
+                    val toolRaw = SayHandCore.nativePollMiniCpmToolCall()
+                    if (toolRaw.isNotBlank()) {
+                        handleMiniCpmToolCall(toolRaw)
+                    }
+                    val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
+                    val rSeq = st.optLong("live_reply_seq", 0L)
+                    if (rSeq > lastReplySeq) {
+                        lastReplySeq = rSeq
+                        val replyTxt = st.optString("live_reply_caption", "").trim()
+                        if (replyTxt.isNotEmpty()) {
+                            SubtitleStore.append(SubtitleStore.Kind.REPLY, replyTxt, replaceLastIfSameKind = true)
+                        }
+                    }
+                    Thread.sleep(if (pcm.isNotEmpty()) 25L else 60L)
+                } catch (_: InterruptedException) {
+                    break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "MiniCpm pump error: ${t.javaClass.simpleName}: ${t.message}")
+                    try { Thread.sleep(150L) } catch (_: InterruptedException) { break }
+                }
+            }
+        }
+    }
+
+    private fun handleMiniCpmToolCall(rawJson: String) {
+        try {
+            val obj = org.json.JSONObject(rawJson)
+            val id = obj.optString("tool_call_id", "").trim()
+            val name = obj.optString("name", "").trim()
+            val args = obj.optJSONObject("arguments") ?: org.json.JSONObject()
+            if (id.isEmpty()) return
+            val result = when (name) {
+                "run_desktop_task" -> {
+                    val task = args.optString("task", "").trim()
+                    if (task.isEmpty()) {
+                        org.json.JSONObject().put("status", "error").put("message", "缺少 task 参数")
+                    } else {
+                        val started = AgentRunner.start(applicationContext, task)
+                        SubtitleStore.append(SubtitleStore.Kind.STATUS, "执行任务：$task")
+                        org.json.JSONObject().put("status", if (started) "started" else "failed").put("task", task)
+                    }
+                }
+                "open_app" -> {
+                    val appName = args.optString("name", "").trim()
+                    val started = if (appName.isNotEmpty()) {
+                        AgentRunner.start(applicationContext, "打开 $appName")
+                    } else false
+                    org.json.JSONObject().put("status", if (started) "started" else "failed").put("app", appName)
+                }
+                "stop_current_task" -> {
+                    AgentRunner.stop()
+                    org.json.JSONObject().put("status", "stopped")
+                }
+                else -> org.json.JSONObject().put("status", "error").put("message", "未支持的工具: $name")
+            }
+            SayHandCore.nativeSubmitMiniCpmToolResult(id, result.toString())
+        } catch (t: Throwable) {
+            Log.w(TAG, "handleMiniCpmToolCall failed: ${t.message}")
+        }
     }
 
     private fun stopEverything(preserveError: Boolean = false) {

@@ -23,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
+pub const MINICPM_MODEL: &str = "minicpm-o-5.5";
 
 pub const DEFAULT_PROVIDER_URL: &str = ""; // Xiaoma gateway URL is user-configured (not hardcoded in repo)
 pub const DEFAULT_PROVIDER_MODEL: &str = "gpt-6.1-terra";
@@ -42,19 +44,21 @@ pub const KEY_OFFICIAL_DEEPSEEK: &str = "official_deepseek_key";
 pub const KEY_CUSTOM: &str = "custom_key";
 pub const KEY_VOICE_OPENAI: &str = "voice_openai_key";
 pub const KEY_VOICE_DEEPSEEK: &str = "voice_deepseek_key";
+pub const KEY_MINICPM: &str = "minicpm_key";
 pub const KEY_ADMIN: &str = "admin_key";
 
 /// Legacy shared key field/file names kept strictly for one-time migration and backward-compat input.
 pub const KEY_PROVIDER: &str = "provider_key";
 pub const KEY_VOICE: &str = "voice_key";
 
-pub const ALL_KEY_SLOTS: [&str; 7] = [
+pub const ALL_KEY_SLOTS: [&str; 8] = [
     KEY_XIAOMA,
     KEY_OFFICIAL_OPENAI,
     KEY_OFFICIAL_DEEPSEEK,
     KEY_CUSTOM,
     KEY_VOICE_OPENAI,
     KEY_VOICE_DEEPSEEK,
+    KEY_MINICPM,
     KEY_ADMIN,
 ];
 
@@ -121,6 +125,7 @@ pub struct AndroidSettings {
     pub transcribe_model: String,
     pub voice_openai_key: String,
     pub voice_deepseek_key: String,
+    pub minicpm_key: String,
     pub admin_key: String,
     pub twice: bool,
     pub voice_mode: String,
@@ -150,6 +155,7 @@ impl Default for AndroidSettings {
             transcribe_model: p.transcribe_model,
             voice_openai_key: String::new(),
             voice_deepseek_key: String::new(),
+            minicpm_key: String::new(),
             admin_key: String::new(),
             twice: p.twice,
             voice_mode: p.voice_mode,
@@ -212,6 +218,7 @@ impl AndroidSettings {
             KEY_CUSTOM => &self.custom_key,
             KEY_VOICE_OPENAI => &self.voice_openai_key,
             KEY_VOICE_DEEPSEEK => &self.voice_deepseek_key,
+            KEY_MINICPM => &self.minicpm_key,
             KEY_ADMIN => &self.admin_key,
             _ => "",
         }
@@ -225,6 +232,7 @@ impl AndroidSettings {
             KEY_CUSTOM => Some(&mut self.custom_key),
             KEY_VOICE_OPENAI => Some(&mut self.voice_openai_key),
             KEY_VOICE_DEEPSEEK => Some(&mut self.voice_deepseek_key),
+            KEY_MINICPM => Some(&mut self.minicpm_key),
             KEY_ADMIN => Some(&mut self.admin_key),
             _ => None,
         }
@@ -283,6 +291,7 @@ pub fn slot_display_label(slot: &str) -> &'static str {
         KEY_CUSTOM => "自定义主模型 API Key",
         KEY_VOICE_OPENAI => "官方 OpenAI 语音 Key",
         KEY_VOICE_DEEPSEEK => "官方 DeepSeek 语音 Key",
+        KEY_MINICPM => "面壁 MiniCPM-o 5.5 API Key",
         KEY_ADMIN => "OpenAI Admin Key",
         _ => "API Key",
     }
@@ -303,8 +312,15 @@ pub fn effective_provider_key(s: &AndroidSettings) -> Result<Key> {
     Key::from(slot, val)
 }
 
+pub fn is_modelbest_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("api.modelbest.cn") || lower.contains("api.modelbest.ai")
+}
+
 pub fn active_voice_slot_for_url(url: &str) -> Option<&'static str> {
-    if same_url(url, OPENAI_URL) {
+    if is_modelbest_url(url) {
+        Some(KEY_MINICPM)
+    } else if same_url(url, OPENAI_URL) {
         Some(KEY_VOICE_OPENAI)
     } else if same_url(url, DEEPSEEK_URL) {
         Some(KEY_VOICE_DEEPSEEK)
@@ -322,6 +338,13 @@ fn active_voice_target_url(s: &AndroidSettings) -> &str {
 }
 
 fn effective_voice_key_raw<'a>(s: &'a AndroidSettings, target_url: &str) -> Option<(&'static str, &'a str, bool)> {
+    if is_modelbest_url(target_url) {
+        let dedicated = s.minicpm_key.trim();
+        if !dedicated.is_empty() {
+            return Some((KEY_MINICPM, dedicated, false));
+        }
+        return None;
+    }
     if same_url(target_url, OPENAI_URL) {
         let dedicated = s.voice_openai_key.trim();
         if !dedicated.is_empty() {
@@ -1090,7 +1113,9 @@ pub fn effective_voice_key(s: &AndroidSettings, target_url: &str) -> Result<Key>
     if let Some((slot, raw, _)) = effective_voice_key_raw(s, target_url) {
         return Key::from(slot, raw);
     }
-    if same_url(target_url, OPENAI_URL) {
+    if is_modelbest_url(target_url) {
+        bail!("未填写面壁 MiniCPM-o 5.5 API Key（请在设置页 MiniCPM 语音选项下填写）");
+    } else if same_url(target_url, OPENAI_URL) {
         bail!("未填写官方 OpenAI 语音/主模型 API Key（请在设置页填写）");
     } else if same_url(target_url, DEEPSEEK_URL) {
         bail!("未填写官方 DeepSeek 语音/主模型 API Key（请在设置页填写）");

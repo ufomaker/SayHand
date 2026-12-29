@@ -41,6 +41,7 @@ object KeystoreHelper {
         "custom_key" to "sayhand_key_custom_v1",
         "voice_openai_key" to "sayhand_key_voice_openai_v1",
         "voice_deepseek_key" to "sayhand_key_voice_deepseek_v1",
+        "minicpm_key" to "sayhand_key_minicpm_v1",
         "admin_key" to "sayhand_key_admin_v1",
     )
 

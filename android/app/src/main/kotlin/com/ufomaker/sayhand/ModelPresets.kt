@@ -9,6 +9,8 @@ import org.json.JSONObject
 object ModelPresets {
     const val OPENAI_URL = "https://api.openai.com/v1"
     const val DEEPSEEK_URL = "https://api.deepseek.com"
+    const val MINICPM_URL = "wss://api.modelbest.cn/v1/realtime"
+    const val MINICPM_MODEL = "minicpm-o-5.5"
     const val XIAOMA_DEFAULT_HINT = "http://192.168.x.x:3425/v1"
 
     data class ModelPreset(
@@ -85,6 +87,17 @@ object ModelPresets {
 
     val VOICES = listOf(
         VoicePreset(
+            id = "minicpm",
+            label = "MiniCPM-o 5.5 全双工",
+            shortLabel = "MiniCPM 5.5",
+            defaultLiveUrl = MINICPM_URL,
+            defaultLiveModel = MINICPM_MODEL,
+            defaultTranscribeUrl = OPENAI_URL,
+            defaultTranscribeModel = "gpt-transcribe",
+            defaultVoiceMode = "open_mic",
+            subtitle = "0.30积分/分钟 · api.modelbest.cn · FC双工",
+        ),
+        VoicePreset(
             id = "gpt_live",
             label = "实时语音 GPT",
             shortLabel = "实时 GPT",
@@ -158,6 +171,7 @@ object ModelPresets {
         val lm = liveModel.trim()
         val tm = transcribeModel.trim()
         return when {
+            lm.equals(MINICPM_MODEL, ignoreCase = true) || liveUrl.contains("modelbest", ignoreCase = true) -> "minicpm"
             sameUrl(liveUrl, DEEPSEEK_URL) || sameUrl(transcribeUrl, DEEPSEEK_URL) -> "deepseek_open"
             tm == "codex/codex-transcribe" || (lm.isEmpty() && !sameUrl(transcribeUrl, OPENAI_URL) && transcribeUrl.isNotBlank()) -> "ptt_xiaoma"
             sameUrl(liveUrl, OPENAI_URL) && (lm == "gpt-live-1.2" || tm == "gpt-transcribe") -> "gpt_live"
