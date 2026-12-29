@@ -4,17 +4,22 @@
 mod accounts;
 mod action;
 mod agent;
+#[cfg(target_os = "android")]
+mod android;
 mod annotate;
 mod annotate_demo;
-#[cfg_attr(not(windows), path = "macos/annotate_window.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/annotate_window.rs")]
+#[cfg_attr(target_os = "android", path = "android/annotate_window.rs")]
 mod annotate_window;
 mod app;
 mod audio;
 mod auth;
-#[cfg_attr(not(any(windows, target_os = "macos")), path = "macos/ball.rs")]
+#[cfg_attr(target_os = "android", path = "android/ball.rs")]
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "android")), path = "macos/ball.rs")]
 mod ball;
 mod bench;
-#[cfg_attr(not(windows), path = "macos/capture.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/capture.rs")]
+#[cfg_attr(target_os = "android", path = "android/capture.rs")]
 mod capture;
 mod chatgpt;
 mod chord;
@@ -45,21 +50,25 @@ mod prompts;
 mod proxy;
 mod quota;
 mod replay;
-#[cfg_attr(not(windows), path = "macos/settings_window.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/settings_window.rs")]
+#[cfg_attr(target_os = "android", path = "android/settings_window.rs")]
 mod settings_window;
 mod sim;
 mod start_menu;
 mod track;
 mod transcriber;
-#[cfg_attr(not(windows), path = "macos/tray.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/tray.rs")]
+#[cfg_attr(target_os = "android", path = "android/tray.rs")]
 mod tray;
 mod trouble;
-#[cfg_attr(not(windows), path = "macos/type_box.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/type_box.rs")]
+#[cfg_attr(target_os = "android", path = "android/type_box.rs")]
 mod type_box;
 mod ui;
 mod vision;
 mod voice;
-#[cfg_attr(not(windows), path = "macos/wincrypt.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/wincrypt.rs")]
+#[cfg_attr(target_os = "android", path = "android/wincrypt.rs")]
 mod wincrypt;
 mod write_along;
 

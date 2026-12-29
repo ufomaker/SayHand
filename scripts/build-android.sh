@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
+API=26
+PROFILE="${PROFILE:-release}"
+APP_VERSION="0.1.0"
+
+if [[ ! -d "$NDK" ]]; then
+    echo "ERROR: Android NDK not found at $NDK" >&2
+    exit 1
+fi
+
+HOST_TAG="darwin-x86_64"
+if [[ ! -d "$NDK/toolchains/llvm/prebuilt/$HOST_TAG" ]]; then
+    HOST_TAG="$(ls "$NDK/toolchains/llvm/prebuilt" | head -n 1)"
+fi
+TC="$NDK/toolchains/llvm/prebuilt/$HOST_TAG"
+
+export PATH="$TC/bin:$PATH"
+export ANDROID_HOME="$SDK"
+export ANDROID_SDK_ROOT="$SDK"
+export ANDROID_NDK_HOME="$NDK"
+export CC_aarch64_linux_android="$TC/bin/aarch64-linux-android${API}-clang"
+export CXX_aarch64_linux_android="$TC/bin/aarch64-linux-android${API}-clang++"
+export AR_aarch64_linux_android="$TC/bin/llvm-ar"
+export RANLIB_aarch64_linux_android="$TC/bin/llvm-ranlib"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/bin/aarch64-linux-android${API}-clang"
+export CMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
+
+echo "==> [1/3] Building Rust core (aarch64-linux-android, $PROFILE)"
+CARGO_FLAGS=(--lib --target aarch64-linux-android)
+if [[ "$PROFILE" == "release" ]]; then
+    CARGO_FLAGS+=(--release)
+fi
+(cd "$ROOT" && cargo build "${CARGO_FLAGS[@]}")
+
+SO_SRC="$ROOT/target/aarch64-linux-android/$PROFILE/libsayhand.so"
+LIBCXX_SRC="$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+JNI_DST="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
+mkdir -p "$JNI_DST"
+cp "$SO_SRC" "$JNI_DST/libsayhand.so"
+cp "$LIBCXX_SRC" "$JNI_DST/libc++_shared.so"
+echo "==> Copied libsayhand.so ($(du -h "$JNI_DST/libsayhand.so" | cut -f1)) and libc++_shared.so ($(du -h "$JNI_DST/libc++_shared.so" | cut -f1))"
+
+echo "==> [2/3] Building Android APK"
+GRADLE_BIN=""
+if [[ -x "$ROOT/android/gradlew" ]]; then
+    GRADLE_BIN="$ROOT/android/gradlew"
+else
+    GRADLE_BIN="$(ls "$HOME"/.gradle/wrapper/dists/gradle-9.1.0-all/*/gradle-9.1.0/bin/gradle 2>/dev/null | head -n 1 || true)"
+fi
+if [[ -z "$GRADLE_BIN" || ! -x "$GRADLE_BIN" ]]; then
+    GRADLE_BIN="$(command -v gradle || true)"
+fi
+if [[ -z "$GRADLE_BIN" ]]; then
+    echo "ERROR: Neither gradlew nor gradle 9.1.0 found" >&2
+    exit 1
+fi
+
+JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home -v 17 2>/dev/null || true)}"
+export JAVA_HOME
+
+printf "sdk.dir=%s\n" "$SDK" > "$ROOT/android/local.properties"
+
+GRADLE_TASK="assembleRelease"
+APK_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+if [[ "$PROFILE" == "debug" ]]; then
+    GRADLE_TASK="assembleDebug"
+    APK_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+fi
+(cd "$ROOT/android" && "$GRADLE_BIN" --no-daemon "$GRADLE_TASK")
+
+echo "==> [3/3] Copying APK to dist/"
+mkdir -p "$ROOT/dist"
+OUT_APK="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-a0.apk"
+cp "$APK_SRC" "$OUT_APK"
+ls -lh "$OUT_APK"
+shasum -a 256 "$OUT_APK"

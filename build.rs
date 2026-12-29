@@ -15,6 +15,11 @@ fn main() {
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")
                 .compile("sayhand_macos_bridge");
+            // When the package also defines `[lib]` (used for Android cdylib), Cargo attaches
+            // `rustc-link-lib` from build.rs to the library target rather than standalone bins/tests.
+            let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+            let archive = format!("{out_dir}/libsayhand_macos_bridge.a");
+            println!("cargo:rustc-link-arg={archive}");
             for fw in [
                 "AVFoundation",
                 "ScreenCaptureKit",
@@ -33,6 +38,8 @@ fn main() {
                 "Network",
             ] {
                 println!("cargo:rustc-link-lib=framework={fw}");
+                println!("cargo:rustc-link-arg=-framework");
+                println!("cargo:rustc-link-arg={fw}");
             }
         }
     }
