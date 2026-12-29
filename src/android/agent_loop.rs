@@ -641,14 +641,11 @@ fn resolve_auth_and_url(cfg: &settings::AndroidSettings) -> Result<(Auth, String
     if url.is_empty() {
         bail!("未配置主模型网关/接口地址（请在设置页填写 provider_url）");
     }
-    if cfg.provider_key.trim().is_empty() {
-        bail!("未填写主模型 API Key（请在设置页填写后重试）");
-    }
     let model = cfg.provider_model.trim().to_string();
     if model.is_empty() {
         bail!("未配置主模型名称（请在设置页选择或填写模型）");
     }
-    let key = Key::from("PROVIDER_API_KEY", &cfg.provider_key)?;
+    let key = settings::effective_provider_key(&cfg)?;
     Ok((Auth::Key(key), url, model))
 }
 
@@ -796,6 +793,8 @@ pub fn plan_step_blocking(
     };
 
     let cfg = settings::current();
+    let key_slot = settings::active_provider_slot(&cfg);
+    let key_tail = settings::key_tail(cfg.key_slot(key_slot));
     let (auth, base_url, model) = match resolve_auth_and_url(&cfg) {
         Ok(v) => v,
         Err(e) => return StepResponse::err(format!("{e:#}"), false),
@@ -881,6 +880,8 @@ pub fn plan_step_blocking(
                         "step": step,
                         "max_steps": max_steps,
                         "model": model,
+                        "key_slot": key_slot,
+                        "key_tail": key_tail,
                         "api": api,
                         "ms": ms,
                         "kb": image_kb,
@@ -914,6 +915,8 @@ pub fn plan_step_blocking(
                         "step": step,
                         "max_steps": max_steps,
                         "model": model,
+                        "key_slot": key_slot,
+                        "key_tail": key_tail,
                         "ms": ms,
                         "kb": image_kb,
                         "error": msg,

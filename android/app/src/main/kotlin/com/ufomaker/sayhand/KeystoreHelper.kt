@@ -11,12 +11,18 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Android Keystore backed AES-256-GCM envelope encryption for SayHand secrets.
  *
+ * Each model/voice key slot uses its own dedicated Android Keystore AES-256 key alias so
+ * Xiaoma gateway, official OpenAI, official DeepSeek, and custom keys stay isolated at the
+ * Keystore level as well as on disk.
+ *
  * Wire format:
  *   magic (4 bytes: "SHKS") | version (1 byte: 0x01) | ivLen (1 byte: 12) | iv (ivLen bytes) | ciphertext+tag
  *
  * Static JVM signatures exposed to Rust JNI (`src/android/wincrypt.rs`):
  *   - `seal([B)[B`
  *   - `unseal([B)[B`
+ *   - `sealFor(Ljava/lang/String;[B)[B`
+ *   - `unsealFor(Ljava/lang/String;[B)[B`
  *   - `isAvailable()Z`
  */
 object KeystoreHelper {
@@ -28,17 +34,30 @@ object KeystoreHelper {
     private val MAGIC = byteArrayOf('S'.code.toByte(), 'H'.code.toByte(), 'K'.code.toByte(), 'S'.code.toByte())
     private val keyLock = Any()
 
-    private fun getOrCreateKey(): SecretKey {
+    private val SLOT_ALIASES = mapOf(
+        "xiaoma_key" to "sayhand_key_xiaoma_v1",
+        "official_openai_key" to "sayhand_key_official_openai_v1",
+        "official_deepseek_key" to "sayhand_key_official_deepseek_v1",
+        "custom_key" to "sayhand_key_custom_v1",
+        "voice_openai_key" to "sayhand_key_voice_openai_v1",
+        "voice_deepseek_key" to "sayhand_key_voice_deepseek_v1",
+        "admin_key" to "sayhand_key_admin_v1",
+    )
+
+    private fun resolveAlias(slot: String): String =
+        SLOT_ALIASES[slot] ?: throw IllegalArgumentException("Unknown keystore slot: $slot")
+
+    private fun getOrCreateKey(alias: String): SecretKey {
         synchronized(keyLock) {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER)
             ks.load(null)
-            val existing = ks.getKey(KEY_ALIAS, null)
+            val existing = ks.getKey(alias, null)
             if (existing is SecretKey) {
                 return existing
             }
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
             val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -51,9 +70,8 @@ object KeystoreHelper {
         }
     }
 
-    @JvmStatic
-    fun seal(plain: ByteArray): ByteArray {
-        val key = getOrCreateKey()
+    private fun sealWithAlias(alias: String, plain: ByteArray): ByteArray {
+        val key = getOrCreateKey(alias)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -68,8 +86,7 @@ object KeystoreHelper {
         return out
     }
 
-    @JvmStatic
-    fun unseal(sealed: ByteArray): ByteArray {
+    private fun unsealWithAlias(alias: String, sealed: ByteArray): ByteArray {
         require(sealed.size >= MAGIC.size + 2 + 12 + 16) { "Sealed payload too short" }
         for (i in MAGIC.indices) {
             require(sealed[i] == MAGIC[i]) { "Unrecognized keystore envelope header" }
@@ -82,11 +99,23 @@ object KeystoreHelper {
         require(sealed.size >= headerLen + ivLen + 16) { "Truncated keystore envelope" }
         val iv = sealed.copyOfRange(headerLen, headerLen + ivLen)
         val ciphertext = sealed.copyOfRange(headerLen + ivLen, sealed.size)
-        val key = getOrCreateKey()
+        val key = getOrCreateKey(alias)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         return cipher.doFinal(ciphertext)
     }
+
+    @JvmStatic
+    fun seal(plain: ByteArray): ByteArray = sealWithAlias(KEY_ALIAS, plain)
+
+    @JvmStatic
+    fun unseal(sealed: ByteArray): ByteArray = unsealWithAlias(KEY_ALIAS, sealed)
+
+    @JvmStatic
+    fun sealFor(slot: String, plain: ByteArray): ByteArray = sealWithAlias(resolveAlias(slot), plain)
+
+    @JvmStatic
+    fun unsealFor(slot: String, sealed: ByteArray): ByteArray = unsealWithAlias(resolveAlias(slot), sealed)
 
     @JvmStatic
     fun isAvailable(): Boolean = try {

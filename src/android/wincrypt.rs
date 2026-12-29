@@ -118,3 +118,55 @@ pub fn unseal(sealed: &[u8]) -> Result<Vec<u8>> {
     }
     call_keystore_bytes("unseal", sealed)
 }
+
+fn call_keystore_slot_bytes(method: &'static str, slot: &str, input: &[u8]) -> Result<Vec<u8>> {
+    let bridge = BRIDGE
+        .get()
+        .context("Android Keystore 桥接尚未初始化")?;
+    let slot_owned = slot.to_string();
+    bridge
+        .vm
+        .attach_current_thread(|env| -> Result<Vec<u8>, jni::errors::Error> {
+            let j_slot = env.new_string(&slot_owned)?;
+            let j_in = env.byte_array_from_slice(input)?;
+            let ret = match method {
+                "sealFor" => env.call_static_method(
+                    &bridge.helper_class,
+                    jni_str!("sealFor"),
+                    jni_sig!("(Ljava/lang/String;[B)[B"),
+                    &[JValue::Object(&j_slot), JValue::Object(&j_in)],
+                ),
+                _ => env.call_static_method(
+                    &bridge.helper_class,
+                    jni_str!("unsealFor"),
+                    jni_sig!("(Ljava/lang/String;[B)[B"),
+                    &[JValue::Object(&j_slot), JValue::Object(&j_in)],
+                ),
+            };
+            let val = match ret {
+                Ok(v) => v,
+                Err(e) => {
+                    env.exception_clear();
+                    return Err(e);
+                }
+            };
+            let obj = val.l()?;
+            if obj.is_null() {
+                return Err(jni::errors::Error::NullPtr("KeystoreHelper returned null"));
+            }
+            let arr = unsafe { JByteArray::from_raw(env, obj.into_raw()) };
+            env.convert_byte_array(arr)
+        })
+        .map_err(|e| anyhow!("Android Keystore {method}({slot}) 失败: {e}"))
+}
+
+pub fn seal_slot(slot: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    call_keystore_slot_bytes("sealFor", slot, plain)
+}
+
+pub fn unseal_slot(slot: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    if sealed.is_empty() {
+        bail!("待解密内容为空");
+    }
+    call_keystore_slot_bytes("unsealFor", slot, sealed)
+}

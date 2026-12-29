@@ -1,6 +1,31 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.3 / `versionCode=10`）
+## 当前状态（Android `android-port` v1.0.4 / `versionCode=11` + Mac `feat-dock-app`）
+- **已完成双端「每个主模型预设独立存 Key / 独立 Keystore/Keychain / 切换不串 / 界面显示尾号」代码实现与 Android APK 打包（release + debug）及 Mac release 二进制编译。**
+- **待环境解锁/连接后完成两项收尾验收**：
+  1. Mac 登录钥匙串在当前非交互会话中锁定（`User interaction is not allowed` / `errSecInternalComponent`），未执行 `WeChatMoments Local` 签名打包、真 Keychain 单测与 `SayHand.app` 重启。
+  2. `adb devices -l` 与 `adb mdns services` 均为空，未执行手机装机、界面目检及「切换官方不再 401」真机验证。
+
+### 本次改动（v1.0.4, `versionCode 10 -> 11`）
+1. **Android 端（`android-port`）**：
+   - `KeystoreHelper.kt` & `src/android/wincrypt.rs`：新增 `sealFor(slot, plain)` / `unsealFor(slot, sealed)` 及 Rust `seal_slot` / `unseal_slot`，为每个槽位分配独立 `AndroidKeyStore` AES-256-GCM 别名（`sayhand_key_xiaoma_v1`、`sayhand_key_official_openai_v1`、`sayhand_key_official_deepseek_v1`、`sayhand_key_custom_v1`、`sayhand_key_voice_openai_v1`、`sayhand_key_voice_deepseek_v1`、`sayhand_key_admin_v1`），保留原 `sayhand_master_key_v1` 兼容 `chatgpt.dat` 与旧文件迁移。
+   - `src/android/settings.rs`：拆分为独立文件 `secrets/<slot>.dat`；新增 `detect_model_preset`、`preset_key_slot`、`active_provider_slot`、`effective_provider_key`（切换预设严格读取对应槽位，绝不跨预设回退）、`key_tail`（len≤4 `****`、5..8 `···xx`、≥9 `····xxxx`）；`effective_voice_key` 按目标 URL 隔离不串；支持记住 `xiaoma_url` 并自动迁移旧版明文及旧 `provider_key.dat` / `voice_key.dat`；`redacted_json` 新增 `keys` 全槽位掩码状态。
+   - `src/android/agent_loop.rs` & `src/android/quota_bridge.rs`：改用 `effective_provider_key` 与对应官方槽位 Key，日志记录 `key_slot` 与脱敏 `key_tail`（无明文）。
+   - `SettingsActivity.kt`：每个主模型与语音预设卡片徽章直接显示各自已存尾号（如 `已存 ····xxxx` / `复用 ····xxxx`）；切换预设/语音时清空输入框防止误存；保存时仅写入当前预设对应槽位；清除按钮仅清除当前槽位。
+   - 版本号：`android/app/build.gradle.kts` `versionCode = 11` / `versionName = "1.0.4"`；`scripts/build-android.sh` `APP_VERSION="1.0.4"` / `MILESTONE="preset-keys"`。
+   - 打包产物：
+     - `dist/SayHand-1.0.4-android-arm64-preset-keys-release.apk`（**21M**，V3 签名，`versionCode='11'` `versionName='1.0.4'`）：SHA-256 `3d3cbca025b87264bbc6ff1c8826bc9ab3480bc3df4b425a817d41dcd02cfd98`
+     - `dist/SayHand-1.0.4-android-arm64-preset-keys-debug.apk`（**22M**）：SHA-256 `ce9aed22222b9e286594d82db4bc1826e0f401369d035d9e03708d4782e9c86e`
+2. **Mac 端（`.worktrees/mac-fix`, `feat-dock-app`）**：
+   - `src/macos/wincrypt.rs`：新增 `seal_for` / `unseal_for`，每个 Key 使用独立 macOS Keychain service（`com.sayhand.key.<slot>`），`unseal_for` 自动兼容回退解密旧 `com.sayhand.master-key` 密文。
+   - `src/key.rs`：`Safe::get` / `Safe::put` 切到 `unseal_for` / `seal_for`；新增 `Key::tail_mask` 与 `Key::info_with_safe`（只返回来源和尾号）。
+   - `src/accounts.rs`：补齐 `official_ds`（官方 DeepSeek，`deepseek-flash`，`DEEPSEEK_API_KEY`）主模型预设；`key_info_json` 输出 `tail` 字段；补充独立存储、切换不串、尾号脱敏及旧密文回退单测。
+   - `assets/settings.html`：预设卡片与输入框占位符显示各自已存尾号（如 `已存 ····xxxx · Keychain`）；`pickPreset` / `pickVoice` 切换时清空未保存输入防串。
+   - Release 二进制 `target/release/sayhand`（27M）编译 0 errors；待桌面解锁钥匙串后运行 `./scripts/package-macos.sh && open dist/SayHand.app`。
+
+---
+
+## 历史记录（Android `android-port` v1.0.3 / `versionCode=10`）
 - **已完成代码实现、打包（debug + release）与 Android Rust 单测编译，待手机重新连接 USB/ADB 后装机并做真机闭环验证。**
 
 ### 本次改动（v1.0.3, `versionCode 9 -> 10`）

@@ -1,10 +1,18 @@
-//! Android A3 settings with Android Keystore encrypted secret storage and automatic A2 migration.
+//! Android settings with per-preset Android Keystore encrypted secret storage and migration.
 //!
 //! - Non-secret settings live in `<files_dir>/settings.json` (mode 0600).
-//! - Secret keys (`provider_key`, `voice_key`, `admin_key`) are encrypted via `wincrypt::seal`
-//!   (Android Keystore AES-256-GCM) and stored in `<files_dir>/secrets/<name>.dat` (mode 0600).
-//! - On startup, any legacy A2 plaintext keys inside `settings.json` are migrated to Keystore
-//!   and stripped from `settings.json` atomically.
+//! - Each model/voice key slot is encrypted with its OWN dedicated Android Keystore AES-256-GCM
+//!   alias via `wincrypt::seal_slot` and stored in its own file `<files_dir>/secrets/<slot>.dat`:
+//!     - `xiaoma_key`            -> `sayhand_key_xiaoma_v1`
+//!     - `official_openai_key`   -> `sayhand_key_official_openai_v1`
+//!     - `official_deepseek_key` -> `sayhand_key_official_deepseek_v1`
+//!     - `custom_key`            -> `sayhand_key_custom_v1`
+//!     - `voice_openai_key`      -> `sayhand_key_voice_openai_v1`
+//!     - `voice_deepseek_key`    -> `sayhand_key_voice_deepseek_v1`
+//!     - `admin_key`             -> `sayhand_key_admin_v1`
+//! - Switching presets automatically uses the matching slot and never mixes keys across providers.
+//! - On startup, legacy A2 plaintext keys in `settings.json` and legacy A3 shared
+//!   `provider_key.dat` / `voice_key.dat` are migrated to per-slot Keystore storage atomically.
 
 use crate::config::OPENAI_URL;
 use crate::key::Key;
@@ -13,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+
+pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 pub const DEFAULT_PROVIDER_URL: &str = ""; // Xiaoma gateway URL is user-configured (not hardcoded in repo)
 pub const DEFAULT_PROVIDER_MODEL: &str = "gpt-6.1-terra";
@@ -25,15 +35,36 @@ pub const DEFAULT_AUTH_MODE: &str = "api_key";
 pub const DEFAULT_SAMPLE_RATE: u32 = 16000;
 pub const DEFAULT_REFRESH_S: u64 = 300;
 
+/// Per-preset isolated secret slots (each backed by its own Keystore alias and `.dat` file).
+pub const KEY_XIAOMA: &str = "xiaoma_key";
+pub const KEY_OFFICIAL_OPENAI: &str = "official_openai_key";
+pub const KEY_OFFICIAL_DEEPSEEK: &str = "official_deepseek_key";
+pub const KEY_CUSTOM: &str = "custom_key";
+pub const KEY_VOICE_OPENAI: &str = "voice_openai_key";
+pub const KEY_VOICE_DEEPSEEK: &str = "voice_deepseek_key";
+pub const KEY_ADMIN: &str = "admin_key";
+
+/// Legacy shared key field/file names kept strictly for one-time migration and backward-compat input.
 pub const KEY_PROVIDER: &str = "provider_key";
 pub const KEY_VOICE: &str = "voice_key";
-pub const KEY_ADMIN: &str = "admin_key";
+
+pub const ALL_KEY_SLOTS: [&str; 7] = [
+    KEY_XIAOMA,
+    KEY_OFFICIAL_OPENAI,
+    KEY_OFFICIAL_DEEPSEEK,
+    KEY_CUSTOM,
+    KEY_VOICE_OPENAI,
+    KEY_VOICE_DEEPSEEK,
+    KEY_ADMIN,
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedSettings {
     pub provider_url: String,
     pub provider_model: String,
+    /// Remembered Xiaoma gateway URL so switching Official -> Xiaoma restores it automatically.
+    pub xiaoma_url: String,
     /// "api_key" | "chatgpt"
     pub auth_mode: String,
     pub live_url: String,
@@ -56,6 +87,7 @@ impl Default for PersistedSettings {
         Self {
             provider_url: DEFAULT_PROVIDER_URL.into(),
             provider_model: DEFAULT_PROVIDER_MODEL.into(),
+            xiaoma_url: String::new(),
             auth_mode: DEFAULT_AUTH_MODE.into(),
             live_url: DEFAULT_LIVE_URL.into(),
             live_model: DEFAULT_LIVE_MODEL.into(),
@@ -77,13 +109,18 @@ impl Default for PersistedSettings {
 pub struct AndroidSettings {
     pub provider_url: String,
     pub provider_model: String,
-    pub provider_key: String,
+    pub xiaoma_url: String,
+    pub xiaoma_key: String,
+    pub official_openai_key: String,
+    pub official_deepseek_key: String,
+    pub custom_key: String,
     pub auth_mode: String,
     pub live_url: String,
     pub live_model: String,
     pub transcribe_url: String,
     pub transcribe_model: String,
-    pub voice_key: String,
+    pub voice_openai_key: String,
+    pub voice_deepseek_key: String,
     pub admin_key: String,
     pub twice: bool,
     pub voice_mode: String,
@@ -101,13 +138,18 @@ impl Default for AndroidSettings {
         Self {
             provider_url: p.provider_url,
             provider_model: p.provider_model,
-            provider_key: String::new(),
+            xiaoma_url: p.xiaoma_url,
+            xiaoma_key: String::new(),
+            official_openai_key: String::new(),
+            official_deepseek_key: String::new(),
+            custom_key: String::new(),
             auth_mode: p.auth_mode,
             live_url: p.live_url,
             live_model: p.live_model,
             transcribe_url: p.transcribe_url,
             transcribe_model: p.transcribe_model,
-            voice_key: String::new(),
+            voice_openai_key: String::new(),
+            voice_deepseek_key: String::new(),
             admin_key: String::new(),
             twice: p.twice,
             voice_mode: p.voice_mode,
@@ -126,6 +168,7 @@ impl AndroidSettings {
         PersistedSettings {
             provider_url: self.provider_url.clone(),
             provider_model: self.provider_model.clone(),
+            xiaoma_url: self.xiaoma_url.clone(),
             auth_mode: self.auth_mode.clone(),
             live_url: self.live_url.clone(),
             live_model: self.live_model.clone(),
@@ -145,6 +188,7 @@ impl AndroidSettings {
     fn apply_persisted(&mut self, p: PersistedSettings) {
         self.provider_url = p.provider_url;
         self.provider_model = p.provider_model;
+        self.xiaoma_url = p.xiaoma_url;
         self.auth_mode = p.auth_mode;
         self.live_url = p.live_url;
         self.live_model = p.live_model;
@@ -159,6 +203,149 @@ impl AndroidSettings {
         self.budget_refresh_s = p.budget_refresh_s;
         self.show_on_ball = p.show_on_ball;
     }
+
+    pub fn key_slot(&self, slot: &str) -> &str {
+        match slot {
+            KEY_XIAOMA => &self.xiaoma_key,
+            KEY_OFFICIAL_OPENAI => &self.official_openai_key,
+            KEY_OFFICIAL_DEEPSEEK => &self.official_deepseek_key,
+            KEY_CUSTOM => &self.custom_key,
+            KEY_VOICE_OPENAI => &self.voice_openai_key,
+            KEY_VOICE_DEEPSEEK => &self.voice_deepseek_key,
+            KEY_ADMIN => &self.admin_key,
+            _ => "",
+        }
+    }
+
+    fn key_slot_mut(&mut self, slot: &str) -> Option<&mut String> {
+        match slot {
+            KEY_XIAOMA => Some(&mut self.xiaoma_key),
+            KEY_OFFICIAL_OPENAI => Some(&mut self.official_openai_key),
+            KEY_OFFICIAL_DEEPSEEK => Some(&mut self.official_deepseek_key),
+            KEY_CUSTOM => Some(&mut self.custom_key),
+            KEY_VOICE_OPENAI => Some(&mut self.voice_openai_key),
+            KEY_VOICE_DEEPSEEK => Some(&mut self.voice_deepseek_key),
+            KEY_ADMIN => Some(&mut self.admin_key),
+            _ => None,
+        }
+    }
+}
+
+pub fn same_url(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+}
+
+/// Mirrors Kotlin `ModelPresets.detectModelPreset`.
+pub fn detect_model_preset(url: &str, model: &str) -> &'static str {
+    let m = model.trim();
+    let u = url.trim();
+    if same_url(u, OPENAI_URL) && m == "gpt-6.1-terra" {
+        "official_gpt"
+    } else if same_url(u, DEEPSEEK_URL) && (m == "deepseek-flash" || m == "deepseek-chat") {
+        "official_ds"
+    } else if m == "codex/gpt-6.1-terra" && !same_url(u, OPENAI_URL) && !same_url(u, DEEPSEEK_URL) {
+        "xiaoma_gpt"
+    } else if m == "auto/deepseek-v4.1-flash"
+        && !same_url(u, OPENAI_URL)
+        && !same_url(u, DEEPSEEK_URL)
+    {
+        "xiaoma_ds"
+    } else if u.is_empty() && m == "gpt-6.1-terra" {
+        "xiaoma_gpt"
+    } else {
+        "custom"
+    }
+}
+
+pub fn preset_key_slot(preset: &str) -> &'static str {
+    match preset {
+        "xiaoma_gpt" | "xiaoma_ds" => KEY_XIAOMA,
+        "official_gpt" => KEY_OFFICIAL_OPENAI,
+        "official_ds" => KEY_OFFICIAL_DEEPSEEK,
+        _ => KEY_CUSTOM,
+    }
+}
+
+pub fn slot_display_label(slot: &str) -> &'static str {
+    match slot {
+        KEY_XIAOMA => "小马网关 API Key",
+        KEY_OFFICIAL_OPENAI => "官方 OpenAI API Key",
+        KEY_OFFICIAL_DEEPSEEK => "官方 DeepSeek API Key",
+        KEY_CUSTOM => "自定义主模型 API Key",
+        KEY_VOICE_OPENAI => "官方 OpenAI 语音 Key",
+        KEY_VOICE_DEEPSEEK => "官方 DeepSeek 语音 Key",
+        KEY_ADMIN => "OpenAI Admin Key",
+        _ => "API Key",
+    }
+}
+
+pub fn active_provider_slot(s: &AndroidSettings) -> &'static str {
+    preset_key_slot(detect_model_preset(&s.provider_url, &s.provider_model))
+}
+
+/// Strictly returns the API key bound to the currently selected main model preset.
+/// Never falls back to a different preset's key.
+pub fn effective_provider_key(s: &AndroidSettings) -> Result<Key> {
+    let slot = active_provider_slot(s);
+    let val = s.key_slot(slot).trim();
+    if val.is_empty() {
+        bail!("未填写{}（请在设置页对应预设下填写）", slot_display_label(slot));
+    }
+    Key::from(slot, val)
+}
+
+pub fn active_voice_slot_for_url(url: &str) -> Option<&'static str> {
+    if same_url(url, OPENAI_URL) {
+        Some(KEY_VOICE_OPENAI)
+    } else if same_url(url, DEEPSEEK_URL) {
+        Some(KEY_VOICE_DEEPSEEK)
+    } else {
+        None
+    }
+}
+
+fn active_voice_target_url(s: &AndroidSettings) -> &str {
+    if !s.live_model.trim().is_empty() {
+        &s.live_url
+    } else {
+        &s.transcribe_url
+    }
+}
+
+fn effective_voice_key_raw<'a>(s: &'a AndroidSettings, target_url: &str) -> Option<(&'static str, &'a str, bool)> {
+    if same_url(target_url, OPENAI_URL) {
+        let dedicated = s.voice_openai_key.trim();
+        if !dedicated.is_empty() {
+            return Some((KEY_VOICE_OPENAI, dedicated, false));
+        }
+        let main_official = s.official_openai_key.trim();
+        if !main_official.is_empty() {
+            return Some((KEY_OFFICIAL_OPENAI, main_official, true));
+        }
+        return None;
+    }
+    if same_url(target_url, DEEPSEEK_URL) {
+        let dedicated = s.voice_deepseek_key.trim();
+        if !dedicated.is_empty() {
+            return Some((KEY_VOICE_DEEPSEEK, dedicated, false));
+        }
+        let main_ds = s.official_deepseek_key.trim();
+        if !main_ds.is_empty() {
+            return Some((KEY_OFFICIAL_DEEPSEEK, main_ds, true));
+        }
+        return None;
+    }
+    let same_origin = !s.provider_url.is_empty() && same_url(target_url, &s.provider_url);
+    if same_origin {
+        let slot = active_provider_slot(s);
+        let main_val = s.key_slot(slot).trim();
+        if !main_val.is_empty() {
+            return Some((slot, main_val, true));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -178,7 +365,7 @@ fn cache() -> &'static Mutex<AndroidSettings> {
 fn storage_state() -> &'static Mutex<StorageState> {
     STORAGE.get_or_init(|| {
         Mutex::new(StorageState {
-            mode: "android_keystore_aes_gcm".into(),
+            mode: "android_keystore_per_preset".into(),
             migrated_from_a2: false,
             note: String::new(),
         })
@@ -232,7 +419,7 @@ fn seal_secret(name: &str, value: &str) -> Result<()> {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let sealed = crate::wincrypt::seal(trimmed.as_bytes())?;
+    let sealed = crate::wincrypt::seal_slot(name, trimmed.as_bytes())?;
     write_atomic_private(&path, &sealed)
 }
 
@@ -245,8 +432,39 @@ fn unseal_secret(name: &str) -> Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    match crate::wincrypt::unseal_slot(name, &bytes) {
+        Ok(plain) => Ok(Some(String::from_utf8(plain).context("解密后的密钥编码无效")?)),
+        Err(slot_err) => {
+            // Backward compatibility: older `admin_key.dat` was sealed under `sayhand_master_key_v1`.
+            if name == KEY_ADMIN
+                && let Ok(plain) = crate::wincrypt::unseal(&bytes)
+            {
+                let text = String::from_utf8(plain).context("解密后的旧密钥编码无效")?;
+                let _ = seal_secret(name, &text);
+                return Ok(Some(text));
+            }
+            Err(slot_err)
+        }
+    }
+}
+
+fn unseal_legacy_secret(name: &str) -> Result<Option<String>> {
+    let Some(path) = secret_path(name) else {
+        return Ok(None);
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let plain = crate::wincrypt::unseal(&bytes)?;
-    Ok(Some(String::from_utf8(plain).context("解密后的密钥编码无效")?))
+    Ok(Some(String::from_utf8(plain).context("解密后的旧密钥编码无效")?))
+}
+
+fn remove_legacy_secret(name: &str) {
+    if let Some(path) = secret_path(name) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn valid_http_url(url: &str, allow_ws: bool) -> bool {
@@ -258,14 +476,17 @@ fn valid_http_url(url: &str, allow_ws: bool) -> bool {
 fn normalize_and_validate(mut s: AndroidSettings) -> Result<AndroidSettings> {
     s.provider_url = s.provider_url.trim().to_string();
     s.provider_model = s.provider_model.trim().to_string();
-    s.provider_key = s.provider_key.trim().to_string();
+    s.xiaoma_url = s.xiaoma_url.trim().to_string();
+    for slot in ALL_KEY_SLOTS {
+        if let Some(field) = s.key_slot_mut(slot) {
+            *field = field.trim().to_string();
+        }
+    }
     s.auth_mode = s.auth_mode.trim().to_lowercase();
     s.live_url = s.live_url.trim().to_string();
     s.live_model = s.live_model.trim().to_string();
     s.transcribe_url = s.transcribe_url.trim().to_string();
     s.transcribe_model = s.transcribe_model.trim().to_string();
-    s.voice_key = s.voice_key.trim().to_string();
-    s.admin_key = s.admin_key.trim().to_string();
     s.voice_mode = s.voice_mode.trim().to_lowercase();
     s.proxy = s.proxy.trim().to_string();
     s.budget_since = s.budget_since.trim().to_string();
@@ -273,8 +494,21 @@ fn normalize_and_validate(mut s: AndroidSettings) -> Result<AndroidSettings> {
     if !s.provider_url.is_empty() && !valid_http_url(&s.provider_url, false) {
         bail!("主模型 provider 地址须以 https:// 或 http:// 开头（或留空）");
     }
+    if !s.xiaoma_url.is_empty() && !valid_http_url(&s.xiaoma_url, false) {
+        bail!("小马网关地址须以 https:// 或 http:// 开头（或留空）");
+    }
     if s.provider_model.is_empty() {
         s.provider_model = DEFAULT_PROVIDER_MODEL.into();
+    }
+    if !s.provider_url.is_empty()
+        && !same_url(&s.provider_url, OPENAI_URL)
+        && !same_url(&s.provider_url, DEEPSEEK_URL)
+        && matches!(
+            detect_model_preset(&s.provider_url, &s.provider_model),
+            "xiaoma_gpt" | "xiaoma_ds"
+        )
+    {
+        s.xiaoma_url = s.provider_url.clone();
     }
     if s.auth_mode != "api_key" && s.auth_mode != "chatgpt" {
         s.auth_mode = DEFAULT_AUTH_MODE.into();
@@ -316,17 +550,36 @@ fn normalize_and_validate(mut s: AndroidSettings) -> Result<AndroidSettings> {
     Ok(s)
 }
 
+/// Safe masked key tail for UI badges (never exposes full key).
+pub fn key_tail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        "****".into()
+    } else if chars.len() <= 8 {
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("···{tail}")
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("····{tail}")
+    }
+}
+
 fn mask_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.len() <= 8 {
-        return "****".into();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return key_tail(trimmed);
     }
-    let tail = &trimmed[trimmed.len() - 4..];
-    let head_len = trimmed.len().min(6);
-    format!("{}****{tail}", &trimmed[..head_len])
+    let head: String = chars[..chars.len().min(6)].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}****{tail}")
 }
 
 /// Returns true if `settings.json` on disk still contains any legacy plaintext key field.
@@ -349,6 +602,7 @@ fn has_legacy_key_fields(val: &Value) -> bool {
     };
     [KEY_PROVIDER, KEY_VOICE, KEY_ADMIN]
         .iter()
+        .chain(ALL_KEY_SLOTS.iter())
         .any(|k| obj.contains_key(*k))
 }
 
@@ -358,11 +612,63 @@ fn write_persisted(p: &PersistedSettings) -> Result<()> {
     write_atomic_private(&path, serialized.as_bytes())
 }
 
+fn migrate_legacy_slot_files(s: &mut AndroidSettings, st: &mut StorageState) {
+    // 1. Legacy single `provider_key.dat` -> slot matching current preset (only if target slot is empty).
+    if let Ok(Some(legacy_val)) = unseal_legacy_secret(KEY_PROVIDER) {
+        let trimmed = legacy_val.trim();
+        let target_slot = active_provider_slot(s);
+        if !trimmed.is_empty() && s.key_slot(target_slot).trim().is_empty() {
+            match seal_secret(target_slot, trimmed) {
+                Ok(()) => {
+                    if let Some(slot_ref) = s.key_slot_mut(target_slot) {
+                        *slot_ref = trimmed.to_string();
+                    }
+                    remove_legacy_secret(KEY_PROVIDER);
+                    st.migrated_from_a2 = true;
+                    st.note = format!(
+                        "已将旧版 provider_key 迁移至独立槽位 {target_slot}（独立 Keystore 别名）"
+                    );
+                }
+                Err(e) => {
+                    st.note = redact_text(&format!("迁移旧版 provider_key 失败: {e:#}"));
+                }
+            }
+        } else {
+            remove_legacy_secret(KEY_PROVIDER);
+        }
+    }
+
+    // 2. Legacy single `voice_key.dat` -> official OpenAI / DeepSeek voice slot if matching URL.
+    if let Ok(Some(legacy_val)) = unseal_legacy_secret(KEY_VOICE) {
+        let trimmed = legacy_val.trim();
+        if let Some(voice_slot) = active_voice_slot_for_url(&s.live_url) {
+            if !trimmed.is_empty() && s.key_slot(voice_slot).trim().is_empty() {
+                match seal_secret(voice_slot, trimmed) {
+                    Ok(()) => {
+                        if let Some(slot_ref) = s.key_slot_mut(voice_slot) {
+                            *slot_ref = trimmed.to_string();
+                        }
+                        remove_legacy_secret(KEY_VOICE);
+                        st.migrated_from_a2 = true;
+                    }
+                    Err(e) => {
+                        st.note = redact_text(&format!("迁移旧版 voice_key 失败: {e:#}"));
+                    }
+                }
+            } else {
+                remove_legacy_secret(KEY_VOICE);
+            }
+        } else {
+            remove_legacy_secret(KEY_VOICE);
+        }
+    }
+}
+
 pub fn load_from_disk() -> AndroidSettings {
     let mut s = AndroidSettings::default();
     let mut st = StorageState {
         mode: if crate::wincrypt::keystore_ready() {
-            "android_keystore_aes_gcm".into()
+            "android_keystore_per_preset".into()
         } else {
             "keystore_not_initialized".into()
         },
@@ -378,45 +684,68 @@ pub fn load_from_disk() -> AndroidSettings {
             s.apply_persisted(parsed);
         }
 
-        // Load already-encrypted secrets from `<files_dir>/secrets/*.dat`.
-        for (name, slot) in [
-            (KEY_PROVIDER, &mut s.provider_key),
-            (KEY_VOICE, &mut s.voice_key),
-            (KEY_ADMIN, &mut s.admin_key),
-        ] {
-            match unseal_secret(name) {
-                Ok(Some(val)) => *slot = val,
+        // Load each isolated key slot from `<files_dir>/secrets/<slot>.dat`.
+        for slot in ALL_KEY_SLOTS {
+            match unseal_secret(slot) {
+                Ok(Some(val)) => {
+                    if let Some(target) = s.key_slot_mut(slot) {
+                        *target = val;
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => {
-                    st.note = redact_text(&format!("读取加密密钥 {name} 失败: {e:#}"));
+                    st.note = redact_text(&format!("读取独立加密槽位 {slot} 失败: {e:#}"));
                 }
             }
         }
 
-        // Migrate legacy A2 plaintext keys out of `settings.json` into Android Keystore.
+        // Migrate any legacy A2 plaintext keys inside `settings.json` into per-preset Keystore slots.
         if has_legacy_key_fields(&raw_val) {
             let mut migrate_ok = true;
             let mut migrated_count = 0usize;
-            for (name, slot) in [
-                (KEY_PROVIDER, &mut s.provider_key),
-                (KEY_VOICE, &mut s.voice_key),
-                (KEY_ADMIN, &mut s.admin_key),
-            ] {
+            let active_slot = active_provider_slot(&s);
+            let voice_slot = active_voice_slot_for_url(&s.live_url).unwrap_or(KEY_VOICE_OPENAI);
+            let mappings: [(&str, &str); 3] = [
+                (KEY_PROVIDER, active_slot),
+                (KEY_VOICE, voice_slot),
+                (KEY_ADMIN, KEY_ADMIN),
+            ];
+            for (legacy_field, target_slot) in mappings {
                 let legacy = raw_val
-                    .get(name)
+                    .get(legacy_field)
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if !legacy.is_empty() {
-                    if let Err(e) = seal_secret(name, &legacy) {
+                if !legacy.is_empty() && s.key_slot(target_slot).trim().is_empty() {
+                    if let Err(e) = seal_secret(target_slot, &legacy) {
                         migrate_ok = false;
                         st.mode = "migration_pending_keystore_error".into();
                         st.note = format!("A2 明文迁移失败（原文件已保留未删除）: {e:#}");
-                        // Keep legacy value in memory so current session still works if needed.
-                        *slot = legacy;
                     } else {
-                        *slot = legacy;
+                        if let Some(slot_ref) = s.key_slot_mut(target_slot) {
+                            *slot_ref = legacy;
+                        }
+                        migrated_count += 1;
+                    }
+                }
+            }
+            for slot in ALL_KEY_SLOTS {
+                let legacy = raw_val
+                    .get(slot)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !legacy.is_empty() && s.key_slot(slot).trim().is_empty() {
+                    if let Err(e) = seal_secret(slot, &legacy) {
+                        migrate_ok = false;
+                        st.mode = "migration_pending_keystore_error".into();
+                        st.note = format!("明文槽位迁移失败: {e:#}");
+                    } else {
+                        if let Some(slot_ref) = s.key_slot_mut(slot) {
+                            *slot_ref = legacy;
+                        }
                         migrated_count += 1;
                     }
                 }
@@ -429,25 +758,25 @@ pub fn load_from_disk() -> AndroidSettings {
                     st.mode = "migration_pending_keystore_error".into();
                     st.note = format!("迁移后重写 settings.json 失败: {e:#}");
                 } else {
-                    st.mode = "android_keystore_aes_gcm".into();
+                    st.mode = "android_keystore_per_preset".into();
                     st.migrated_from_a2 = migrated_count > 0;
                     st.note = if migrated_count > 0 {
-                        format!("已将 {migrated_count} 个 A2 明文 Key 迁移至 Android Keystore，并清除 settings.json 明文字段")
+                        format!("已将 {migrated_count} 个明文 Key 迁移至独立 Keystore 槽位")
                     } else {
-                        "已清理 settings.json 中的旧版空 Key 字段".into()
+                        "已清理 settings.json 中的旧版 Key 字段".into()
                     };
                 }
             }
         }
+
+        // Migrate legacy A3 shared `provider_key.dat` / `voice_key.dat` into per-preset slots.
+        migrate_legacy_slot_files(&mut s, &mut st);
     } else {
-        // No settings.json yet, still attempt to read any encrypted secrets.
-        for (name, slot) in [
-            (KEY_PROVIDER, &mut s.provider_key),
-            (KEY_VOICE, &mut s.voice_key),
-            (KEY_ADMIN, &mut s.admin_key),
-        ] {
-            if let Ok(Some(val)) = unseal_secret(name) {
-                *slot = val;
+        for slot in ALL_KEY_SLOTS {
+            if let Ok(Some(val)) = unseal_secret(slot)
+                && let Some(target) = s.key_slot_mut(slot)
+            {
+                *target = val;
             }
         }
     }
@@ -481,8 +810,10 @@ pub fn storage_info() -> (String, bool, String) {
 
 /// Save settings JSON:
 /// - Non-secret fields are written to `settings.json` (zero plaintext keys).
-/// - Secret fields (`provider_key`, `voice_key`, `admin_key`) are updated only when provided
-///   as a non-empty string, or cleared when `clear_<name>: true` is passed.
+/// - Each secret slot (`xiaoma_key`, `official_openai_key`, `official_deepseek_key`, `custom_key`,
+///   `voice_openai_key`, `voice_deepseek_key`, `admin_key`) is encrypted into its OWN Keystore alias
+///   and `.dat` file ONLY when supplied as non-empty, or deleted when `clear_<slot>: true` is set.
+/// - Legacy fields `provider_key` / `voice_key` are routed strictly to the active preset's slot.
 pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     let val: Value = serde_json::from_str(raw_json).context("设置 JSON 格式无效")?;
     let obj = val.as_object().context("设置 JSON 必须为对象")?;
@@ -494,6 +825,9 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     }
     if let Some(v) = obj.get("provider_model").and_then(Value::as_str) {
         next.provider_model = v.into();
+    }
+    if let Some(v) = obj.get("xiaoma_url").and_then(Value::as_str) {
+        next.xiaoma_url = v.into();
     }
     if let Some(v) = obj.get("auth_mode").and_then(Value::as_str) {
         next.auth_mode = v.into();
@@ -543,41 +877,74 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
         next.show_on_ball = v;
     }
 
-    let key_updates = [
-        (KEY_PROVIDER, "clear_provider_key", next.provider_key.clone()),
-        (KEY_VOICE, "clear_voice_key", next.voice_key.clone()),
-        (KEY_ADMIN, "clear_admin_key", next.admin_key.clone()),
-    ];
-    let mut new_keys: [Option<String>; 3] = [None, None, None];
-    for (idx, (field, clear_flag, _)) in key_updates.iter().enumerate() {
-        let should_clear = obj.get(*clear_flag).and_then(Value::as_bool).unwrap_or(false);
+    let mut pending_updates: Vec<(&'static str, String)> = Vec::new();
+    let mut explicitly_touched: Vec<&'static str> = Vec::new();
+
+    for slot in ALL_KEY_SLOTS {
+        let clear_flag = format!("clear_{slot}");
+        let should_clear = obj.get(&clear_flag).and_then(Value::as_bool).unwrap_or(false);
         if should_clear {
-            new_keys[idx] = Some(String::new());
-        } else if let Some(v) = obj.get(*field).and_then(Value::as_str) {
+            pending_updates.push((slot, String::new()));
+            explicitly_touched.push(slot);
+        } else if let Some(v) = obj.get(slot).and_then(Value::as_str) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                new_keys[idx] = Some(trimmed.to_string());
+                Key::from(slot, trimmed)?;
+                pending_updates.push((slot, trimmed.to_string()));
+                explicitly_touched.push(slot);
             }
         }
     }
 
-    if let Some(v) = &new_keys[0] {
-        next.provider_key = v.clone();
+    // Backward-compatible legacy `provider_key` routes strictly to the active preset's slot.
+    let active_slot = active_provider_slot(&next);
+    if !explicitly_touched.contains(&active_slot) {
+        let should_clear = obj
+            .get("clear_provider_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if should_clear {
+            pending_updates.push((active_slot, String::new()));
+        } else if let Some(v) = obj.get(KEY_PROVIDER).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                Key::from(active_slot, trimmed)?;
+                pending_updates.push((active_slot, trimmed.to_string()));
+            }
+        }
     }
-    if let Some(v) = &new_keys[1] {
-        next.voice_key = v.clone();
+
+    // Backward-compatible legacy `voice_key` routes strictly to the active voice slot.
+    let target_voice_url = active_voice_target_url(&next).to_string();
+    if let Some(v_slot) = active_voice_slot_for_url(&target_voice_url)
+        && !explicitly_touched.contains(&v_slot)
+    {
+        let should_clear = obj
+            .get("clear_voice_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if should_clear {
+            pending_updates.push((v_slot, String::new()));
+        } else if let Some(v) = obj.get(KEY_VOICE).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                Key::from(v_slot, trimmed)?;
+                pending_updates.push((v_slot, trimmed.to_string()));
+            }
+        }
     }
-    if let Some(v) = &new_keys[2] {
-        next.admin_key = v.clone();
+
+    for (slot, val) in &pending_updates {
+        if let Some(field) = next.key_slot_mut(slot) {
+            *field = val.clone();
+        }
     }
 
     let validated = normalize_and_validate(next)?;
 
-    // Seal changed keys FIRST using Android Keystore before committing settings.json.
-    for (idx, name) in [KEY_PROVIDER, KEY_VOICE, KEY_ADMIN].iter().enumerate() {
-        if let Some(val) = &new_keys[idx] {
-            seal_secret(name, val).with_context(|| format!("加密保存 {name} 失败"))?;
-        }
+    // Seal changed keys FIRST using each slot's own Android Keystore alias before committing settings.json.
+    for (slot, val) in &pending_updates {
+        seal_secret(slot, val).with_context(|| format!("加密保存 {slot} 失败"))?;
     }
 
     write_persisted(&validated.persisted())?;
@@ -586,8 +953,8 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
         *g = validated.clone();
     }
     if let Ok(mut g) = storage_state().lock() {
-        g.mode = "android_keystore_aes_gcm".into();
-        if !g.note.contains("已迁移") {
+        g.mode = "android_keystore_per_preset".into();
+        if !g.note.contains("已将") {
             g.note.clear();
         }
     }
@@ -596,20 +963,18 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
 
 pub fn clear_key(name: &str) -> Result<AndroidSettings> {
     let mut s = current();
-    match name {
-        KEY_PROVIDER => {
-            seal_secret(KEY_PROVIDER, "")?;
-            s.provider_key.clear();
-        }
-        KEY_VOICE => {
-            seal_secret(KEY_VOICE, "")?;
-            s.voice_key.clear();
-        }
-        KEY_ADMIN => {
-            seal_secret(KEY_ADMIN, "")?;
-            s.admin_key.clear();
+    let target_slot = match name {
+        KEY_PROVIDER => active_provider_slot(&s),
+        KEY_VOICE => active_voice_slot_for_url(active_voice_target_url(&s))
+            .unwrap_or(KEY_VOICE_OPENAI),
+        other if ALL_KEY_SLOTS.contains(&other) => {
+            ALL_KEY_SLOTS.iter().copied().find(|k| *k == other).unwrap()
         }
         _ => bail!("未知的密钥名称: {name}"),
+    };
+    seal_secret(target_slot, "")?;
+    if let Some(field) = s.key_slot_mut(target_slot) {
+        field.clear();
     }
     if let Ok(mut g) = cache().lock() {
         *g = s.clone();
@@ -619,37 +984,77 @@ pub fn clear_key(name: &str) -> Result<AndroidSettings> {
 
 pub fn clear_keys() -> Result<AndroidSettings> {
     let mut s = current();
-    for name in [KEY_PROVIDER, KEY_VOICE, KEY_ADMIN] {
-        seal_secret(name, "")?;
+    for slot in ALL_KEY_SLOTS {
+        seal_secret(slot, "")?;
+        if let Some(field) = s.key_slot_mut(slot) {
+            field.clear();
+        }
     }
-    s.provider_key.clear();
-    s.voice_key.clear();
-    s.admin_key.clear();
+    remove_legacy_secret(KEY_PROVIDER);
+    remove_legacy_secret(KEY_VOICE);
     if let Ok(mut g) = cache().lock() {
         *g = s.clone();
     }
     Ok(s)
 }
 
-/// Returns settings with keys strictly masked (safe for logs, self-check, and UI display).
+fn slot_status_json(s: &AndroidSettings, slot: &str) -> Value {
+    let raw = s.key_slot(slot);
+    json!({
+        "has": !raw.is_empty(),
+        "mask": mask_key(raw),
+        "tail": key_tail(raw),
+    })
+}
+
+/// Returns settings with all keys strictly masked (safe for logs, self-check, and UI display).
 pub fn redacted_json() -> String {
     let s = current();
     let (mode, migrated, note) = storage_info();
+    let preset_id = detect_model_preset(&s.provider_url, &s.provider_model);
+    let active_slot = preset_key_slot(preset_id);
+    let active_key_raw = s.key_slot(active_slot);
+
+    let voice_target = active_voice_target_url(&s);
+    let (voice_slot_used, voice_key_raw, voice_reused) =
+        match effective_voice_key_raw(&s, voice_target) {
+            Some((slot, raw, reused)) => (slot, raw, reused),
+            None => (
+                active_voice_slot_for_url(voice_target).unwrap_or(active_slot),
+                "",
+                false,
+            ),
+        };
+
+    let mut keys_obj = serde_json::Map::new();
+    for slot in ALL_KEY_SLOTS {
+        keys_obj.insert(slot.to_string(), slot_status_json(&s, slot));
+    }
+
     let v: Value = json!({
+        "preset_id": preset_id,
+        "active_key_slot": active_slot,
         "provider_url": s.provider_url,
         "provider_model": s.provider_model,
+        "xiaoma_url": s.xiaoma_url,
         "auth_mode": s.auth_mode,
-        "has_provider_key": !s.provider_key.is_empty(),
-        "provider_key_mask": mask_key(&s.provider_key),
+        "has_provider_key": !active_key_raw.is_empty(),
+        "provider_key_mask": mask_key(active_key_raw),
+        "provider_key_tail": key_tail(active_key_raw),
         "live_url": s.live_url,
         "live_model": s.live_model,
         "transcribe_url": s.transcribe_url,
         "transcribe_model": s.transcribe_model,
         "twice": s.twice,
-        "has_voice_key": !s.voice_key.is_empty(),
-        "voice_key_mask": mask_key(&s.voice_key),
+        "active_voice_key_slot": voice_slot_used,
+        "has_voice_key": !voice_key_raw.is_empty(),
+        "voice_key_reused": voice_reused,
+        "voice_key_mask": mask_key(voice_key_raw),
+        "voice_key_tail": key_tail(voice_key_raw),
         "has_admin_key": !s.admin_key.is_empty(),
         "admin_key_mask": mask_key(&s.admin_key),
+        "admin_key_tail": key_tail(&s.admin_key),
+        "keys": Value::Object(keys_obj),
         "voice_mode": s.voice_mode,
         "sample_rate": s.sample_rate,
         "proxy": s.proxy,
@@ -665,34 +1070,31 @@ pub fn redacted_json() -> String {
     v.to_string()
 }
 
-/// In A3, edit screen receives non-secret fields plus masked hints (never exposes plaintext keys back to UI).
+/// Edit screen receives non-secret fields plus masked tails (never exposes plaintext keys back to UI).
 pub fn editable_json() -> String {
     redacted_json()
 }
 
-/// Resolves the API key to use for voice requests without leaking a custom gateway key to official OpenAI.
+/// Resolves the API key for voice requests strictly matching the target endpoint's provider.
+/// Never leaks a gateway key to official OpenAI/DeepSeek, or an official key to a gateway.
 pub fn effective_voice_key(s: &AndroidSettings, target_url: &str) -> Result<Key> {
-    if !s.voice_key.trim().is_empty() {
-        return Key::from("VOICE_API_KEY", &s.voice_key);
+    if let Some((slot, raw, _)) = effective_voice_key_raw(s, target_url) {
+        return Key::from(slot, raw);
     }
-    let same_origin = !s.provider_url.is_empty()
-        && target_url
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(s.provider_url.trim_end_matches('/'));
-    if same_origin && !s.provider_key.trim().is_empty() {
-        return Key::from("PROVIDER_API_KEY", &s.provider_key);
+    if same_url(target_url, OPENAI_URL) {
+        bail!("未填写官方 OpenAI 语音/主模型 API Key（请在设置页填写）");
+    } else if same_url(target_url, DEEPSEEK_URL) {
+        bail!("未填写官方 DeepSeek 语音/主模型 API Key（请在设置页填写）");
+    } else {
+        bail!("未填写对应网关 API Key（不会向自定义地址发送官方 Key）");
     }
-    bail!("未填写语音 API Key（默认语音走官方接口，请在设置页填写）")
 }
 
 pub fn redact_text(s: &str) -> String {
     let cur = current();
     let mut out = crate::quota::redact_secrets(s);
-    for secret in [
-        cur.provider_key.trim(),
-        cur.voice_key.trim(),
-        cur.admin_key.trim(),
-    ] {
+    for slot in ALL_KEY_SLOTS {
+        let secret = cur.key_slot(slot).trim();
         if !secret.is_empty() {
             out = out.replace(secret, "[key]");
         }
@@ -740,15 +1142,104 @@ mod tests {
     }
 
     #[test]
-    fn never_leaks_gateway_key_to_official_voice_endpoint() {
-        let s = AndroidSettings {
-            provider_url: "https://gateway.example/v1".into(),
-            provider_key: "sk-gateway-only-123456".into(),
-            voice_key: String::new(),
+    fn per_preset_provider_keys_never_cross_contaminate() {
+        let mut s = AndroidSettings {
+            provider_url: "http://192.168.1.41:3425/v1".into(),
+            provider_model: "codex/gpt-6.1-terra".into(),
+            xiaoma_key: "xm-secret-1111".into(),
+            official_openai_key: "sk-proj-openai-2222".into(),
+            official_deepseek_key: "sk-deepseek-3333".into(),
+            custom_key: "custom-4444".into(),
             ..Default::default()
         };
-        assert!(effective_voice_key(&s, OPENAI_URL).is_err());
-        assert!(effective_voice_key(&s, "https://gateway.example/v1").is_ok());
+        assert_eq!(active_provider_slot(&s), KEY_XIAOMA);
+        assert_eq!(
+            effective_provider_key(&s).unwrap().bearer().to_str().unwrap(),
+            "Bearer xm-secret-1111"
+        );
+
+        s.provider_model = "auto/deepseek-v4.1-flash".into();
+        assert_eq!(active_provider_slot(&s), KEY_XIAOMA);
+        assert_eq!(
+            effective_provider_key(&s).unwrap().bearer().to_str().unwrap(),
+            "Bearer xm-secret-1111"
+        );
+
+        s.provider_url = OPENAI_URL.into();
+        s.provider_model = "gpt-6.1-terra".into();
+        assert_eq!(active_provider_slot(&s), KEY_OFFICIAL_OPENAI);
+        assert_eq!(
+            effective_provider_key(&s).unwrap().bearer().to_str().unwrap(),
+            "Bearer sk-proj-openai-2222"
+        );
+
+        s.provider_url = DEEPSEEK_URL.into();
+        s.provider_model = "deepseek-flash".into();
+        assert_eq!(active_provider_slot(&s), KEY_OFFICIAL_DEEPSEEK);
+        assert_eq!(
+            effective_provider_key(&s).unwrap().bearer().to_str().unwrap(),
+            "Bearer sk-deepseek-3333"
+        );
+
+        // If official DeepSeek key is missing, NEVER fall back to Xiaoma or OpenAI key.
+        s.official_deepseek_key.clear();
+        assert!(effective_provider_key(&s).is_err());
+
+        s.provider_url = "https://other.example/v1".into();
+        s.provider_model = "other-model".into();
+        assert_eq!(active_provider_slot(&s), KEY_CUSTOM);
+        assert_eq!(
+            effective_provider_key(&s).unwrap().bearer().to_str().unwrap(),
+            "Bearer custom-4444"
+        );
+    }
+
+    #[test]
+    fn never_leaks_keys_across_voice_endpoints() {
+        let s = AndroidSettings {
+            provider_url: "https://gateway.example/v1".into(),
+            provider_model: "codex/gpt-6.1-terra".into(),
+            xiaoma_key: "xm-gateway-only-123456".into(),
+            official_openai_key: "sk-proj-official-987654".into(),
+            official_deepseek_key: "sk-ds-official-555555".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_voice_key(&s, OPENAI_URL).unwrap().bearer().to_str().unwrap(),
+            "Bearer sk-proj-official-987654"
+        );
+        assert_eq!(
+            effective_voice_key(&s, DEEPSEEK_URL).unwrap().bearer().to_str().unwrap(),
+            "Bearer sk-ds-official-555555"
+        );
+        assert_eq!(
+            effective_voice_key(&s, "https://gateway.example/v1")
+                .unwrap()
+                .bearer()
+                .to_str()
+                .unwrap(),
+            "Bearer xm-gateway-only-123456"
+        );
+        // Official key must never leak to an unknown third-party URL.
+        assert!(effective_voice_key(&s, "https://evil.example/v1").is_err());
+
+        // Xiaoma key must never leak to official OpenAI when official key is missing.
+        let s_no_official = AndroidSettings {
+            provider_url: "https://gateway.example/v1".into(),
+            provider_model: "codex/gpt-6.1-terra".into(),
+            xiaoma_key: "xm-gateway-only-123456".into(),
+            ..Default::default()
+        };
+        assert!(effective_voice_key(&s_no_official, OPENAI_URL).is_err());
+        assert!(effective_voice_key(&s_no_official, DEEPSEEK_URL).is_err());
+    }
+
+    #[test]
+    fn key_tail_masks_safely() {
+        assert_eq!(key_tail(""), "");
+        assert_eq!(key_tail("abcd"), "****");
+        assert_eq!(key_tail("12345"), "···45");
+        assert_eq!(key_tail("sk-proj-1234567890ABCD"), "····ABCD");
     }
 
     #[test]
@@ -757,5 +1248,7 @@ mod tests {
         assert!(!has_legacy_key_fields(&clean));
         let legacy = json!({"provider_url": "", "provider_key": "sk-old"});
         assert!(has_legacy_key_fields(&legacy));
+        let legacy_slot = json!({"provider_url": "", "official_openai_key": "sk-old"});
+        assert!(has_legacy_key_fields(&legacy_slot));
     }
 }

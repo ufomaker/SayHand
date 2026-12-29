@@ -101,8 +101,8 @@ pub fn sync_local() -> Snapshot {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let summary = ledger::summary(&costs_path(), Some(&cfg.budget.since), &today);
     let has_plan = chatgpt::signed_in();
-    let has_openai_key = !is_deepseek_url(&s.provider_url) && !s.provider_key.trim().is_empty();
-    let has_deepseek_key = is_deepseek_url(&s.provider_url) && !s.provider_key.trim().is_empty();
+    let has_openai_key = !is_deepseek_url(&s.provider_url) && !s.official_openai_key.trim().is_empty();
+    let has_deepseek_key = is_deepseek_url(&s.provider_url) && !s.official_deepseek_key.trim().is_empty();
     let has_admin_key = !s.admin_key.trim().is_empty();
 
     let Ok(mut st) = state().lock() else {
@@ -161,8 +161,8 @@ pub fn refresh_async() -> Snapshot {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let costs = costs_path();
     let has_plan = chatgpt::signed_in();
-    let has_deepseek = is_deepseek_url(&s.provider_url) && !s.provider_key.trim().is_empty();
-    let has_openai = !is_deepseek_url(&s.provider_url) && !s.provider_key.trim().is_empty();
+    let has_deepseek = is_deepseek_url(&s.provider_url) && !s.official_deepseek_key.trim().is_empty();
+    let has_openai = !is_deepseek_url(&s.provider_url) && !s.official_openai_key.trim().is_empty();
     let has_admin = !s.admin_key.trim().is_empty();
 
     let snap_now = sync_local();
@@ -180,7 +180,7 @@ pub fn refresh_async() -> Snapshot {
             match quota::http_client() {
                 Ok(client) => {
                     if has_deepseek {
-                        if let Ok(key) = Key::from("DEEPSEEK_API_KEY", &s.provider_key) {
+                        if let Ok(key) = Key::from("DEEPSEEK_API_KEY", &s.official_deepseek_key) {
                             match quota::fetch_deepseek_balance(&client, &provider, &key).await {
                                 Ok(bal) => remote.deepseek_balance = Some(bal),
                                 Err(FetchErr::Permission(m)) => {

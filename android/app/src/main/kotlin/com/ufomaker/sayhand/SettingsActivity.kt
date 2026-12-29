@@ -59,6 +59,7 @@ class SettingsActivity : Activity() {
     private lateinit var modelUrlBox: LinearLayout
     private lateinit var providerUrlInput: EditText
     private lateinit var providerModelInput: EditText
+    private lateinit var providerKeyLabel: TextView
     private lateinit var providerKeyInput: EditText
     private lateinit var providerKeyHint: TextView
 
@@ -72,6 +73,7 @@ class SettingsActivity : Activity() {
     private lateinit var liveModelInput: EditText
     private lateinit var transcribeUrlInput: EditText
     private lateinit var transcribeModelInput: EditText
+    private lateinit var voiceKeyLabel: TextView
     private lateinit var voiceKeyInput: EditText
     private lateinit var voiceKeyHint: TextView
 
@@ -115,6 +117,8 @@ class SettingsActivity : Activity() {
     private lateinit var adminKeyInput: EditText
     private lateinit var adminKeyHint: TextView
 
+    private data class KeySlotStatus(val has: Boolean, val mask: String, val tail: String)
+
     // Selected state
     private var selectedModelPreset = "xiaoma_gpt"
     private var selectedVoicePreset = "gpt_live"
@@ -122,6 +126,7 @@ class SettingsActivity : Activity() {
     private var selectedAuthMode = "api_key"
     private var selectedRate = 16000
     private var selectedMode = "ptt"
+    private val keySlotMap = mutableMapOf<String, KeySlotStatus>()
     private var hasProviderKeyStored = false
     private var hasVoiceKeyStored = false
     private var hasAdminKeyStored = false
@@ -255,17 +260,21 @@ class SettingsActivity : Activity() {
         )
         modelCard.addView(modelCustomBox)
 
-        val (pKeyEdit, pKeyHintView) = secretInputWithClear(
+        val (pKeyLabel, pKeyEdit, pKeyHintView) = secretInputWithClear(
             modelCard,
-            "主模型 API Key（Keystore 加密）",
-            "输入新 Key 覆盖，留空保留原值",
+            "主模型 API Key（按预设独立 Keystore）",
+            "输入新 Key 覆盖当前预设，留空保留原值",
             isVisible = { showProviderKey },
             onToggle = {
                 showProviderKey = !showProviderKey
                 applyPasswordToggle(providerKeyInput, showProviderKey)
             },
-            onClear = { clearSingleKey("provider_key", "主模型 API Key") },
+            onClear = {
+                val slot = presetKeySlot(selectedModelPreset)
+                clearSingleKey(slot, slotLabel(slot))
+            },
         )
+        providerKeyLabel = pKeyLabel
         providerKeyInput = pKeyEdit
         providerKeyHint = pKeyHintView
         column.addView(modelCard)
@@ -342,17 +351,22 @@ class SettingsActivity : Activity() {
         )
         voiceCard.addView(voiceCustomBox)
 
-        val (vKeyEdit, vKeyHintView) = secretInputWithClear(
+        val (vKeyLabel, vKeyEdit, vKeyHintView) = secretInputWithClear(
             voiceCard,
-            "语音 API Key（Keystore 加密，可选；同源小马自动复用）",
+            "语音 API Key（独立 Keystore，可选；留空自动复用同源预设 Key）",
             "输入新 Key 覆盖，留空保留原值",
             isVisible = { showVoiceKey },
             onToggle = {
                 showVoiceKey = !showVoiceKey
                 applyPasswordToggle(voiceKeyInput, showVoiceKey)
             },
-            onClear = { clearSingleKey("voice_key", "语音 API Key") },
+            onClear = {
+                val vSlot = voiceKeySlot(selectedVoicePreset)
+                if (vSlot != null) clearSingleKey(vSlot, slotLabel(vSlot))
+                else showStatus("当前语音通道直接复用主模型预设 Key", isError = false)
+            },
         )
+        voiceKeyLabel = vKeyLabel
         voiceKeyInput = vKeyEdit
         voiceKeyHint = vKeyHintView
         column.addView(voiceCard)
@@ -597,7 +611,7 @@ class SettingsActivity : Activity() {
         budgetRefreshInput = labeledInput(quotaBody, "自动刷新间隔 (秒，0=关闭)", "300", InputType.TYPE_CLASS_NUMBER)
         showOnBallSwitch = switchRow(quotaBody, "悬浮球显示额度", "展开悬浮球面板时展示", true)
         quotaBody.addView(spacer(8))
-        val (aKeyEdit, aKeyHintView) = secretInputWithClear(
+        val (_, aKeyEdit, aKeyHintView) = secretInputWithClear(
             quotaBody,
             "OpenAI Admin Key（选填，同步官方 Costs）",
             "sk-admin-...",
@@ -679,7 +693,10 @@ class SettingsActivity : Activity() {
         val tUrl = obj.optString("transcribe_url", ModelPresets.OPENAI_URL)
         val tModel = obj.optString("transcribe_model", "gpt-transcribe")
 
-        if (pUrl.isNotBlank() && !ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(pUrl, ModelPresets.DEEPSEEK_URL)) {
+        val rememberedXiaoma = obj.optString("xiaoma_url", "")
+        if (rememberedXiaoma.isNotBlank()) {
+            savedXiaomaUrl = rememberedXiaoma
+        } else if (pUrl.isNotBlank() && !ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(pUrl, ModelPresets.DEEPSEEK_URL)) {
             savedXiaomaUrl = pUrl
         }
         providerUrlInput.setText(pUrl)
@@ -703,13 +720,25 @@ class SettingsActivity : Activity() {
         budgetRefreshInput.setText(obj.optLong("budget_refresh_s", 300L).toString())
         showOnBallSwitch.isChecked = obj.optBoolean("show_on_ball", true)
 
+        keySlotMap.clear()
+        val keysObj = obj.optJSONObject("keys")
+        if (keysObj != null) {
+            val it = keysObj.keys()
+            while (it.hasNext()) {
+                val slot = it.next()
+                val item = keysObj.optJSONObject(slot) ?: continue
+                keySlotMap[slot] = KeySlotStatus(
+                    has = item.optBoolean("has", false),
+                    mask = item.optString("mask", ""),
+                    tail = item.optString("tail", ""),
+                )
+            }
+        }
         hasProviderKeyStored = obj.optBoolean("has_provider_key", false)
         hasVoiceKeyStored = obj.optBoolean("has_voice_key", false)
         hasAdminKeyStored = obj.optBoolean("has_admin_key", false)
 
-        updateKeyHint(providerKeyHint, hasProviderKeyStored, obj.optString("provider_key_mask", ""))
-        updateKeyHint(voiceKeyHint, hasVoiceKeyStored, obj.optString("voice_key_mask", ""))
-        updateKeyHint(adminKeyHint, hasAdminKeyStored, obj.optString("admin_key_mask", ""))
+        updateAdminKeyHint(obj.optString("admin_key_tail", ""), obj.optString("admin_key_mask", ""))
 
         providerKeyInput.setText("")
         voiceKeyInput.setText("")
@@ -736,6 +765,8 @@ class SettingsActivity : Activity() {
             savedXiaomaUrl = curUrl
         }
         selectedModelPreset = id
+        // Never carry unsaved key text across presets.
+        providerKeyInput.setText("")
         val preset = ModelPresets.modelById(id)
         when (id) {
             "xiaoma_gpt", "xiaoma_ds" -> {
@@ -763,6 +794,8 @@ class SettingsActivity : Activity() {
 
     private fun selectVoicePreset(id: String) {
         selectedVoicePreset = id
+        // Never carry unsaved voice key text across voice providers.
+        voiceKeyInput.setText("")
         val voice = ModelPresets.voiceById(id)
         voiceNoticeText.visibility = View.GONE
         when (id) {
@@ -813,16 +846,26 @@ class SettingsActivity : Activity() {
             val active = preset.id == selectedModelPreset
             styleRadioCard(modelCardMap[preset.id], modelRadioMap[preset.id], active)
             val badge = modelBadgeMap[preset.id] ?: continue
+            val slot = presetKeySlot(preset.id)
+            val st = keySlotMap[slot]
             val (bText, bBg, bFg) = when {
-                preset.id == "custom" -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
-                active && hasProviderKeyStored -> Triple("已存 Key", COLOR_PASS_BG, COLOR_ACCENT)
+                st != null && st.has -> {
+                    val tailTxt = st.tail.ifBlank { "****" }
+                    Triple("已存 $tailTxt", COLOR_PASS_BG, COLOR_ACCENT)
+                }
                 active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
-                else -> Triple("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
             }
             badge.text = bText
             badge.setTextColor(bFg)
             (badge.background as? GradientDrawable)?.setColor(bBg)
         }
+        val activeSlot = presetKeySlot(selectedModelPreset)
+        val activeSlotSt = keySlotMap[activeSlot]
+        providerKeyLabel.text = "${slotLabel(activeSlot)}（独立 Keystore）"
+        updateKeyHint(providerKeyHint, activeSlotSt?.has == true, activeSlotSt?.tail.orEmpty(), activeSlotSt?.mask.orEmpty())
+        hasProviderKeyStored = activeSlotSt?.has == true
+
         modelUrlBox.visibility = when (selectedModelPreset) {
             "xiaoma_gpt", "xiaoma_ds", "custom" -> View.VISIBLE
             else -> View.GONE
@@ -833,19 +876,61 @@ class SettingsActivity : Activity() {
             val active = preset.id == selectedVoicePreset
             styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
             val badge = voiceBadgeMap[preset.id] ?: continue
-            val hasEffectiveKey = when (preset.id) {
-                "ptt_xiaoma" -> hasVoiceKeyStored || hasProviderKeyStored
-                else -> hasVoiceKeyStored
-            }
-            val (bText, bBg, bFg) = when {
-                preset.id == "custom_voice" -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
-                active && hasEffectiveKey -> Triple(if (preset.id == "ptt_xiaoma" && !hasVoiceKeyStored) "复用 Key" else "已存 Key", COLOR_PASS_BG, COLOR_ACCENT)
-                active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
-                else -> Triple("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+            val (bText, bBg, bFg) = when (preset.id) {
+                "gpt_live" -> {
+                    val dedicated = keySlotMap["voice_openai_key"]
+                    val fallback = keySlotMap["official_openai_key"]
+                    when {
+                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        fallback?.has == true -> Triple("复用 ${fallback.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                    }
+                }
+                "deepseek_open" -> {
+                    val dedicated = keySlotMap["voice_deepseek_key"]
+                    val fallback = keySlotMap["official_deepseek_key"]
+                    when {
+                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        fallback?.has == true -> Triple("复用 ${fallback.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                    }
+                }
+                "ptt_xiaoma" -> {
+                    val xm = keySlotMap["xiaoma_key"]
+                    if (xm?.has == true) Triple("复用 ${xm.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                    else if (active) Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                    else Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                }
+                else -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
             }
             badge.text = bText
             badge.setTextColor(bFg)
             (badge.background as? GradientDrawable)?.setColor(bBg)
+        }
+        val vSlot = voiceKeySlot(selectedVoicePreset)
+        if (vSlot != null) {
+            val dedicated = keySlotMap[vSlot]
+            val fallbackSlot = if (vSlot == "voice_openai_key") "official_openai_key" else "official_deepseek_key"
+            val fallback = keySlotMap[fallbackSlot]
+            voiceKeyLabel.text = "${slotLabel(vSlot)}（独立 Keystore，可选）"
+            voiceKeyInput.isEnabled = true
+            when {
+                dedicated?.has == true -> updateKeyHint(voiceKeyHint, true, dedicated.tail, dedicated.mask)
+                fallback?.has == true -> {
+                    voiceKeyHint.text = "留空将自动复用${slotLabel(fallbackSlot)}（${fallback.tail}）"
+                    voiceKeyHint.setTextColor(COLOR_ACCENT)
+                }
+                else -> updateKeyHint(voiceKeyHint, false, "", "")
+            }
+        } else {
+            val mainSlot = presetKeySlot(selectedModelPreset)
+            val mainSt = keySlotMap[mainSlot]
+            voiceKeyLabel.text = "语音 API Key（同源自动复用主模型预设 Key）"
+            voiceKeyInput.isEnabled = false
+            voiceKeyHint.text = if (mainSt?.has == true) "当前复用 ${slotLabel(mainSlot)}（${mainSt.tail}）" else "请在上方填写对应主模型预设 Key"
+            voiceKeyHint.setTextColor(if (mainSt?.has == true) COLOR_ACCENT else COLOR_TEXT_DIM)
         }
         voiceCustomBox.visibility = if (selectedVoicePreset == "custom_voice") View.VISIBLE else View.GONE
     }
@@ -918,6 +1003,10 @@ class SettingsActivity : Activity() {
         val payload = JSONObject().apply {
             put("provider_url", resolvedProviderUrl)
             put("provider_model", resolvedProviderModel)
+            if (savedXiaomaUrl.isNotBlank()) put("xiaoma_url", savedXiaomaUrl)
+            else if (selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds") {
+                put("xiaoma_url", resolvedProviderUrl)
+            }
             put("auth_mode", selectedAuthMode)
             put("twice", twiceSwitch.isChecked)
             put("live_url", resolvedLiveUrl)
@@ -932,10 +1021,13 @@ class SettingsActivity : Activity() {
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
 
+            // Route any entered key strictly to its own isolated Keystore slot.
+            val pSlot = presetKeySlot(selectedModelPreset)
             val pKey = providerKeyInput.text.toString().trim()
-            if (pKey.isNotEmpty()) put("provider_key", pKey)
+            if (pKey.isNotEmpty()) put(pSlot, pKey)
+            val vSlot = voiceKeySlot(selectedVoicePreset)
             val vKey = voiceKeyInput.text.toString().trim()
-            if (vKey.isNotEmpty()) put("voice_key", vKey)
+            if (vSlot != null && vKey.isNotEmpty()) put(vSlot, vKey)
             val aKey = adminKeyInput.text.toString().trim()
             if (aKey.isNotEmpty()) put("admin_key", aKey)
         }
@@ -1236,14 +1328,43 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun updateKeyHint(view: TextView, hasKey: Boolean, mask: String) {
+    private fun updateAdminKeyHint(tail: String, mask: String) {
+        updateKeyHint(adminKeyHint, hasAdminKeyStored, tail, mask)
+    }
+
+    private fun updateKeyHint(view: TextView, hasKey: Boolean, tail: String, mask: String) {
         if (hasKey) {
-            view.text = "已加密保存（$mask），留空保留"
+            val shown = tail.ifBlank { mask }
+            view.text = "已独立加密保存（尾号 $shown），留空保留"
             view.setTextColor(COLOR_ACCENT)
         } else {
-            view.text = "未保存"
+            view.text = "未保存（输入后点底部「保存并应用」）"
             view.setTextColor(COLOR_TEXT_DIM)
         }
+    }
+
+    private fun presetKeySlot(presetId: String): String = when (presetId) {
+        "xiaoma_gpt", "xiaoma_ds" -> "xiaoma_key"
+        "official_gpt" -> "official_openai_key"
+        "official_ds" -> "official_deepseek_key"
+        else -> "custom_key"
+    }
+
+    private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
+        "gpt_live" -> "voice_openai_key"
+        "deepseek_open" -> "voice_deepseek_key"
+        else -> null
+    }
+
+    private fun slotLabel(slot: String): String = when (slot) {
+        "xiaoma_key" -> "小马网关 API Key"
+        "official_openai_key" -> "官方 OpenAI API Key"
+        "official_deepseek_key" -> "官方 DeepSeek API Key"
+        "custom_key" -> "自定义主模型 API Key"
+        "voice_openai_key" -> "官方 OpenAI 语音 Key"
+        "voice_deepseek_key" -> "官方 DeepSeek 语音 Key"
+        "admin_key" -> "OpenAI Admin Key"
+        else -> "API Key"
     }
 
     private fun showStatus(msg: String, isError: Boolean) {
@@ -1438,8 +1559,9 @@ class SettingsActivity : Activity() {
         isVisible: () -> Boolean,
         onToggle: () -> Unit,
         onClear: () -> Unit,
-    ): Pair<EditText, TextView> {
-        parent.addView(fieldLabel(label))
+    ): Triple<TextView, EditText, TextView> {
+        val lbl = fieldLabel(label)
+        parent.addView(lbl)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1484,7 +1606,7 @@ class SettingsActivity : Activity() {
             setPadding(dp(2), dp(4), 0, dp(2))
         }
         parent.addView(hintView)
-        return edit to hintView
+        return Triple(lbl, edit, hintView)
     }
 
     private fun applyPasswordToggle(edit: EditText, visible: Boolean) {
