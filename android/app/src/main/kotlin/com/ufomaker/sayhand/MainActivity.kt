@@ -51,6 +51,8 @@ class MainActivity : Activity() {
     private var pttToken: Long = 0L
     private var pendingRender = false
     private var lastVoiceState = "idle"
+    private var noticeMessage: String = ""
+    private var noticeIsError: Boolean = false
 
     private val voiceStateListener: () -> Unit = {
         runOnUiThread {
@@ -167,6 +169,37 @@ class MainActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_RECORD_AUDIO -> {
+                if (granted) {
+                    setNotice("已授予麦克风权限，可以使用按住说话与常开语音", isError = false)
+                } else {
+                    val permanentlyDenied = !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+                    val msg = if (permanentlyDenied) {
+                        "麦克风权限被拒绝（不再询问），请点击「权限引导」→「打开应用信息」手动开启"
+                    } else {
+                        "麦克风权限未授予，无法使用按住说话与常开语音"
+                    }
+                    setNotice(msg, isError = true)
+                }
+            }
+            REQ_POST_NOTIFICATIONS -> {
+                if (granted) {
+                    setNotice("已授予通知权限，前台服务状态栏与停止按钮可正常显示", isError = false)
+                } else {
+                    val permanentlyDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                    val msg = if (permanentlyDenied) {
+                        "通知权限被拒绝（不再询问），请在应用信息页开启以显示录屏/语音常驻通知"
+                    } else {
+                        "通知权限未授予，前台服务通知可能无法显示"
+                    }
+                    setNotice(msg, isError = true)
+                }
+            }
+        }
         SayHandCore.syncRuntimeState(this)
         renderDiagnostics()
     }
@@ -175,16 +208,35 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
-            ScreenCaptureService.start(this, resultCode, data)
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) {
+                val ok = ScreenCaptureService.start(this, resultCode, data)
+                if (ok) {
+                    setNotice("已发起屏幕采集前台服务，等待首帧写入", isError = false)
+                } else {
+                    setNotice(ScreenCaptureService.lastError.ifEmpty { "屏幕采集启动失败" }, isError = true)
+                }
+            } else {
+                setNotice("已取消屏幕采集授权（未启动录屏）", isError = true)
+            }
             renderDiagnostics()
         }
     }
 
+    private fun setNotice(msg: String, isError: Boolean) {
+        noticeMessage = msg
+        noticeIsError = isError
+    }
+
     private fun requestMediaProjection() {
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        } catch (t: Throwable) {
+            setNotice("无法拉起系统录屏授权弹窗：${t.javaClass.simpleName}: ${t.message}", isError = true)
+            renderDiagnostics()
+        }
     }
 
     private fun scheduleVoiceTickerIfNeeded() {
@@ -233,19 +285,40 @@ class MainActivity : Activity() {
             ).apply { marginEnd = dp(8) }
             setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
         }
-        val milestoneBadge = pill("A3 设置账号", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
+        val milestoneBadge = pill("v${BuildConfig.VERSION_NAME} · A4", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
         headerRow.addView(title)
         headerRow.addView(settingsTopBtn)
         headerRow.addView(milestoneBadge)
         contentColumn.addView(headerRow)
 
         val subtitle = TextView(this).apply {
-            text = "Android 壳 · ${BuildConfig.APPLICATION_ID}"
+            text = "Android v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${BuildConfig.APPLICATION_ID}"
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(4), 0, dp(16))
+            setPadding(0, dp(4), 0, dp(12))
         }
         contentColumn.addView(subtitle)
+
+        if (noticeMessage.isNotEmpty()) {
+            val banner = TextView(this).apply {
+                text = noticeMessage
+                setTextColor(if (noticeIsError) COLOR_FAIL_TEXT else COLOR_PASS_TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(if (noticeIsError) COLOR_FAIL_BG else COLOR_PASS_BG)
+                    setStroke(dp(1), if (noticeIsError) COLOR_FAIL_TEXT else COLOR_PASS_TEXT)
+                    cornerRadius = dp(10).toFloat()
+                }
+                setOnClickListener {
+                    noticeMessage = ""
+                    renderDiagnostics()
+                }
+            }
+            contentColumn.addView(banner)
+            contentColumn.addView(spacer(10))
+        }
 
         // Core initialization & live status sync
         var coreInfoJson: JSONObject? = null
@@ -298,48 +371,66 @@ class MainActivity : Activity() {
         val capturing = ScreenCaptureService.isCapturing
         val hasMic = SayHandCore.hasRecordAudioPermission(this)
         val hasNotif = SayHandCore.hasNotificationsPermission(this)
+        val batteryExempt = KeepAliveHelper.isIgnoringBatteryOptimizations(this)
         val readyCount = listOf(
             a11yStatus == SayHandAccessibilityService.STATUS_ENABLED,
             capturing || ScreenCaptureService.hasFrames,
             canOverlay,
             hasMic,
             hasNotif,
+            batteryExempt,
         ).count { it }
         permHeader.addView(
             pill(
-                "就绪 $readyCount/5",
-                if (readyCount == 5) COLOR_PASS_BG else COLOR_PENDING_BG,
-                if (readyCount == 5) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
+                "就绪 $readyCount/6",
+                if (readyCount == 6) COLOR_PASS_BG else COLOR_PENDING_BG,
+                if (readyCount == 6) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
             )
         )
         permCard.addView(permHeader)
         permCard.addView(spacer(8))
 
+        val a11yErr = SayHandAccessibilityService.lastError
+        val a11ySub = if (a11yErr.isNotEmpty()) {
+            "点击 / 滑动 / 长按 / 输入 · 异常：$a11yErr"
+        } else {
+            "点击 / 滑动 / 长按 / ACTION_SET_TEXT"
+        }
         permCard.addView(
             permissionRow(
                 title = "无障碍服务",
-                subtitle = "点击 / 滑动 / 长按 / ACTION_SET_TEXT",
+                subtitle = a11ySub,
                 badgeText = SayHandAccessibilityService.displayLabel(a11yStatus),
                 badgeOk = a11yStatus == SayHandAccessibilityService.STATUS_ENABLED,
                 btnLabel = if (a11yStatus == SayHandAccessibilityService.STATUS_ENABLED) "设置" else "去开启",
-                onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                onClick = {
+                    val res = KeepAliveHelper.openAccessibilitySettings(this)
+                    if (!res.first) {
+                        setNotice(res.second, isError = true)
+                        renderDiagnostics()
+                    }
+                },
             )
         )
         permCard.addView(divider())
 
-        val mpDetail = when {
+        val mpBaseDetail = when {
             capturing && ScreenCaptureService.hasFrames ->
                 "帧缓存 ${ScreenCaptureService.framesCaptured} 帧 · ${ScreenCaptureService.captureWidth}×${ScreenCaptureService.captureHeight}"
             capturing -> "前台采集已启动，等待首帧到达"
             ScreenCaptureService.hasFrames ->
                 "已停止 · 已保留 ${ScreenCaptureService.framesCaptured} 帧"
-            ScreenCaptureService.lastError.isNotEmpty() ->
-                "最近错误：${ScreenCaptureService.lastError}"
             else -> "VirtualDisplay → RGBA 转 BGRA 写入 FrameStore"
+        }
+        val mpDetail = if (ScreenCaptureService.lastError.isNotEmpty()) {
+            "$mpBaseDetail\n异常：${ScreenCaptureService.lastError}"
+        } else {
+            mpBaseDetail
         }
         val mpBadge = when {
             capturing -> "采集中"
             ScreenCaptureService.hasFrames -> "已有帧"
+            ScreenCaptureService.lastError.isNotEmpty() -> "异常"
             else -> "未授权"
         }
         permCard.addView(
@@ -351,7 +442,11 @@ class MainActivity : Activity() {
                 btnLabel = if (capturing) "停止" else "授权采集",
                 onClick = {
                     if (capturing) {
-                        ScreenCaptureService.stop(this)
+                        val ok = ScreenCaptureService.stop(this)
+                        setNotice(
+                            if (ok) "已停止屏幕采集" else ScreenCaptureService.lastError.ifEmpty { "停止屏幕采集失败" },
+                            isError = !ok,
+                        )
                         renderDiagnostics()
                     } else {
                         requestMediaProjection()
@@ -363,13 +458,19 @@ class MainActivity : Activity() {
 
         val ovBadge = when {
             ballRunning -> "运行中"
+            FloatingBallService.lastError.isNotEmpty() -> "异常"
             canOverlay -> "已授权"
             else -> "未授权"
         }
-        val ovDetail = when {
+        val ovBaseDetail = when {
             ballRunning -> "悬浮球运行中（拖动 / 短按展开 / 长按说话）"
             canOverlay -> "权限已授予，点击右侧启动悬浮小球"
             else -> "TYPE_APPLICATION_OVERLAY 悬浮小球权限"
+        }
+        val ovDetail = if (FloatingBallService.lastError.isNotEmpty()) {
+            "$ovBaseDetail\n异常：${FloatingBallService.lastError}"
+        } else {
+            ovBaseDetail
         }
         val ovBtn = when {
             ballRunning -> "关闭球"
@@ -385,14 +486,21 @@ class MainActivity : Activity() {
                 btnLabel = ovBtn,
                 onClick = {
                     when {
-                        ballRunning -> FloatingBallService.stop(this)
-                        canOverlay -> FloatingBallService.start(this)
-                        else -> startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:$packageName"),
+                        ballRunning -> {
+                            val ok = FloatingBallService.stop(this)
+                            if (!ok) setNotice(FloatingBallService.lastError, isError = true)
+                        }
+                        canOverlay -> {
+                            val ok = FloatingBallService.start(this)
+                            setNotice(
+                                if (ok) "已启动悬浮球" else FloatingBallService.lastError,
+                                isError = !ok,
                             )
-                        )
+                        }
+                        else -> {
+                            val res = KeepAliveHelper.openOverlaySettings(this)
+                            if (!res.first) setNotice(res.second, isError = true)
+                        }
                     }
                     renderDiagnostics()
                 },
@@ -433,21 +541,51 @@ class MainActivity : Activity() {
         permCard.addView(
             permissionRow(
                 title = "通知权限 (POST_NOTIFICATIONS)",
-                subtitle = "显示录屏与麦克风前台保活状态条",
+                subtitle = "显示录屏与麦克风前台保活状态条（含停止按钮）",
                 badgeText = if (hasNotif) "已授权" else "未授权",
                 badgeOk = hasNotif,
-                btnLabel = if (hasNotif) "已授权" else "授权",
+                btnLabel = if (hasNotif) "通知设置" else "授权",
                 onClick = {
                     if (!hasNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+                    } else {
+                        val res = KeepAliveHelper.openNotificationSettings(this)
+                        if (!res.first) {
+                            setNotice(res.second, isError = true)
+                            renderDiagnostics()
+                        }
                     }
+                },
+            )
+        )
+        permCard.addView(divider())
+
+        permCard.addView(
+            permissionRow(
+                title = "电池优化与后台保活",
+                subtitle = if (batteryExempt) {
+                    "已加入白名单 · 澎湃 OS 建议同时开启自启动并锁定后台"
+                } else {
+                    "建议设为「无限制」并开启自启动，防后台杀语音/悬浮球"
+                },
+                badgeText = if (batteryExempt) "白名单" else "受限制",
+                badgeOk = batteryExempt,
+                btnLabel = if (batteryExempt) "保活设置" else "加白名单",
+                onClick = {
+                    val res = if (batteryExempt) {
+                        KeepAliveHelper.openHyperOsAutoStart(this)
+                    } else {
+                        KeepAliveHelper.openBatteryOptimizationWhitelist(this)
+                    }
+                    setNotice(res.second, isError = !res.first)
+                    renderDiagnostics()
                 },
             )
         )
         permCard.addView(spacer(10))
 
         val guideBtn = Button(this).apply {
-            text = "打开权限引导页"
+            text = "打开权限与保活引导页"
             isAllCaps = false
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -500,6 +638,9 @@ class MainActivity : Activity() {
         } else if (runtimeErr != null) {
             statusCard.addView(spacer(8))
             statusCard.addView(monoNote("JNI 调用异常：\n$runtimeErr", COLOR_FAIL_TEXT))
+        } else if (SayHandCore.lastSyncError.isNotEmpty()) {
+            statusCard.addView(spacer(8))
+            statusCard.addView(monoNote("状态同步异常：\n${SayHandCore.lastSyncError}", COLOR_STUB_TEXT))
         }
 
         contentColumn.addView(statusCard)
@@ -584,7 +725,7 @@ class MainActivity : Activity() {
         )
 
         val footnote = TextView(this).apply {
-            text = "里程碑说明：A3 已实现 Android Keystore（AES-256-GCM）密钥加密与 A2 明文自动迁移、ChatGPT 订阅 OAuth 浏览器回调登录、twice 双发开关、代理与额度显示。"
+            text = "SayHand Android v${BuildConfig.VERSION_NAME} (A4)：已完成权限与澎湃 OS 保活引导、前景服务通知规范、全链路异常提示、Keystore 密钥加密、ChatGPT OAuth 与额度查询。"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(4), dp(12), dp(4), dp(8))
@@ -821,8 +962,18 @@ class MainActivity : Activity() {
         val sourceLabel = quotaJson?.optString("source_label", "未连接账号").orEmpty()
         val realBal = quotaJson?.optString("real_balance_text", "无法获取").orEmpty()
         val ballText = quotaJson?.optJSONObject("ball")?.optString("text", "").orEmpty()
+        val acctErr = accountJson?.optString("error", "").orEmpty()
+        val quotaErr = quotaJson?.optString("last_error", "").orEmpty()
         acctCard.addView(kvRow("官方真实余额", realBal))
         acctCard.addView(kvRow("额度来源", if (ballText.isNotEmpty()) "$sourceLabel ($ballText)" else sourceLabel))
+        if (acctErr.isNotEmpty()) {
+            acctCard.addView(spacer(4))
+            acctCard.addView(monoNote("账号异常：$acctErr", COLOR_FAIL_TEXT))
+        }
+        if (quotaErr.isNotEmpty()) {
+            acctCard.addView(spacer(4))
+            acctCard.addView(monoNote("额度异常：$quotaErr", COLOR_STUB_TEXT))
+        }
 
         acctCard.addView(spacer(10))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -839,9 +990,19 @@ class MainActivity : Activity() {
             }
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnClickListener {
-                if (SayHandCore.isLoaded) {
+                if (!SayHandCore.isLoaded) {
+                    setNotice("Rust 核心未加载，无法刷新额度", isError = true)
+                    renderDiagnostics()
+                    return@setOnClickListener
+                }
+                try {
                     SayHandCore.nativeRefreshQuota()
+                    setNotice("已发起额度刷新，稍候更新状态", isError = false)
+                    renderDiagnostics()
                     uiHandler.postDelayed({ if (!isFinishing && !isDestroyed) renderDiagnostics() }, 1200L)
+                } catch (t: Throwable) {
+                    setNotice("刷新额度异常：${t.javaClass.simpleName}: ${t.message}", isError = true)
+                    renderDiagnostics()
                 }
             }
         }

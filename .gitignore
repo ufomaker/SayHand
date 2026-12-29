@@ -22,3 +22,9 @@ __pycache__/
 /android/build/
 /android/app/build/
 /android/app/src/main/jniLibs/
+
+# Android release signing secrets (never commit)
+*.jks
+*.keystore
+/android/keystore.properties
+/.signing/

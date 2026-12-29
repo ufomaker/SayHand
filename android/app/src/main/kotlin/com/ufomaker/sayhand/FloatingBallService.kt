@@ -116,11 +116,16 @@ class FloatingBallService : Service() {
         try {
             windowManager.addView(rootView, params)
             isRunning = true
+            lastError = ""
             updateStatusText()
             SayHandCore.syncRuntimeState(this)
             onStateChanged?.invoke()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = "悬浮球创建失败：${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, lastError)
+            showShortToast(lastError)
             isRunning = false
+            onStateChanged?.invoke()
             stopSelf()
         }
     }
@@ -219,7 +224,7 @@ class FloatingBallService : Service() {
             setPadding(0, 0, 0, dp(8))
         }
         val title = TextView(this).apply {
-            text = "SayHand · A3"
+            text = "SayHand · v${BuildConfig.VERSION_NAME}"
             setTextColor(COLOR_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -264,20 +269,29 @@ class FloatingBallService : Service() {
             if (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC) {
                 VoiceForegroundService.stop(this)
             } else if (SayHandCore.hasRecordAudioPermission(this)) {
-                VoiceForegroundService.startOpenMic(this)
+                val ok = VoiceForegroundService.startOpenMic(this)
+                if (!ok) {
+                    showShortToast(VoiceForegroundService.lastError.ifEmpty { "常开语音启动失败" })
+                }
             } else {
                 setExpanded(false)
-                startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                })
+                val res = KeepAliveHelper.safeStartActivity(
+                    this,
+                    Intent(this, PermissionGuideActivity::class.java),
+                    "权限引导页",
+                )
+                if (!res.first) showShortToast(res.second)
             }
             updateStatusText()
         }
         val settingsBtn = smallBtn("设置", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
             setExpanded(false)
-            startActivity(Intent(this, SettingsActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            })
+            val res = KeepAliveHelper.safeStartActivity(
+                this,
+                Intent(this, SettingsActivity::class.java),
+                "设置页",
+            )
+            if (!res.first) showShortToast(res.second)
         }
         voiceBtnRow.addView(openMicBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.6f).apply { marginEnd = dp(4) })
         voiceBtnRow.addView(settingsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -289,15 +303,23 @@ class FloatingBallService : Service() {
         }
         val openAppBtn = smallBtn("主界面", COLOR_ACCENT_BG, COLOR_ACCENT) {
             setExpanded(false)
-            startActivity(Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            })
+            val res = KeepAliveHelper.safeStartActivity(
+                this,
+                Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                "主界面",
+            )
+            if (!res.first) showShortToast(res.second)
         }
         val guideBtn = smallBtn("权限页", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
             setExpanded(false)
-            startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            })
+            val res = KeepAliveHelper.safeStartActivity(
+                this,
+                Intent(this, PermissionGuideActivity::class.java),
+                "权限引导页",
+            )
+            if (!res.first) showShortToast(res.second)
         }
         val closeBtn = smallBtn("关闭", COLOR_FAIL_BG, COLOR_FAIL) {
             stopSelf()
@@ -514,8 +536,8 @@ class FloatingBallService : Service() {
                     st == "transcribing" -> "语音：转写中..."
                     else -> "语音：空闲（${sr}k）"
                 }
-            } catch (_: Throwable) {
-                if (voiceRunning) "语音：运行中" else "语音：空闲"
+            } catch (t: Throwable) {
+                if (voiceRunning) "语音：运行中（状态读取异常）" else "语音：状态异常 ${t.javaClass.simpleName}"
             }
         } else {
             if (voiceRunning) "语音：运行中" else "语音：核心未加载"
@@ -542,11 +564,15 @@ class FloatingBallService : Service() {
                 } else {
                     statusQuota.visibility = View.GONE
                 }
-            } catch (_: Throwable) {
-                statusQuota.visibility = View.GONE
+            } catch (t: Throwable) {
+                statusQuota.text = "额度：读取异常 (${t.javaClass.simpleName})"
+                statusQuota.setTextColor(COLOR_WARN)
+                statusQuota.visibility = View.VISIBLE
             }
         } else {
-            statusQuota.visibility = View.GONE
+            statusQuota.text = "额度：核心未加载"
+            statusQuota.setTextColor(COLOR_TEXT_MUTED)
+            statusQuota.visibility = View.VISIBLE
         }
 
         val isOpenMic = voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC
@@ -604,16 +630,40 @@ class FloatingBallService : Service() {
             private set
 
         @Volatile
+        var lastError: String = ""
+            private set
+
+        @Volatile
         var onStateChanged: (() -> Unit)? = null
 
-        fun start(context: Context) {
-            context.startService(Intent(context, FloatingBallService::class.java))
+        fun start(context: Context): Boolean {
+            if (!Settings.canDrawOverlays(context)) {
+                lastError = "缺少悬浮窗权限 (SYSTEM_ALERT_WINDOW)，请先在权限引导页授权"
+                onStateChanged?.invoke()
+                return false
+            }
+            return try {
+                context.startService(Intent(context, FloatingBallService::class.java))
+                lastError = ""
+                true
+            } catch (t: Throwable) {
+                lastError = "启动悬浮球失败：${t.javaClass.simpleName}: ${t.message}"
+                onStateChanged?.invoke()
+                false
+            }
         }
 
-        fun stop(context: Context) {
-            context.startService(Intent(context, FloatingBallService::class.java).apply {
-                action = ACTION_STOP
-            })
+        fun stop(context: Context): Boolean {
+            return try {
+                context.startService(Intent(context, FloatingBallService::class.java).apply {
+                    action = ACTION_STOP
+                })
+                true
+            } catch (t: Throwable) {
+                lastError = "关闭悬浮球失败：${t.javaClass.simpleName}: ${t.message}"
+                onStateChanged?.invoke()
+                false
+            }
         }
 
         private val COLOR_BG = Color.parseColor("#0B0F14")

@@ -53,7 +53,7 @@ pub fn core_info_json() -> String {
         core_version: env!("CARGO_PKG_VERSION"),
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
-        milestone: "A3",
+        milestone: "A4",
         tls_backend: "rustls",
         initialized: !dir.is_empty(),
         files_dir: dir,
@@ -390,6 +390,18 @@ pub fn run_all() -> String {
         detail: format!("{} · 真实余额: {}", q.source_label, q.real_balance_text),
     });
 
+    // 17. A4 Battery optimization whitelist / background keep-alive
+    checks.push(CheckItem {
+        id: "battery_keepalive",
+        label: "后台保活与电池优化白名单",
+        status: if perms.battery_exempt { "pass" } else { "pending" },
+        detail: if perms.battery_exempt {
+            "已加入系统电池优化白名单（无限制后台运行）".into()
+        } else {
+            "未加入电池优化白名单，澎湃 OS 等系统可能休眠后台语音与悬浮球".into()
+        },
+    });
+
     let pass_count = checks.iter().filter(|c| c.status == "pass").count();
     let pending_count = checks.iter().filter(|c| c.status == "pending").count();
     let fail_count = checks.iter().filter(|c| c.status == "fail").count();
@@ -399,7 +411,7 @@ pub fn run_all() -> String {
         "ok": fail_count == 0,
         "core_version": env!("CARGO_PKG_VERSION"),
         "crate_name": env!("CARGO_PKG_NAME"),
-        "milestone": "A3",
+        "milestone": "A4",
         "target_os": std::env::consts::OS,
         "target_arch": std::env::consts::ARCH,
         "files_dir": files_dir(),

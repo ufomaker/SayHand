@@ -5,9 +5,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 API=26
-PROFILE="${PROFILE:-release}"
-APP_VERSION="0.3.0"
-MILESTONE="a3"
+PROFILE="${PROFILE:-all}" # all | release | debug
+APP_VERSION="1.0.0"
+MILESTONE="a4"
 
 if [[ ! -d "$NDK" ]]; then
     echo "ERROR: Android NDK not found at $NDK" >&2
@@ -31,14 +31,19 @@ export RANLIB_aarch64_linux_android="$TC/bin/llvm-ranlib"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/bin/aarch64-linux-android${API}-clang"
 export CMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
 
-echo "==> [1/3] Building Rust core (aarch64-linux-android, $PROFILE)"
+RUST_PROFILE="release"
+if [[ "$PROFILE" == "debug" ]]; then
+    RUST_PROFILE="debug"
+fi
+
+echo "==> [1/3] Building Rust core (aarch64-linux-android, $RUST_PROFILE)"
 CARGO_FLAGS=(--lib --target aarch64-linux-android)
-if [[ "$PROFILE" == "release" ]]; then
+if [[ "$RUST_PROFILE" == "release" ]]; then
     CARGO_FLAGS+=(--release)
 fi
 (cd "$ROOT" && cargo build "${CARGO_FLAGS[@]}")
 
-SO_SRC="$ROOT/target/aarch64-linux-android/$PROFILE/libsayhand.so"
+SO_SRC="$ROOT/target/aarch64-linux-android/$RUST_PROFILE/libsayhand.so"
 LIBCXX_SRC="$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 JNI_DST="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$JNI_DST"
@@ -46,7 +51,7 @@ cp "$SO_SRC" "$JNI_DST/libsayhand.so"
 cp "$LIBCXX_SRC" "$JNI_DST/libc++_shared.so"
 echo "==> Copied libsayhand.so ($(du -h "$JNI_DST/libsayhand.so" | cut -f1)) and libc++_shared.so ($(du -h "$JNI_DST/libc++_shared.so" | cut -f1))"
 
-echo "==> [2/3] Building Android APK"
+echo "==> [2/3] Building Android APK(s) (PROFILE=$PROFILE)"
 GRADLE_BIN=""
 if [[ -x "$ROOT/android/gradlew" ]]; then
     GRADLE_BIN="$ROOT/android/gradlew"
@@ -66,17 +71,30 @@ export JAVA_HOME
 
 printf "sdk.dir=%s\n" "$SDK" > "$ROOT/android/local.properties"
 
-GRADLE_TASK="assembleRelease"
-APK_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
-if [[ "$PROFILE" == "debug" ]]; then
-    GRADLE_TASK="assembleDebug"
-    APK_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+TASKS=()
+if [[ "$PROFILE" == "all" || "$PROFILE" == "release" ]]; then
+    TASKS+=(assembleRelease)
 fi
-(cd "$ROOT/android" && "$GRADLE_BIN" --no-daemon "$GRADLE_TASK")
+if [[ "$PROFILE" == "all" || "$PROFILE" == "debug" ]]; then
+    TASKS+=(assembleDebug)
+fi
+(cd "$ROOT/android" && "$GRADLE_BIN" --no-daemon "${TASKS[@]}")
 
-echo "==> [3/3] Copying APK to dist/"
+echo "==> [3/3] Copying APK(s) to dist/"
 mkdir -p "$ROOT/dist"
-OUT_APK="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}.apk"
-cp "$APK_SRC" "$OUT_APK"
-ls -lh "$OUT_APK"
-shasum -a 256 "$OUT_APK"
+
+if [[ "$PROFILE" == "all" || "$PROFILE" == "release" ]]; then
+    REL_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+    REL_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}-release.apk"
+    cp "$REL_SRC" "$REL_OUT"
+    ls -lh "$REL_OUT"
+    shasum -a 256 "$REL_OUT"
+fi
+
+if [[ "$PROFILE" == "all" || "$PROFILE" == "debug" ]]; then
+    DBG_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+    DBG_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}-debug.apk"
+    cp "$DBG_SRC" "$DBG_OUT"
+    ls -lh "$DBG_OUT"
+    shasum -a 256 "$DBG_OUT"
+fi

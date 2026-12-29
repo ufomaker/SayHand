@@ -1,6 +1,30 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.isFile) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFilePath = signingProp("storeFile", "SAYHAND_KEYSTORE_FILE")
+val releaseStorePassword = signingProp("storePassword", "SAYHAND_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("keyAlias", "SAYHAND_KEY_ALIAS")
+val releaseKeyPassword = signingProp("keyPassword", "SAYHAND_KEY_PASSWORD")
+val hasReleaseSigning =
+    releaseStoreFilePath != null &&
+        file(releaseStoreFilePath).isFile &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
 
 android {
     namespace = "com.ufomaker.sayhand"
@@ -11,22 +35,38 @@ android {
         applicationId = "com.ufomaker.sayhand"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.3.0"
+        versionCode = 7
+        versionName = "1.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = false
-            // A0 skeleton signs with the local debug keystore so the APK installs directly.
-            // Release signing key management is planned for A4.
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
+            isDebuggable = true
             isMinifyEnabled = false
         }
     }
@@ -44,6 +84,15 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val buildingRelease = allTasks.any { it.name.contains("Release") && (it.name.contains("assemble") || it.name.contains("bundle")) }
+    if (buildingRelease && !hasReleaseSigning) {
+        throw GradleException(
+            "Release signing is not configured. Provide android/keystore.properties or SAYHAND_KEYSTORE_* env vars (see scripts/build-android.sh)."
+        )
     }
 }
 

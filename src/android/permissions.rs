@@ -19,6 +19,7 @@ pub struct PermissionStatus {
     /// "granted" | "not_granted" | "unknown"
     pub notifications: String,
     pub voice_service_running: bool,
+    pub battery_exempt: bool,
 }
 
 impl Default for PermissionStatus {
@@ -32,6 +33,7 @@ impl Default for PermissionStatus {
             microphone: "unknown".into(),
             notifications: "unknown".into(),
             voice_service_running: false,
+            battery_exempt: false,
         }
     }
 }
@@ -63,6 +65,12 @@ pub fn update_voice_status(microphone: String, notifications: String, voice_serv
         g.microphone = microphone;
         g.notifications = notifications;
         g.voice_service_running = voice_service_running;
+    }
+}
+
+pub fn update_keep_alive_status(battery_exempt: bool) {
+    if let Ok(mut g) = slot().lock() {
+        g.battery_exempt = battery_exempt;
     }
 }
 

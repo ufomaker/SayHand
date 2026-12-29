@@ -28,6 +28,8 @@ import androidx.core.view.WindowInsetsCompat
 class PermissionGuideActivity : Activity() {
 
     private lateinit var contentColumn: LinearLayout
+    private var noticeMessage: String = ""
+    private var noticeIsError: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,8 +65,16 @@ class PermissionGuideActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
-            ScreenCaptureService.start(this, resultCode, data)
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) {
+                val ok = ScreenCaptureService.start(this, resultCode, data)
+                setNotice(
+                    if (ok) "已启动屏幕采集前台服务，等待首帧写入" else ScreenCaptureService.lastError.ifEmpty { "屏幕采集启动失败" },
+                    isError = !ok,
+                )
+            } else {
+                setNotice("已取消屏幕采集授权（未启动录屏）", isError = true)
+            }
             render()
         }
     }
@@ -75,7 +85,44 @@ class PermissionGuideActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_RECORD_AUDIO -> {
+                if (granted) {
+                    setNotice("已授予麦克风权限", isError = false)
+                } else {
+                    val permDenied = !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+                    setNotice(
+                        if (permDenied) "麦克风权限被拒绝（不再询问），请点「打开应用信息」手动开启" else "麦克风权限未授予",
+                        isError = true,
+                    )
+                }
+            }
+            REQ_POST_NOTIFICATIONS -> {
+                if (granted) {
+                    setNotice("已授予通知权限", isError = false)
+                } else {
+                    val permDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                    setNotice(
+                        if (permDenied) "通知权限被拒绝（不再询问），请点「通知设置」手动开启" else "通知权限未授予",
+                        isError = true,
+                    )
+                }
+            }
+        }
         SayHandCore.syncRuntimeState(this)
+        render()
+    }
+
+    private fun setNotice(msg: String, isError: Boolean) {
+        noticeMessage = msg
+        noticeIsError = isError
+    }
+
+    private fun runNavAction(result: Pair<Boolean, String>) {
+        setNotice(result.second, isError = !result.first)
         render()
     }
 
@@ -97,11 +144,30 @@ class PermissionGuideActivity : Activity() {
         contentColumn.addView(headerRow)
 
         contentColumn.addView(TextView(this).apply {
-            text = "SayHand A1/A2 需要五项权限：无障碍操控、屏幕采集、悬浮窗、麦克风录音和前台通知。"
+            text = "SayHand 需要五项核心权限与后台保活设置，确保无障碍操控、录屏、悬浮球和后台语音稳定运行。"
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(6), 0, dp(14))
+            setPadding(0, dp(6), 0, dp(10))
         })
+
+        if (noticeMessage.isNotEmpty()) {
+            contentColumn.addView(TextView(this).apply {
+                text = noticeMessage
+                setTextColor(if (noticeIsError) COLOR_FAIL else COLOR_ACCENT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(if (noticeIsError) COLOR_FAIL_BG else COLOR_PASS_BG)
+                    cornerRadius = dp(10).toFloat()
+                }
+                setOnClickListener {
+                    noticeMessage = ""
+                    render()
+                }
+            })
+            contentColumn.addView(spacer(10))
+        }
 
         // Step 1: Accessibility
         val a11yStatus = SayHandAccessibilityService.statusString(this)
@@ -124,19 +190,21 @@ class PermissionGuideActivity : Activity() {
                     "在右上角菜单或底部开启「允许受限设置」，再回来开启无障碍开关。"
             ))
         }
+        if (SayHandAccessibilityService.lastError.isNotEmpty()) {
+            a11yCard.addView(spacer(6))
+            a11yCard.addView(noteBox("最近无障碍异常：${SayHandAccessibilityService.lastError}"))
+        }
         a11yCard.addView(spacer(10))
         val a11yBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         a11yBtns.addView(
             actionBtn("打开无障碍设置", COLOR_ACCENT, Color.parseColor("#0B0F14")) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                runNavAction(KeepAliveHelper.openAccessibilitySettings(this))
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
         )
         a11yBtns.addView(
             actionBtn("打开应用信息", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.parse("package:$packageName")
-                })
+                runNavAction(KeepAliveHelper.openAppDetails(this))
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -169,12 +237,21 @@ class PermissionGuideActivity : Activity() {
                 if (capturing) COLOR_FAIL else Color.parseColor("#0B0F14"),
             ) {
                 if (capturing) {
-                    ScreenCaptureService.stop(this)
+                    val ok = ScreenCaptureService.stop(this)
+                    setNotice(
+                        if (ok) "已停止屏幕采集" else ScreenCaptureService.lastError.ifEmpty { "停止屏幕采集失败" },
+                        isError = !ok,
+                    )
                     render()
                 } else {
-                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                    try {
+                        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                    } catch (t: Throwable) {
+                        setNotice("无法发起系统录屏授权：${t.javaClass.simpleName}: ${t.message}", isError = true)
+                        render()
+                    }
                 }
             },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
@@ -199,12 +276,7 @@ class PermissionGuideActivity : Activity() {
         val ovBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         ovBtns.addView(
             actionBtn("打开悬浮窗设置", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName"),
-                    )
-                )
+                runNavAction(KeepAliveHelper.openOverlaySettings(this))
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
         )
@@ -215,18 +287,16 @@ class PermissionGuideActivity : Activity() {
                 if (ballRunning) COLOR_FAIL else Color.parseColor("#0B0F14"),
             ) {
                 if (ballRunning) {
-                    FloatingBallService.stop(this)
+                    val ok = FloatingBallService.stop(this)
+                    setNotice(if (ok) "已关闭悬浮球" else FloatingBallService.lastError, isError = !ok)
+                    render()
                 } else if (Settings.canDrawOverlays(this)) {
-                    FloatingBallService.start(this)
+                    val ok = FloatingBallService.start(this)
+                    setNotice(if (ok) "已开启悬浮球" else FloatingBallService.lastError, isError = !ok)
+                    render()
                 } else {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:$packageName"),
-                        )
-                    )
+                    runNavAction(KeepAliveHelper.openOverlaySettings(this))
                 }
-                render()
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -270,9 +340,7 @@ class PermissionGuideActivity : Activity() {
         )
         micBtns.addView(
             actionBtn("打开应用信息", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.parse("package:$packageName")
-                })
+                runNavAction(KeepAliveHelper.openAppDetails(this))
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -294,19 +362,80 @@ class PermissionGuideActivity : Activity() {
         notifCard.addView(spacer(10))
         notifCard.addView(
             actionBtn(
-                if (hasNotif) "已授予通知权限" else "请求通知权限",
+                if (hasNotif) "打开通知设置" else "请求通知权限",
                 if (hasNotif) COLOR_PASS_BG else COLOR_ACCENT,
                 if (hasNotif) COLOR_ACCENT else Color.parseColor("#0B0F14"),
             ) {
                 if (!hasNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
                 } else {
-                    render()
+                    runNavAction(KeepAliveHelper.openNotificationSettings(this))
                 }
             },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
         )
         contentColumn.addView(notifCard)
+        contentColumn.addView(spacer(12))
+
+        // Step 6: Background keep-alive & HyperOS battery optimization
+        val batteryExempt = KeepAliveHelper.isIgnoringBatteryOptimizations(this)
+        val keepAliveCard = card()
+        keepAliveCard.addView(cardHeader(
+            "6. 后台保活与电量优化（澎湃 OS / MIUI）",
+            if (batteryExempt) "已加白名单" else "受限制",
+            batteryExempt,
+        ))
+        keepAliveCard.addView(bodyText(
+            "当前设备：${KeepAliveHelper.describeDeviceRom()}\n" +
+                "为防止后台语音、悬浮球或无障碍服务被系统冻结或回收，建议完成以下设置：\n" +
+                "• 电池优化白名单：设为「无限制 / 不优化」\n" +
+                "• 澎湃 OS 自启动：开启 SayHand 自启动\n" +
+                "• 后台锁定：在最近任务卡片下拉 SayHand 加锁\n" +
+                "• 后台弹出界面 / 后台录音：按需在应用权限中放行"
+        ))
+        if (!batteryExempt) {
+            keepAliveCard.addView(spacer(6))
+            keepAliveCard.addView(noteBox(
+                "当前尚未加入系统电池优化白名单。息屏或切后台时，常开语音与悬浮球可能会被系统休眠。"
+            ))
+        }
+        keepAliveCard.addView(spacer(10))
+
+        val kaRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        kaRow1.addView(
+            actionBtn(
+                if (batteryExempt) "查看电池优化列表" else "加入电池优化白名单",
+                if (batteryExempt) COLOR_PASS_BG else COLOR_ACCENT,
+                if (batteryExempt) COLOR_ACCENT else Color.parseColor("#0B0F14"),
+            ) {
+                runNavAction(KeepAliveHelper.openBatteryOptimizationWhitelist(this))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        kaRow1.addView(
+            actionBtn("澎湃 OS 自启动", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                runNavAction(KeepAliveHelper.openHyperOsAutoStart(this))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        keepAliveCard.addView(kaRow1)
+        keepAliveCard.addView(spacer(8))
+
+        val kaRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        kaRow2.addView(
+            actionBtn("省电策略（无限制）", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                runNavAction(KeepAliveHelper.openHyperOsBatterySaver(this))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        kaRow2.addView(
+            actionBtn("应用信息页", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                runNavAction(KeepAliveHelper.openAppDetails(this))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        keepAliveCard.addView(kaRow2)
+        contentColumn.addView(keepAliveCard)
     }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {

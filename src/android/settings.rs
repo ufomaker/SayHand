@@ -452,7 +452,13 @@ pub fn load_from_disk() -> AndroidSettings {
         }
     }
 
-    let final_s = normalize_and_validate(s).unwrap_or_default();
+    let final_s = match normalize_and_validate(s) {
+        Ok(valid) => valid,
+        Err(e) => {
+            st.note = redact_text(&format!("已读取设置校验失败，已回退默认配置: {e:#}"));
+            AndroidSettings::default()
+        }
+    };
     if let Ok(mut g) = cache().lock() {
         *g = final_s.clone();
     }

@@ -176,6 +176,15 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateVoiceSt
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateKeepAliveStatus<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    battery_exempt: jboolean,
+) {
+    permissions::update_keep_alive_status(battery_exempt);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartVoiceSession<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

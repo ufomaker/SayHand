@@ -56,6 +56,7 @@ object SayHandCore {
         serviceRunning: Boolean,
         sampleRate: Int,
     )
+    external fun nativeUpdateKeepAliveStatus(batteryExempt: Boolean)
     external fun nativeStartVoiceSession(mode: String, sampleRate: Int): String
     external fun nativeStopVoiceSession(): String
     external fun nativePushPcm16(samples: ShortArray, count: Int, sampleRate: Int): Float
@@ -122,16 +123,24 @@ object SayHandCore {
         else -> "not_granted"
     }
 
+    @Volatile
+    var lastSyncError: String = ""
+        private set
+
     fun configuredSampleRate(): Int {
         if (!isLoaded) return 16000
         return try {
             val obj = org.json.JSONObject(nativeLoadSettings())
             val sr = obj.optInt("sample_rate", 16000)
             if (sr == 48000) 48000 else 16000
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastSyncError = "读取采样率配置异常：${t.javaClass.simpleName}: ${t.message}"
             16000
         }
     }
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean =
+        KeepAliveHelper.isIgnoringBatteryOptimizations(context)
 
     fun syncRuntimeState(context: Context) {
         if (!isLoaded) return
@@ -154,8 +163,10 @@ object SayHandCore {
                 serviceRunning = VoiceForegroundService.isRunning,
                 sampleRate = VoiceForegroundService.activeSampleRate,
             )
-        } catch (_: Throwable) {
-            // Keep UI resilient even if a JNI call throws.
+            nativeUpdateKeepAliveStatus(isIgnoringBatteryOptimizations(context))
+            lastSyncError = ""
+        } catch (t: Throwable) {
+            lastSyncError = "状态同步异常：${t.javaClass.simpleName}: ${t.message}"
         }
     }
 }

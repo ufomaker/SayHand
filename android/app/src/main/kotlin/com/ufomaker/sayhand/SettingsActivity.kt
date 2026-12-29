@@ -142,9 +142,9 @@ class SettingsActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "设置与账号"
+            text = "设置与账号 · v${BuildConfig.VERSION_NAME}"
             setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
@@ -631,8 +631,27 @@ class SettingsActivity : Activity() {
             return
         }
         val totalStr = budgetTotalInput.text.toString().trim()
+        val totalVal = if (totalStr.isEmpty()) {
+            0.0
+        } else {
+            val parsed = totalStr.toDoubleOrNull()
+            if (parsed == null || !parsed.isFinite() || parsed < 0.0) {
+                showStatus("总预算金额无效，请输入非负数字（例如 20.00）或留空", isError = true)
+                return
+            }
+            parsed
+        }
         val refreshStr = budgetRefreshInput.text.toString().trim()
-        val refreshVal = refreshStr.toLongOrNull() ?: 300L
+        val refreshVal = if (refreshStr.isEmpty()) {
+            300L
+        } else {
+            val parsed = refreshStr.toLongOrNull()
+            if (parsed == null || (parsed != 0L && parsed !in 30L..3600L)) {
+                showStatus("自动刷新间隔无效，请输入 0（关闭）或 30~3600 之间的整数秒", isError = true)
+                return
+            }
+            parsed
+        }
         val payload = JSONObject().apply {
             put("provider_url", providerUrlInput.text.toString().trim())
             put("provider_model", providerModelInput.text.toString().trim())
@@ -645,7 +664,7 @@ class SettingsActivity : Activity() {
             put("sample_rate", selectedRate)
             put("voice_mode", selectedMode)
             put("proxy", proxyInput.text.toString().trim())
-            put("budget_total_usd", if (totalStr.isEmpty()) 0.0 else (totalStr.toDoubleOrNull() ?: -1.0))
+            put("budget_total_usd", totalVal)
             put("budget_since", budgetSinceInput.text.toString().trim())
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
@@ -773,15 +792,23 @@ class SettingsActivity : Activity() {
             acctCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
             acctLogoutBtn.visibility = if (signedIn) View.VISIBLE else View.GONE
             state == "waiting_browser"
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            acctStatusPill.text = "读取异常"
+            acctStatusPill.setTextColor(COLOR_FAIL)
+            (acctStatusPill.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
+            acctDetailText.text = "读取账号状态失败：${t.javaClass.simpleName}: ${t.message}"
             false
         }
     }
 
     private fun triggerQuotaRefresh() {
-        if (!SayHandCore.isLoaded) return
+        if (!SayHandCore.isLoaded) {
+            showStatus("Rust 核心未加载，无法刷新额度", isError = true)
+            return
+        }
         try {
             SayHandCore.nativeRefreshQuota()
+            showStatus("已发起额度刷新...", isError = false)
             refreshQuotaViews()
             uiHandler.removeCallbacks(pollTicker)
             uiHandler.postDelayed(pollTicker, 350L)
@@ -851,7 +878,15 @@ class SettingsActivity : Activity() {
             quotaRefreshBtn.isEnabled = !refreshing
             quotaRefreshBtn.text = if (refreshing) "刷新中..." else "立即刷新额度"
             refreshing
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            quotaSourcePill.text = "读取异常"
+            quotaSourcePill.setTextColor(COLOR_FAIL)
+            (quotaSourcePill.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
+            quotaRealBalText.text = "无法读取"
+            quotaRealBalText.setTextColor(COLOR_FAIL)
+            quotaReasonText.text = "读取额度状态失败：${t.javaClass.simpleName}: ${t.message}"
+            quotaRefreshBtn.isEnabled = true
+            quotaRefreshBtn.text = "立即刷新额度"
             false
         }
     }
@@ -861,8 +896,10 @@ class SettingsActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             true
         } catch (_: ActivityNotFoundException) {
+            showStatus("未找到可打开网页的浏览器应用：$url", isError = true)
             false
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            showStatus("打开链接失败：${t.javaClass.simpleName}: ${t.message}", isError = true)
             false
         }
     }
@@ -884,7 +921,10 @@ class SettingsActivity : Activity() {
     }
 
     private fun clearSingleKey(name: String, label: String) {
-        if (!SayHandCore.isLoaded) return
+        if (!SayHandCore.isLoaded) {
+            showStatus("Rust 核心未加载，无法清除 $label", isError = true)
+            return
+        }
         try {
             val res = JSONObject(SayHandCore.nativeClearKey(name))
             if (res.optBoolean("ok", false)) {
@@ -901,7 +941,10 @@ class SettingsActivity : Activity() {
     }
 
     private fun clearAllKeys() {
-        if (!SayHandCore.isLoaded) return
+        if (!SayHandCore.isLoaded) {
+            showStatus("Rust 核心未加载，无法清空 Key", isError = true)
+            return
+        }
         try {
             val res = JSONObject(SayHandCore.nativeClearKeys())
             if (res.optBoolean("ok", false)) {

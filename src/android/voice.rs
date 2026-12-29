@@ -456,7 +456,16 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
                 g.stats.ptt_seconds = g.ptt_samples.len() as f32 / RATE as f32;
             } else if is_open_mic {
                 if let Some(tx) = &g.open_mic_tx {
-                    let _ = tx.send(chunk);
+                    if tx.send(chunk).is_err() {
+                        g.open_mic_tx = None;
+                        g.stats.network_active = false;
+                        if g.stats.last_error.is_empty() {
+                            g.stats.last_error = "实时语音通道已断开，请停止后重试".into();
+                        }
+                        if g.stats.state == "listening" || g.stats.state == "connecting" {
+                            g.stats.state = "error".into();
+                        }
+                    }
                 } else if is_local_vad {
                     let cuts = g.gate.hear(&chunk);
                     for c in cuts {

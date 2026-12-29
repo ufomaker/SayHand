@@ -65,7 +65,7 @@ class VoiceForegroundService : Service() {
                     try {
                         SayHandCore.nativeStopVoiceSession()
                     } catch (t: Throwable) {
-                        Log.w(TAG, "nativeStopVoiceSession failed: ${t.javaClass.simpleName}: ${t.message}")
+                        setError("停止 Rust 语音会话异常: ${t.javaClass.simpleName}: ${t.message}")
                     }
                 }
                 isRunning = false
@@ -246,7 +246,10 @@ class VoiceForegroundService : Service() {
                     val lvl = if (SayHandCore.isLoaded) {
                         try {
                             SayHandCore.nativePushPcm16(buf, n, actualRate)
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            if (lastError.isEmpty()) {
+                                setError("音频送入核心异常（已回退本地电平）: ${t.javaClass.simpleName}: ${t.message}")
+                            }
                             computePeak(buf, n)
                         }
                     } else {
@@ -431,7 +434,8 @@ class VoiceForegroundService : Service() {
                 getString(R.string.voice_notif_channel),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "SayHand A2 microphone foreground service"
+                description = getString(R.string.voice_notif_channel_desc)
+                setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
         }
@@ -442,12 +446,12 @@ class VoiceForegroundService : Service() {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val openPi = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+        val openPi = PendingIntent.getActivity(this, 2001, openIntent, piFlags)
 
         val stopIntent = Intent(this, VoiceForegroundService::class.java).apply {
             action = ACTION_STOP
         }
-        val stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags)
+        val stopPi = PendingIntent.getService(this, 2002, stopIntent, piFlags)
 
         val titleRes = if (mode == MODE_OPEN_MIC) {
             R.string.voice_notif_title_open
@@ -455,20 +459,27 @@ class VoiceForegroundService : Service() {
             R.string.voice_notif_title_ptt
         }
 
-        return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_sayhand)
             .setContentTitle(getString(titleRes))
             .setContentText(getString(R.string.voice_notif_text))
             .setContentIntent(openPi)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addAction(
                 Notification.Action.Builder(
                     android.R.drawable.ic_menu_close_clear_cancel,
-                    "停止",
+                    getString(R.string.notif_action_stop),
                     stopPi,
                 ).build()
             )
             .setOngoing(true)
-            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
 
     companion object {
@@ -574,7 +585,8 @@ class VoiceForegroundService : Service() {
                 Log.i(TAG, "stopPtt dispatch token=$token")
                 context.startService(intent)
             } catch (t: Throwable) {
-                Log.w(TAG, "stopPtt startService failed: ${t.javaClass.simpleName}: ${t.message}")
+                setError("停止按住说话服务失败：${t.javaClass.simpleName}: ${t.message}")
+                notifyStateChanged()
             }
         }
 
@@ -608,7 +620,8 @@ class VoiceForegroundService : Service() {
             try {
                 context.startService(intent)
             } catch (t: Throwable) {
-                Log.w(TAG, "stop startService failed: ${t.javaClass.simpleName}: ${t.message}")
+                setError("停止语音服务失败：${t.javaClass.simpleName}: ${t.message}")
+                notifyStateChanged()
             }
         }
     }

@@ -4,10 +4,13 @@
     <string name="accessibility_service_label">SayHand 无障碍操控</string>
     <string name="accessibility_service_description">用于执行点击、长按、滑动手势与输入框文本输入（ACTION_SET_TEXT），仅在用户授权并主动发起指令时运行。</string>
     <string name="capture_notif_channel">屏幕采集服务</string>
+    <string name="capture_notif_channel_desc">MediaProjection 屏幕画面采集前台服务通知（低打扰常驻）</string>
     <string name="capture_notif_title">SayHand 正在采集屏幕</string>
-    <string name="capture_notif_text">屏幕画面仅在本地写入 FrameStore，点击返回应用可停止。</string>
+    <string name="capture_notif_text">画面仅在本地写入 FrameStore，点此返回或点「停止」结束。</string>
     <string name="voice_notif_channel">语音采集服务</string>
+    <string name="voice_notif_channel_desc">麦克风按住说话与常开实时语音前台服务通知（低打扰常驻）</string>
     <string name="voice_notif_title_ptt">SayHand 正在录音（按键说话）</string>
     <string name="voice_notif_title_open">SayHand 语音监听中（常开模式）</string>
-    <string name="voice_notif_text">麦克风音频经 JNI 送入 Rust 核心处理，点击返回应用或点停止可结束。</string>
+    <string name="voice_notif_text">音频经 JNI 送入 Rust 核心处理，点此返回或点「停止」结束。</string>
+    <string name="notif_action_stop">停止</string>
 </resources>

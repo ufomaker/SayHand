@@ -114,7 +114,10 @@ class SayHandAccessibilityService : AccessibilityService() {
      */
     fun inputText(text: String, x: Float? = null, y: Float? = null): Boolean {
         val roots = collectRoots()
-        if (roots.isEmpty()) return false
+        if (roots.isEmpty()) {
+            setError("无障碍输入失败：当前无法读取活跃窗口节点")
+            return false
+        }
 
         var target: AccessibilityNodeInfo? = null
         if (x != null && y != null) {
@@ -147,30 +150,62 @@ class SayHandAccessibilityService : AccessibilityService() {
             }
         }
 
-        val node = target ?: return false
+        val node = target ?: run {
+            setError("无障碍输入失败：未找到可编辑输入框")
+            return false
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return try {
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (ok) {
+                lastError = ""
+            } else {
+                setError("无障碍输入失败：目标输入框拒绝 ACTION_SET_TEXT")
+            }
+            ok
+        } catch (t: Throwable) {
+            setError("无障碍输入异常：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
     }
 
     private fun dispatchSingleStroke(
         stroke: GestureDescription.StrokeDescription,
         onResult: ((Boolean) -> Unit)?,
     ): Boolean {
-        val gesture = GestureDescription.Builder()
-            .addStroke(stroke)
-            .build()
+        val gesture = try {
+            GestureDescription.Builder()
+                .addStroke(stroke)
+                .build()
+        } catch (t: Throwable) {
+            setError("手势构造失败：${t.javaClass.simpleName}: ${t.message}")
+            onResult?.invoke(false)
+            return false
+        }
         val callback = object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
+                lastError = ""
                 onResult?.invoke(true)
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
+                setError("无障碍手势被系统取消（可能被前台手势/锁屏/权限限制拦截）")
                 onResult?.invoke(false)
             }
         }
-        return dispatchGesture(gesture, callback, mainHandler)
+        return try {
+            val accepted = dispatchGesture(gesture, callback, mainHandler)
+            if (!accepted) {
+                setError("dispatchGesture 返回 false（无障碍服务可能未就绪或手势能力受限）")
+            }
+            accepted
+        } catch (t: Throwable) {
+            setError("dispatchGesture 异常：${t.javaClass.simpleName}: ${t.message}")
+            onResult?.invoke(false)
+            false
+        }
     }
 
     private fun collectRoots(): List<AccessibilityNodeInfo> {
@@ -250,26 +285,40 @@ class SayHandAccessibilityService : AccessibilityService() {
             private set
 
         @Volatile
+        var lastError: String = ""
+            private set
+
+        @Volatile
         var onStateChanged: (() -> Unit)? = null
+
+        private fun setError(msg: String) {
+            lastError = msg
+            notifyStateChanged()
+        }
 
         private fun notifyStateChanged() {
             onStateChanged?.invoke()
         }
 
         fun isEnabledInSettings(context: Context): Boolean {
-            val enabled = Settings.Secure.getString(
-                context.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            ) ?: return false
-            val expected = ComponentName(context, SayHandAccessibilityService::class.java)
-            val splitter = TextUtils.SimpleStringSplitter(':')
-            splitter.setString(enabled)
-            while (splitter.hasNext()) {
-                val raw = splitter.next()
-                val cn = ComponentName.unflattenFromString(raw)
-                if (cn == expected) return true
+            return try {
+                val enabled = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                ) ?: return false
+                val expected = ComponentName(context, SayHandAccessibilityService::class.java)
+                val splitter = TextUtils.SimpleStringSplitter(':')
+                splitter.setString(enabled)
+                while (splitter.hasNext()) {
+                    val raw = splitter.next()
+                    val cn = ComponentName.unflattenFromString(raw)
+                    if (cn == expected) return true
+                }
+                false
+            } catch (t: Throwable) {
+                lastError = "读取无障碍状态失败：${t.javaClass.simpleName}: ${t.message}"
+                false
             }
-            return false
         }
 
         fun statusString(context: Context): String {

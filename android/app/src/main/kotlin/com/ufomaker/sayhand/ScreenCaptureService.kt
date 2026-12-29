@@ -293,7 +293,8 @@ class ScreenCaptureService : Service() {
                 getString(R.string.capture_notif_channel),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "SayHand MediaProjection foreground capture notification"
+                description = getString(R.string.capture_notif_channel_desc)
+                setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
         }
@@ -304,15 +305,34 @@ class ScreenCaptureService : Service() {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val openPi = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+        val openPi = PendingIntent.getActivity(this, 1001, openIntent, piFlags)
 
-        return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+        val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(this, 1002, stopIntent, piFlags)
+
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_sayhand)
             .setContentTitle(getString(R.string.capture_notif_title))
             .setContentText(getString(R.string.capture_notif_text))
             .setContentIntent(openPi)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    getString(R.string.notif_action_stop),
+                    stopPi,
+                ).build()
+            )
             .setOngoing(true)
-            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
 
     companion object {
@@ -356,20 +376,35 @@ class ScreenCaptureService : Service() {
             onStateChanged?.invoke()
         }
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        fun start(context: Context, resultCode: Int, data: Intent): Boolean {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_DATA, data)
             }
-            context.startForegroundService(intent)
+            return try {
+                context.startForegroundService(intent)
+                true
+            } catch (t: Throwable) {
+                lastError = "无法拉起屏幕采集前台服务：${t.javaClass.simpleName}: ${t.message}"
+                isCapturing = false
+                notifyStateChanged()
+                false
+            }
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context): Boolean {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            return try {
+                context.startService(intent)
+                true
+            } catch (t: Throwable) {
+                lastError = "停止屏幕采集服务失败：${t.javaClass.simpleName}: ${t.message}"
+                notifyStateChanged()
+                false
+            }
         }
     }
 }
