@@ -19,12 +19,14 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
 /// Safety cap for a single PTT utterance: 180 s at 24 kHz mono (~8.6 MB PCM16).
 const MAX_PTT_SAMPLES: usize = RATE as usize * 180;
+/// Hard wall-clock deadline for one transcription job so the UI can never hang in "transcribing".
+pub const TRANSCRIBE_HARD_TIMEOUT: Duration = Duration::from_secs(28);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VoiceStats {
@@ -46,8 +48,12 @@ pub struct VoiceStats {
     pub notif_permission: String,
     pub network_active: bool,
     pub last_transcript: String,
+    pub last_transcript_seq: u64,
     pub live_caption: String,
     pub last_error: String,
+    pub transcribe_elapsed_s: f32,
+    pub transcribe_timeout_s: u64,
+    pub can_retry_transcribe: bool,
     pub last_update_unix_ms: u64,
 }
 
@@ -70,8 +76,12 @@ impl Default for VoiceStats {
             notif_permission: "unknown".into(),
             network_active: false,
             last_transcript: String::new(),
+            last_transcript_seq: 0,
             live_caption: String::new(),
             last_error: String::new(),
+            transcribe_elapsed_s: 0.0,
+            transcribe_timeout_s: TRANSCRIBE_HARD_TIMEOUT.as_secs(),
+            can_retry_transcribe: false,
             last_update_unix_ms: 0,
         }
     }
@@ -83,6 +93,9 @@ struct EngineInner {
     chunker_rate: u32,
     monitor: Monitor,
     ptt_samples: Vec<i16>,
+    last_ptt_samples: Vec<i16>,
+    transcribe_started_at: Option<Instant>,
+    transcribe_cancel: Option<oneshot::Sender<()>>,
     open_mic_tx: Option<mpsc::UnboundedSender<Vec<i16>>>,
     open_mic_stop: Option<oneshot::Sender<()>>,
     gate: Gate,
@@ -98,12 +111,51 @@ impl EngineInner {
             chunker_rate: 16000,
             monitor: Monitor::new(Instant::now()),
             ptt_samples: Vec::new(),
+            last_ptt_samples: Vec::new(),
+            transcribe_started_at: None,
+            transcribe_cancel: None,
             open_mic_tx: None,
             open_mic_stop: None,
             gate: Gate::default(),
             generation: 0,
             session_start: None,
         }
+    }
+
+    fn enforce_transcribe_deadline(&mut self) {
+        if self.stats.state == "transcribing" {
+            if let Some(started) = self.transcribe_started_at {
+                let elapsed = started.elapsed();
+                self.stats.transcribe_elapsed_s = elapsed.as_secs_f32();
+                if elapsed >= TRANSCRIBE_HARD_TIMEOUT {
+                    if let Some(tx) = self.transcribe_cancel.take() {
+                        let _ = tx.send(());
+                    }
+                    self.generation += 1;
+                    self.transcribe_started_at = None;
+                    self.stats.state = "error".into();
+                    self.stats.mode = "idle".into();
+                    self.stats.network_active = false;
+                    self.stats.can_retry_transcribe = !self.last_ptt_samples.is_empty();
+                    self.stats.last_error = format!(
+                        "转写超时（已超过 {} 秒），请检查网络/代理后点击重试",
+                        TRANSCRIBE_HARD_TIMEOUT.as_secs()
+                    );
+                    self.touch();
+                }
+            } else {
+                // Defensive recovery if state was ever marked transcribing without a timestamp.
+                self.stats.state = "error".into();
+                self.stats.mode = "idle".into();
+                self.stats.network_active = false;
+                self.stats.can_retry_transcribe = !self.last_ptt_samples.is_empty();
+                self.stats.last_error = "转写状态异常，已自动重置，请点击重试".into();
+                self.touch();
+            }
+        } else {
+            self.stats.transcribe_elapsed_s = 0.0;
+        }
+        self.stats.can_retry_transcribe = !self.last_ptt_samples.is_empty();
     }
 
     fn touch(&mut self) {
@@ -196,7 +248,13 @@ pub fn update_permissions(mic: String, notif: String, service_running: bool, sam
 }
 
 pub fn stats() -> VoiceStats {
-    engine().lock().map(|g| g.stats.clone()).unwrap_or_default()
+    engine()
+        .lock()
+        .map(|mut g| {
+            g.enforce_transcribe_deadline();
+            g.stats.clone()
+        })
+        .unwrap_or_default()
 }
 
 pub fn stats_json() -> String {
@@ -209,11 +267,13 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
     let rate = if sample_rate == 48000 { 48000 } else { 16000 };
     let is_open_mic = mode.eq_ignore_ascii_case("open_mic");
 
-    let (session_id, prev_stop, audio_rx_opt, should_spawn_live) = {
+    let (session_id, prev_stop, prev_tr_cancel, audio_rx_opt, should_spawn_live) = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
         let prev_stop = g.open_mic_stop.take();
+        let prev_tr_cancel = g.transcribe_cancel.take();
+        g.transcribe_started_at = None;
         g.open_mic_tx = None;
         g.ptt_samples.clear();
         g.gate = Gate::default();
@@ -229,6 +289,7 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.stats.meter = level_meter::meter(0.0);
         g.stats.voice_active = false;
         g.stats.ptt_seconds = 0.0;
+        g.stats.transcribe_elapsed_s = 0.0;
         g.stats.last_error.clear();
         g.stats.live_caption.clear();
         g.stats.service_running = true;
@@ -242,7 +303,7 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
                 g.stats.state = "connecting".into();
                 g.stats.network_active = true;
                 g.touch();
-                (g.generation, prev_stop, Some(rx), true)
+                (g.generation, prev_stop, prev_tr_cancel, Some(rx), true)
             } else {
                 g.stats.state = "listening_local".into();
                 g.stats.network_active = false;
@@ -250,19 +311,22 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
                     g.stats.last_error = format!("本地电平监听中（{e}）");
                 }
                 g.touch();
-                (g.generation, prev_stop, None, false)
+                (g.generation, prev_stop, prev_tr_cancel, None, false)
             }
         } else {
             g.stats.mode = "ptt".into();
             g.stats.state = "recording".into();
             g.stats.network_active = false;
             g.touch();
-            (g.generation, prev_stop, None, false)
+            (g.generation, prev_stop, prev_tr_cancel, None, false)
         }
     };
 
     if let Some(stop_tx) = prev_stop {
         let _ = stop_tx.send(());
+    }
+    if let Some(tr_cancel) = prev_tr_cancel {
+        let _ = tr_cancel.send(());
     }
 
     if should_spawn_live
@@ -556,7 +620,11 @@ pub fn stop_session() -> VoiceStats {
 
         if mode == "ptt" {
             if transcriber::speaks(&samples) {
+                g.last_ptt_samples = samples.clone();
+                g.stats.can_retry_transcribe = true;
                 g.stats.state = "transcribing".into();
+                g.stats.transcribe_elapsed_s = 0.0;
+                g.transcribe_started_at = Some(Instant::now());
                 // Mark mode idle once samples are handed off so a duplicate stop_session()
                 // from Service.onDestroy() cannot drain-check an empty buffer and overwrite errors.
                 g.stats.mode = "idle".into();
@@ -596,6 +664,92 @@ pub fn stop_session() -> VoiceStats {
     stats()
 }
 
+pub fn cancel_transcribe() -> VoiceStats {
+    let cancel_tx = {
+        let Ok(mut g) = engine().lock() else {
+            return VoiceStats::default();
+        };
+        let tx = g.transcribe_cancel.take();
+        g.transcribe_started_at = None;
+        g.generation += 1;
+        g.stats.network_active = false;
+        g.stats.transcribe_elapsed_s = 0.0;
+        if g.stats.state == "transcribing" {
+            g.stats.state = "error".into();
+            g.stats.mode = "idle".into();
+            g.stats.last_error = "已取消转写，可点击重试".into();
+        }
+        g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
+        g.touch();
+        tx
+    };
+    if let Some(tx) = cancel_tx {
+        let _ = tx.send(());
+    }
+    stats()
+}
+
+pub fn retry_transcribe() -> VoiceStats {
+    let (session_id, samples, prev_cancel) = {
+        let Ok(mut g) = engine().lock() else {
+            return VoiceStats::default();
+        };
+        if g.last_ptt_samples.is_empty() {
+            g.stats.last_error = "没有可重试的录音，请重新按住说话".into();
+            g.stats.state = "error".into();
+            g.stats.mode = "idle".into();
+            g.stats.can_retry_transcribe = false;
+            g.touch();
+            return g.stats.clone();
+        }
+        let prev = g.transcribe_cancel.take();
+        g.generation += 1;
+        g.stats.state = "transcribing".into();
+        g.stats.mode = "idle".into();
+        g.stats.last_error.clear();
+        g.stats.transcribe_elapsed_s = 0.0;
+        g.transcribe_started_at = Some(Instant::now());
+        g.stats.can_retry_transcribe = true;
+        g.touch();
+        (g.generation, g.last_ptt_samples.clone(), prev)
+    };
+    if let Some(tx) = prev_cancel {
+        let _ = tx.send(());
+    }
+    let cfg = settings::current();
+    spawn_transcribe_job(session_id, cfg, samples, true);
+    stats()
+}
+
+struct TranscribeGuard {
+    session_id: u64,
+    is_ptt: bool,
+    settled: bool,
+}
+
+impl Drop for TranscribeGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(mut g) = engine().lock()
+            && g.generation == self.session_id
+            && g.stats.state == "transcribing"
+        {
+            g.transcribe_cancel = None;
+            g.transcribe_started_at = None;
+            g.stats.network_active = false;
+            g.stats.transcribe_elapsed_s = 0.0;
+            if self.is_ptt {
+                g.stats.state = "error".into();
+                g.stats.mode = "idle".into();
+            }
+            g.stats.last_error = "转写任务意外中断，请点击重试".into();
+            g.touch();
+        }
+    }
+}
+
 fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples: Vec<i16>, is_ptt: bool) {
     ensure_tls_provider();
     let key = match settings::effective_voice_key(&cfg, &cfg.transcribe_url) {
@@ -604,12 +758,16 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
             if let Ok(mut g) = engine().lock()
                 && g.generation == session_id
             {
+                g.transcribe_cancel = None;
+                g.transcribe_started_at = None;
+                g.stats.transcribe_elapsed_s = 0.0;
                 if is_ptt {
-                    g.stats.state = "idle".into();
+                    g.stats.state = "error".into();
                     g.stats.mode = "idle".into();
                 }
                 g.stats.network_active = false;
                 g.stats.last_error = format!("{}（已录制 {:.1}s）", e, samples.len() as f32 / RATE as f32);
+                g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
                 g.touch();
             }
             return;
@@ -618,36 +776,85 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
     let rt = match runtime() {
         Ok(r) => r,
         Err(e) => {
-            update_live_error(session_id, e.to_string());
+            if let Ok(mut g) = engine().lock()
+                && g.generation == session_id
+            {
+                g.transcribe_cancel = None;
+                g.transcribe_started_at = None;
+                g.stats.transcribe_elapsed_s = 0.0;
+                g.stats.state = "error".into();
+                g.stats.mode = "idle".into();
+                g.stats.network_active = false;
+                g.stats.last_error = settings::redact_text(&e.to_string());
+                g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
+                g.touch();
+            }
             return;
         }
     };
+    let (cancel_tx, cancel_rx) = oneshot::channel();
     if let Ok(mut g) = engine().lock()
         && g.generation == session_id
     {
         g.stats.network_active = true;
+        g.transcribe_started_at = Some(Instant::now());
+        g.transcribe_cancel = Some(cancel_tx);
         g.touch();
     }
     rt.spawn(async move {
-        let res = async {
+        let mut guard = TranscribeGuard {
+            session_id,
+            is_ptt,
+            settled: false,
+        };
+        let work = async {
             let (ledger, log) = open_ledger_and_log()?;
             let to = make_transcribe_cfg(&cfg);
             let tr = Transcriber::new(to, key)?;
             tr.write_down(&samples, &ledger, &log).await
-        }
-        .await;
+        };
+        let res = tokio::select! {
+            _ = cancel_rx => {
+                guard.settled = true;
+                return;
+            }
+            timed = tokio::time::timeout(TRANSCRIBE_HARD_TIMEOUT, work) => {
+                match timed {
+                    Ok(inner) => inner,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "转写超时（已超过 {} 秒），请检查网络/代理后点击重试",
+                        TRANSCRIBE_HARD_TIMEOUT.as_secs()
+                    )),
+                }
+            }
+        };
 
+        guard.settled = true;
         if let Ok(mut g) = engine().lock()
             && g.generation == session_id
         {
+            g.transcribe_cancel = None;
+            g.transcribe_started_at = None;
             g.stats.network_active = false;
+            g.stats.transcribe_elapsed_s = 0.0;
+            g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
             match res {
                 Ok(text) => {
-                    g.stats.last_transcript = text;
-                    g.stats.last_error.clear();
-                    if is_ptt {
-                        g.stats.state = "idle".into();
-                        g.stats.mode = "idle".into();
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        g.stats.last_error = "未识别到文字，请靠近麦克风重试".into();
+                        if is_ptt {
+                            g.stats.state = "error".into();
+                            g.stats.mode = "idle".into();
+                        }
+                    } else {
+                        g.stats.last_transcript = trimmed;
+                        g.stats.last_transcript_seq += 1;
+                        g.stats.last_error.clear();
+                        if is_ptt {
+                            g.stats.state = "idle".into();
+                            g.stats.mode = "idle".into();
+                        }
                     }
                 }
                 Err(e) => {
@@ -764,5 +971,37 @@ mod tests {
             "duplicate stop clobbered error: {}",
             second.last_error
         );
+    }
+
+    #[test]
+    fn transcribe_deadline_watchdog_recovers_from_stuck_state() {
+        let mut inner = EngineInner::new();
+        inner.last_ptt_samples = vec![1000; 8000];
+        inner.stats.state = "transcribing".into();
+        inner.stats.mode = "idle".into();
+        inner.stats.network_active = true;
+        inner.transcribe_started_at = Some(Instant::now() - TRANSCRIBE_HARD_TIMEOUT - Duration::from_secs(1));
+        inner.enforce_transcribe_deadline();
+        assert_eq!(inner.stats.state, "error");
+        assert!(!inner.stats.network_active);
+        assert!(inner.stats.can_retry_transcribe);
+        assert!(inner.stats.last_error.contains("超时"), "{}", inner.stats.last_error);
+    }
+
+    #[test]
+    fn cancel_transcribe_exits_transcribing_and_keeps_retry_buffer() {
+        let _ = start_session("ptt", 16000);
+        if let Ok(mut g) = engine().lock() {
+            g.last_ptt_samples = vec![2000; 16000];
+            g.stats.state = "transcribing".into();
+            g.stats.mode = "idle".into();
+            g.stats.network_active = true;
+            g.transcribe_started_at = Some(Instant::now());
+        }
+        let st = cancel_transcribe();
+        assert_eq!(st.state, "error");
+        assert!(!st.network_active);
+        assert!(st.can_retry_transcribe);
+        assert!(st.last_error.contains("取消"), "{}", st.last_error);
     }
 }

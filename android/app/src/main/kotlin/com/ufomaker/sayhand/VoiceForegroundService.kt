@@ -64,6 +64,7 @@ class VoiceForegroundService : Service() {
                 if (SayHandCore.isLoaded) {
                     try {
                         SayHandCore.nativeStopVoiceSession()
+                        AgentRunner.watchPendingTranscript(applicationContext)
                     } catch (t: Throwable) {
                         setError("停止 Rust 语音会话异常: ${t.javaClass.simpleName}: ${t.message}")
                     }

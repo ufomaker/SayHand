@@ -59,8 +59,21 @@ object SayHandCore {
     external fun nativeUpdateKeepAliveStatus(batteryExempt: Boolean)
     external fun nativeStartVoiceSession(mode: String, sampleRate: Int): String
     external fun nativeStopVoiceSession(): String
+    external fun nativeCancelTranscribe(): String
+    external fun nativeRetryTranscribe(): String
     external fun nativePushPcm16(samples: ShortArray, count: Int, sampleRate: Int): Float
     external fun nativeVoiceStatus(): String
+
+    // Closed-loop screenshot -> model -> accessibility action entrypoints
+    external fun nativePlanAgentStep(
+        task: String,
+        step: Int,
+        maxSteps: Int,
+        historyJson: String,
+        screenW: Int,
+        screenH: Int,
+    ): String
+    external fun nativeCancelAgentStep()
     external fun nativeLoadSettings(): String
     external fun nativeLoadSettingsForEdit(): String
     external fun nativeSaveSettings(rawJson: String): String

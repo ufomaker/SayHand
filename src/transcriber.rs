@@ -25,7 +25,11 @@ const PAUSE: usize = RATE as usize * 3 / 10;
 const GRAIN: usize = RATE as usize / 50;
 /// So many grains have to be loud enough before anybody has said anything.
 const WORDS: usize = 5;
-const PATIENCE: Duration = Duration::from_secs(40);
+const PATIENCE: Duration = if cfg!(target_os = "android") {
+    Duration::from_secs(15)
+} else {
+    Duration::from_secs(40)
+};
 const AGAIN: Duration = Duration::from_millis(600);
 
 /// Quieter than this is always quiet, whatever the room is like.
@@ -202,14 +206,27 @@ impl Transcriber {
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
         let (url, fields) = request(&self.to);
         let body = bytes::Bytes::from(form(&fields, &wav(sound)));
+        let timeout_msg = format!("转写请求超时（{}s）", PATIENCE.as_secs());
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
             let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}")).body(body.clone()).send();
-            let r = tokio::time::timeout(PATIENCE, r).await.context("请求超时")??;
+            let r = tokio::time::timeout(PATIENCE, r).await.with_context(|| timeout_msg.clone())??;
             Ok((r.status(), tokio::time::timeout(PATIENCE, r.text()).await.context("回答中断")??))
         };
         let mut got = ask().await;
-        // a busy service or a lost connection may be over in a moment; anything else would only fail again
-        if got.as_ref().map_or(true, |(s, _)| s.is_server_error() || s.as_u16() == 429) {
+        // a busy service or a lost connection may be over in a moment; anything else would only fail again.
+        // On Android, don't double-wait on timeouts so the UI reports promptly and lets the user retry.
+        let should_retry = match &got {
+            Ok((s, _)) => s.is_server_error() || s.as_u16() == 429,
+            Err(e) => {
+                if cfg!(target_os = "android") {
+                    let msg = format!("{e:#}");
+                    !msg.contains("超时") && !msg.contains("timed out")
+                } else {
+                    true
+                }
+            }
+        };
+        if should_retry {
             tokio::time::sleep(AGAIN).await;
             got = ask().await;
         }

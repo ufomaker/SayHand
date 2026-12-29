@@ -1,6 +1,29 @@
 # TASK_STATE
 
-## 当前状态
+## 当前状态（Android `android-port` v1.0.3 / `versionCode=10`）
+- **已完成代码实现、打包（debug + release）与 Android Rust 单测编译，待手机重新连接 USB/ADB 后装机并做真机闭环验证。**
+
+### 本次改动（v1.0.3, `versionCode 9 -> 10`）
+1. **转写卡死修复（超时 + 报错 + 取消 + 重试）**：
+   - 真机历史日志定位根因：`files/logs/run-20261229-235530-17239.jsonl`（44s，`http2 error: stream error received: unspecific protocol error detected`）、`run-20261229-230512-26893.jsonl`（17s，`tls handshake eof`）、`run-20261229-230222-26893.jsonl`（25s，`operation timed out`）。
+   - `src/proxy.rs`：Android TLS ALPN 改为仅 `http/1.1`，规避移动 VPN/TUN 下 HTTP/2 流重置；手机实测 `curl --http1.1 https://api.openai.com/v1/models` 3.5s 返回 401。
+   - `src/transcriber.rs`：Android 端单次请求超时由 `40s` 缩短为 `15s`，超时不再双倍重试（保留 429/5xx 一次重试）。
+   - `src/android/voice.rs`：新增 `TRANSCRIBE_HARD_TIMEOUT = 28s` 外层硬超时 + `stats()` 内看门狗自动复位 + `TranscribeGuard` Drop 兜底防 panic 卡死；保留 `last_ptt_samples` 支持 `retry_transcribe()` 重试、`cancel_transcribe()` 取消；新增 `last_transcript_seq`、`transcribe_elapsed_s`、`transcribe_timeout_s`、`can_retry_transcribe`；空识别文本改为报错可重试。
+   - `MainActivity.kt` / `FloatingBallService.kt`：显示转写耗时进度（`xs/28s`）、失败/超时红态提示，提供「取消转写」「重试转写」按钮（固定占位不跳动）。
+2. **转写后自动执行闭环（截图 → 主模型决策 → 无障碍执行 → 循环至完成或步数上限）**：
+   - `src/android/agent_loop.rs`（新增）：复用 `FrameStore` 最新帧缩放 JPEG 编码，支持 OpenAI Responses API（含 SSE 兜底）及 `/v1/chat/completions` 自动回退，兼容 API Key 与 ChatGPT OAuth；支持 `tap` / `long_press` / `swipe` / `input_text` / `press_key` / `wait` / `done` / `fail`；按 `frame::to_native` 将截图坐标映射回真实屏幕像素；单步硬超时 `35s`、支持立即取消、脱敏与成本/日志落盘。
+   - `accessibility_service_config.xml` & `SayHandAccessibilityService.kt`：开启 `android:canTakeScreenshot="true"`，实现 API 30+ `takeScreenshot`（免 MediaProjection 弹窗，短间隔自动重试一次，缩放写入 `FrameStore`）及 `back` / `home` / `recents` / `enter` 全局按键。
+   - `AgentRunner.kt`（新增）：`VoiceForegroundService` / `MainActivity` / `FloatingBallService` 停止 PTT 后统一后台监听 `last_transcript_seq` 唯一触发一次自动执行循环（默认上限 `12` 步、总超时 `180s`、动作后 `700ms` 稳定等待），同时提供「停止执行」按钮和主界面「输入指令」入口。
+3. **打包产物（`dist/`）**：
+   - `SayHand-1.0.3-android-arm64-agent-loop-release.apk`（**21M**）：SHA-256 `e4dd92cab98286955e4b53039a926039be2aa88f2a33705e9f7313abaeec86a2`
+   - `SayHand-1.0.3-android-arm64-agent-loop-debug.apk`（**22M**）：SHA-256 `0f7ae6b07613ff0d3a09b6ac8520f21aca464e61cf78e23ec11b0a94bad626c2`
+4. **待真机恢复连接后验证**：
+   - `cd9fbfc4` 在打包期间断开 USB（无线 ADB 亦不可达），故尚未执行 `adb install -r` 与真机端到端语音闭环测试。
+   - **另注网络发现**：手机 `settings.json` 当前 `provider_url` 为 `http://100.108.112.27:3425/v1`，从手机经 TUN（`172.19.0.1`）访问超时，但同局域网 `http://192.168.1.41:3425/v1` 秒通（401）。真机验证时需核对 Tailnet/局域网路由。
+
+---
+
+## 历史记录（macOS `mac-port`）
 - **M0–M5、`fix-permission-prompt` 及 `feat-quota-display` 全部已完成，合并至 `mac-port`，重打 `dist/` 包并推送至 `origin`**（`upstream` 保持 `no_push` 未触碰）。
 
 ## 本次功能（`feat-quota-display`）

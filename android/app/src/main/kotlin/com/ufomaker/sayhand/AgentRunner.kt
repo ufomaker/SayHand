@@ -1,0 +1,550 @@
+package com.ufomaker.sayhand
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+/**
+ * Process-wide closed-loop runner:
+ *   PTT transcription completes -> capture screenshot -> Rust `nativePlanAgentStep`
+ *   -> execute tap/long_press/swipe/input_text/press_key via `SayHandAccessibilityService`
+ *   -> wait for UI settle -> repeat until `done`, `fail`, cancel, or `maxSteps`.
+ */
+object AgentRunner {
+    private const val TAG = "SayHandAgent"
+    const val DEFAULT_MAX_STEPS = 12
+    private const val MAX_TASK_DURATION_MS = 180_000L
+    private const val SETTLE_DELAY_MS = 700L
+    private const val GESTURE_TIMEOUT_MS = 5_000L
+    private const val SCREENSHOT_TIMEOUT_MS = 6_000L
+    private const val MAX_HISTORY_ITEMS = 8
+
+    const val STATE_IDLE = "idle"
+    const val STATE_RUNNING = "running"
+    const val STATE_DONE = "done"
+    const val STATE_ERROR = "error"
+    const val STATE_STOPPED = "stopped"
+
+    data class Status(
+        val state: String = STATE_IDLE,
+        val task: String = "",
+        val step: Int = 0,
+        val maxSteps: Int = DEFAULT_MAX_STEPS,
+        val lastAction: String = "",
+        val lastReason: String = "",
+        val lastSummary: String = "",
+        val lastError: String = "",
+    )
+
+    @Volatile
+    var status: Status = Status()
+        private set
+
+    val isRunning: Boolean
+        get() = status.state == STATE_RUNNING
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = mutableSetOf<() -> Unit>()
+    private val runSeq = AtomicLong(0L)
+    private val cancelled = AtomicBoolean(false)
+    private val lastHandledTranscriptSeq = AtomicLong(0L)
+    private val watcherActive = AtomicBoolean(false)
+    @Volatile
+    private var workerThread: Thread? = null
+
+    fun addListener(listener: () -> Unit) {
+        synchronized(listeners) {
+            listeners.add(listener)
+        }
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        synchronized(listeners) {
+            listeners.remove(listener)
+        }
+    }
+
+    private fun updateStatus(next: Status) {
+        status = next
+        val snapshot = synchronized(listeners) { listeners.toList() }
+        mainHandler.post {
+            for (cb in snapshot) {
+                try {
+                    cb()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Watches the Rust transcription state after PTT stops so that even when MainActivity is
+     * backgrounded or FloatingBallService is collapsed, a completed transcript automatically
+     * launches the screenshot -> model -> accessibility loop (and stops watching on error/timeout).
+     */
+    fun watchPendingTranscript(context: Context) {
+        if (!SayHandCore.isLoaded) return
+        if (!watcherActive.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        thread(name = "SayHandTranscriptWatch", isDaemon = true) {
+            try {
+                val startMs = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startMs < 40_000L) {
+                    val vs = try {
+                        JSONObject(SayHandCore.nativeVoiceStatus())
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    val state = vs.optString("state", "idle")
+                    val seq = vs.optLong("last_transcript_seq", 0L)
+                    val transcript = vs.optString("last_transcript", "").trim()
+                    if (seq > 0L && transcript.isNotEmpty() && seq > lastHandledTranscriptSeq.get()) {
+                        onNewTranscript(appCtx, seq, transcript)
+                        break
+                    }
+                    if (state != "transcribing" && state != "recording") {
+                        break
+                    }
+                    try {
+                        Thread.sleep(200L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            } finally {
+                watcherActive.set(false)
+            }
+        }
+    }
+
+    /**
+     * Called when a new PTT transcription finishes. Guarantees each `seq` runs exactly once.
+     */
+    fun onNewTranscript(context: Context, seq: Long, transcript: String): Boolean {
+        val text = transcript.trim()
+        if (seq <= 0L || text.isEmpty()) return false
+        while (true) {
+            val prev = lastHandledTranscriptSeq.get()
+            if (seq <= prev) return false
+            if (lastHandledTranscriptSeq.compareAndSet(prev, seq)) {
+                Log.i(TAG, "auto-executing transcript seq=$seq len=${text.length}")
+                return start(context, text)
+            }
+        }
+    }
+
+    fun start(
+        context: Context,
+        task: String,
+        maxSteps: Int = DEFAULT_MAX_STEPS,
+    ): Boolean {
+        val cleaned = task.trim()
+        if (cleaned.isEmpty()) {
+            updateStatus(Status(state = STATE_ERROR, lastError = "指令为空，无法执行"))
+            return false
+        }
+        if (!SayHandCore.isLoaded) {
+            updateStatus(Status(state = STATE_ERROR, task = cleaned, lastError = "Rust 核心未加载"))
+            return false
+        }
+        val a11y = SayHandAccessibilityService.instance
+        if (a11y == null) {
+            updateStatus(
+                Status(
+                    state = STATE_ERROR,
+                    task = cleaned,
+                    lastError = "无障碍服务未连接，请先开启「SayHand 无障碍操控」",
+                ),
+            )
+            return false
+        }
+
+        // Stop any previous run cleanly.
+        val myRun = runSeq.incrementAndGet()
+        cancelled.set(false)
+        SayHandCore.nativeCancelAgentStep()
+        workerThread?.interrupt()
+
+        val appCtx = context.applicationContext
+        val limit = maxSteps.coerceIn(1, 30)
+        updateStatus(
+            Status(
+                state = STATE_RUNNING,
+                task = cleaned,
+                step = 0,
+                maxSteps = limit,
+                lastReason = "准备截图并规划…",
+            ),
+        )
+
+        val th = thread(name = "SayHandAgentLoop-$myRun", isDaemon = true) {
+            runLoop(appCtx, myRun, cleaned, limit)
+        }
+        workerThread = th
+        return true
+    }
+
+    fun stop() {
+        runSeq.incrementAndGet()
+        cancelled.set(true)
+        SayHandCore.nativeCancelAgentStep()
+        workerThread?.interrupt()
+        if (status.state == STATE_RUNNING) {
+            updateStatus(
+                status.copy(
+                    state = STATE_STOPPED,
+                    lastReason = "已手动停止",
+                    lastError = "",
+                ),
+            )
+        }
+    }
+
+    private fun runLoop(context: Context, myRun: Long, task: String, maxSteps: Int) {
+        val history = mutableListOf<String>()
+        val startedMs = System.currentTimeMillis()
+        val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
+
+        fun isAlive(): Boolean =
+            !cancelled.get() && runSeq.get() == myRun && !Thread.currentThread().isInterrupted
+
+        for (step in 1..maxSteps) {
+            if (!isAlive()) {
+                return
+            }
+            if (System.currentTimeMillis() - startedMs > MAX_TASK_DURATION_MS) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step - 1,
+                        maxSteps = maxSteps,
+                        lastError = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）",
+                    ),
+                )
+                return
+            }
+
+            val a11y = SayHandAccessibilityService.instance
+            if (a11y == null) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step - 1,
+                        maxSteps = maxSteps,
+                        lastError = "无障碍服务已断开，请重新开启后重试",
+                    ),
+                )
+                return
+            }
+
+            updateStatus(
+                Status(
+                    state = STATE_RUNNING,
+                    task = task,
+                    step = step,
+                    maxSteps = maxSteps,
+                    lastAction = status.lastAction,
+                    lastReason = "正在截图…",
+                ),
+            )
+
+            // 1. Acquire a fresh screenshot (prefer AccessibilityService.takeScreenshot so
+            // MediaProjection isn't required; reuse MediaProjection only if it's actively capturing).
+            val (shotOk, shotMsg) = captureFreshFrame(a11y)
+            if (!isAlive()) return
+            if (!shotOk) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastError = shotMsg,
+                    ),
+                )
+                return
+            }
+
+            // 2. Ask the main model for the next single action via Rust core.
+            updateStatus(
+                Status(
+                    state = STATE_RUNNING,
+                    task = task,
+                    step = step,
+                    maxSteps = maxSteps,
+                    lastAction = status.lastAction,
+                    lastReason = "思考下一步 ($step/$maxSteps)…",
+                ),
+            )
+            val histJson = JSONArray(history.takeLast(MAX_HISTORY_ITEMS)).toString()
+            val rawResp = try {
+                SayHandCore.nativePlanAgentStep(
+                    task = task,
+                    step = step,
+                    maxSteps = maxSteps,
+                    historyJson = histJson,
+                    screenW = screenW,
+                    screenH = screenH,
+                )
+            } catch (t: Throwable) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastError = "调用规划核心失败：${t.javaClass.simpleName}: ${t.message}",
+                    ),
+                )
+                return
+            }
+            if (!isAlive()) return
+
+            val resp = try {
+                JSONObject(rawResp)
+            } catch (t: Throwable) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastError = "模型响应解析失败：${t.message}",
+                    ),
+                )
+                return
+            }
+
+            if (resp.optBoolean("cancelled", false)) {
+                updateStatus(
+                    Status(
+                        state = STATE_STOPPED,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastReason = "已停止",
+                    ),
+                )
+                return
+            }
+
+            if (!resp.optBoolean("ok", false)) {
+                val err = resp.optString("error", "主模型决策失败")
+                Log.e(TAG, "step=$step model error: $err")
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastError = err,
+                    ),
+                )
+                return
+            }
+
+            val dec = resp.optJSONObject("decision")
+            if (dec == null) {
+                updateStatus(
+                    Status(
+                        state = STATE_ERROR,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastError = "模型未返回动作",
+                    ),
+                )
+                return
+            }
+
+            val action = dec.optString("action", "")
+            val reason = dec.optString("reason", "")
+            Log.i(
+                TAG,
+                "step=$step/$maxSteps api=${resp.optString("api")} ms=${resp.optLong("ms")} kb=${resp.optInt("image_kb")} action=$action reason=$reason",
+            )
+
+            // 3. Execute decision via AccessibilityService.
+            when (action) {
+                "done" -> {
+                    val summary = dec.optString("summary", "").ifBlank { "已完成" }
+                    updateStatus(
+                        Status(
+                            state = STATE_DONE,
+                            task = task,
+                            step = step,
+                            maxSteps = maxSteps,
+                            lastAction = "完成",
+                            lastSummary = summary,
+                            lastReason = summary,
+                        ),
+                    )
+                    return
+                }
+                "fail" -> {
+                    val failReason = reason.ifBlank { "模型判断无法继续" }
+                    updateStatus(
+                        Status(
+                            state = STATE_ERROR,
+                            task = task,
+                            step = step,
+                            maxSteps = maxSteps,
+                            lastAction = "已中止",
+                            lastError = failReason,
+                        ),
+                    )
+                    return
+                }
+                "tap" -> {
+                    val x = dec.optInt("x", 0)
+                    val y = dec.optInt("y", 0)
+                    val desc = "点击 ($x, $y)"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val ok = execGestureSync { cb -> a11y.tap(x.toFloat(), y.toFloat(), cb) }
+                    val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
+                        if (reason.isNotBlank()) " · $reason" else ""
+                    history.add(note)
+                }
+                "long_press" -> {
+                    val x = dec.optInt("x", 0)
+                    val y = dec.optInt("y", 0)
+                    val dur = dec.optLong("duration_ms", 600L)
+                    val desc = "长按 ($x, $y)"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val ok = execGestureSync { cb -> a11y.longPress(x.toFloat(), y.toFloat(), dur, cb) }
+                    history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
+                }
+                "swipe" -> {
+                    val x1 = dec.optInt("x1", 0)
+                    val y1 = dec.optInt("y1", 0)
+                    val x2 = dec.optInt("x2", 0)
+                    val y2 = dec.optInt("y2", 0)
+                    val dur = dec.optLong("duration_ms", 350L)
+                    val desc = "滑动 ($x1,$y1→$x2,$y2)"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val ok = execGestureSync { cb ->
+                        a11y.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, cb)
+                    }
+                    history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
+                }
+                "input_text" -> {
+                    val txt = dec.optString("text", "")
+                    val hasCoords = !dec.isNull("x") && !dec.isNull("y")
+                    val x = if (hasCoords) dec.optInt("x").toFloat() else null
+                    val y = if (hasCoords) dec.optInt("y").toFloat() else null
+                    val desc = "输入「${txt.take(16)}」"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val ok = a11y.inputText(txt, x, y)
+                    history.add(
+                        "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
+                            if (reason.isNotBlank()) " · $reason" else "",
+                    )
+                }
+                "press_key" -> {
+                    val key = dec.optString("key", "")
+                    val desc = "按键 $key"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    val ok = a11y.pressGlobalKey(key)
+                    history.add("$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}")
+                }
+                "wait" -> {
+                    val ms = dec.optLong("ms", 900L).coerceIn(300L, 3000L)
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, "等待 ${ms}ms", reason))
+                    if (!sleepInterruptibly(ms)) return
+                    history.add("等待 ${ms}ms ${if (reason.isNotBlank()) "· $reason" else ""}")
+                    continue
+                }
+                else -> {
+                    updateStatus(
+                        Status(
+                            state = STATE_ERROR,
+                            task = task,
+                            step = step,
+                            maxSteps = maxSteps,
+                            lastError = "未知动作：$action",
+                        ),
+                    )
+                    return
+                }
+            }
+
+            // Give the target app time to animate/render before capturing the next screenshot.
+            if (!sleepInterruptibly(SETTLE_DELAY_MS)) return
+        }
+
+        updateStatus(
+            Status(
+                state = STATE_ERROR,
+                task = task,
+                step = maxSteps,
+                maxSteps = maxSteps,
+                lastError = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果",
+            ),
+        )
+    }
+
+    private fun captureFreshFrame(a11y: SayHandAccessibilityService): Pair<Boolean, String> {
+        val latch = CountDownLatch(1)
+        var ok = false
+        var msg = "截图超时"
+        mainHandler.post {
+            a11y.captureScreenshotToCore { success, detail ->
+                ok = success
+                msg = detail
+                latch.countDown()
+            }
+        }
+        return try {
+            val done = latch.await(SCREENSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (done && ok) {
+                true to msg
+            } else if (ScreenCaptureService.isCapturing && ScreenCaptureService.hasFrames) {
+                Log.w(TAG, "takeScreenshot failed ($msg), falling back to MediaProjection FrameStore")
+                true to "media_projection"
+            } else {
+                false to if (done) msg else "无障碍截图超时"
+            }
+        } catch (_: InterruptedException) {
+            false to "已中断"
+        }
+    }
+
+    private fun execGestureSync(dispatch: ((Boolean) -> Unit) -> Boolean): Boolean {
+        val latch = CountDownLatch(1)
+        val okRef = AtomicBoolean(false)
+        mainHandler.post {
+            val accepted = dispatch { completed ->
+                okRef.set(completed)
+                latch.countDown()
+            }
+            if (!accepted) {
+                okRef.set(false)
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(GESTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS) && okRef.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
+    private fun sleepInterruptibly(ms: Long): Boolean {
+        return try {
+            Thread.sleep(ms)
+            !cancelled.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+}

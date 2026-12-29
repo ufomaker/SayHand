@@ -1,6 +1,7 @@
 package com.ufomaker.sayhand
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
@@ -19,6 +20,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -53,6 +55,8 @@ class MainActivity : Activity() {
     private lateinit var orbSubLabel: TextView
     private lateinit var transcriptText: TextView
     private lateinit var errorText: TextView
+    private lateinit var contextActionBtn: Button
+    private lateinit var textCmdBtn: Button
     private lateinit var ballToggleBtn: Button
     private lateinit var openMicToggleBtn: Button
 
@@ -61,6 +65,7 @@ class MainActivity : Activity() {
     private var pttToken: Long = 0L
     private var openMicDispatching = false
     private var lastVoiceState = "idle"
+    private var contextActionKind = ""
 
     private val voiceStateListener: () -> Unit = {
         runOnUiThread {
@@ -82,6 +87,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private val agentStateListener: () -> Unit = {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                updateAllState()
+                scheduleTickerIfNeeded()
+            }
+        }
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             if (!isResumed || isFinishing || isDestroyed) return
@@ -90,10 +104,11 @@ class MainActivity : Activity() {
                 pttTouching ||
                 VoiceForegroundService.isRunning ||
                 openMicDispatching ||
+                AgentRunner.isRunning ||
                 lastVoiceState == "transcribing" ||
                 lastVoiceState == "connecting"
             ) {
-                uiHandler.postDelayed(this, 80L)
+                uiHandler.postDelayed(this, 100L)
             }
         }
     }
@@ -382,32 +397,75 @@ class MainActivity : Activity() {
         }
         heroArea.addView(errorText)
 
+        heroArea.addView(spacer(6))
+
+        contextActionBtn = Button(this).apply {
+            text = ""
+            visibility = View.INVISIBLE
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            minHeight = dp(36)
+            minimumHeight = dp(36)
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            background = GradientDrawable().apply {
+                setColor(COLOR_CARD)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(99).toFloat()
+            }
+            setOnClickListener { onContextActionClicked() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        heroArea.addView(contextActionBtn)
+
         root.addView(heroArea)
 
-        // 5. Minimal Bottom Action Bar: Floating Ball + Always-On Voice
+        // 5. Minimal Bottom Action Bar: Text Command + Floating Ball + Always-On Voice
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
+        textCmdBtn = Button(this).apply {
+            text = "输入指令"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(10), dp(13), dp(10), dp(13))
+            background = GradientDrawable().apply {
+                setColor(COLOR_CARD)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(14).toFloat()
+            }
+            setOnClickListener { promptTextCommand() }
+        }
         ballToggleBtn = Button(this).apply {
             text = "开启悬浮球"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(12), dp(13), dp(12), dp(13))
+            setPadding(dp(10), dp(13), dp(10), dp(13))
             setOnClickListener { toggleFloatingBall() }
         }
         openMicToggleBtn = Button(this).apply {
             text = "常开语音"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(12), dp(13), dp(12), dp(13))
+            setPadding(dp(10), dp(13), dp(10), dp(13))
             setOnClickListener { toggleOpenMic() }
         }
         bottomBar.addView(
+            textCmdBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        bottomBar.addView(
             ballToggleBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
         )
         bottomBar.addView(
             openMicToggleBtn,
@@ -419,6 +477,7 @@ class MainActivity : Activity() {
         ScreenCaptureService.onStateChanged = serviceStateListener
         FloatingBallService.onStateChanged = serviceStateListener
         VoiceForegroundService.onStateChanged = voiceStateListener
+        AgentRunner.addListener(agentStateListener)
 
         updateAllState()
     }
@@ -469,6 +528,7 @@ class MainActivity : Activity() {
         if (VoiceForegroundService.onStateChanged === voiceStateListener) {
             VoiceForegroundService.onStateChanged = null
         }
+        AgentRunner.removeListener(agentStateListener)
         super.onDestroy()
     }
 
@@ -557,6 +617,54 @@ class MainActivity : Activity() {
         updateAllState()
     }
 
+    private fun onContextActionClicked() {
+        when (contextActionKind) {
+            "cancel_transcribe" -> {
+                if (SayHandCore.isLoaded) {
+                    try {
+                        SayHandCore.nativeCancelTranscribe()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            "retry_transcribe" -> {
+                if (SayHandCore.isLoaded) {
+                    try {
+                        SayHandCore.nativeRetryTranscribe()
+                        AgentRunner.watchPendingTranscript(applicationContext)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            "stop_agent" -> AgentRunner.stop()
+        }
+        updateAllState()
+        scheduleTickerIfNeeded()
+    }
+
+    private fun promptTextCommand() {
+        val input = EditText(this).apply {
+            hint = "例如：向上滑一下 / 打开设置"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_DIM)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isSingleLine = true
+        }
+        AlertDialog.Builder(this)
+            .setTitle("输入指令并自动执行")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("执行") { _, _ ->
+                val cmd = input.text.toString().trim()
+                if (cmd.isNotEmpty()) {
+                    AgentRunner.start(applicationContext, cmd)
+                    updateAllState()
+                    scheduleTickerIfNeeded()
+                }
+            }
+            .show()
+    }
+
     private fun scheduleTickerIfNeeded() {
         uiHandler.removeCallbacks(ticker)
         if (
@@ -564,11 +672,12 @@ class MainActivity : Activity() {
                 pttTouching ||
                     VoiceForegroundService.isRunning ||
                     openMicDispatching ||
+                    AgentRunner.isRunning ||
                     lastVoiceState == "transcribing" ||
                     lastVoiceState == "connecting"
                 )
         ) {
-            uiHandler.postDelayed(ticker, 80L)
+            uiHandler.postDelayed(ticker, 100L)
         }
     }
 
@@ -622,11 +731,27 @@ class MainActivity : Activity() {
         lastVoiceState = state
         val level = (vs?.optDouble("level", VoiceForegroundService.currentLevel.toDouble()) ?: 0.0).toFloat()
         val pttSecs = vs?.optDouble("ptt_seconds", 0.0) ?: 0.0
+        val trElapsed = vs?.optDouble("transcribe_elapsed_s", 0.0) ?: 0.0
+        val trTimeout = vs?.optLong("transcribe_timeout_s", 28L) ?: 28L
+        val canRetry = vs?.optBoolean("can_retry_transcribe", false) == true
         val caption = vs?.optString("live_caption").orEmpty()
         val lastTr = vs?.optString("last_transcript").orEmpty()
+        val lastTrSeq = vs?.optLong("last_transcript_seq", 0L) ?: 0L
         val rustErr = vs?.let { if (it.isNull("last_error")) "" else it.optString("last_error", "") }.orEmpty()
         val svcErr = VoiceForegroundService.lastError
-        val err = svcErr.ifEmpty { rustErr }
+        val agentSt = AgentRunner.status
+        val agentRunning = agentSt.state == AgentRunner.STATE_RUNNING
+
+        if (lastTrSeq > 0L && lastTr.isNotBlank() && state != "transcribing" && state != "recording") {
+            AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
+        }
+
+        val err = when {
+            svcErr.isNotEmpty() -> svcErr
+            rustErr.isNotEmpty() -> rustErr
+            agentSt.state == AgentRunner.STATE_ERROR && agentSt.lastError.isNotEmpty() -> agentSt.lastError
+            else -> ""
+        }
 
         val isPtt = pttTouching || (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_PTT)
         val isOpen = VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
@@ -635,7 +760,11 @@ class MainActivity : Activity() {
         val (stLabel, stColor) = when {
             !SayHandCore.isLoaded -> "核心未加载" to COLOR_FAIL
             isPtt -> "录音中 ${"%.1f".format(pttSecs)}s" to COLOR_FAIL
-            state == "transcribing" -> "转写中…" to COLOR_PENDING
+            state == "transcribing" -> "转写中 ${"%.0f".format(trElapsed)}/${trTimeout}s" to COLOR_PENDING
+            agentRunning -> "执行中 ${agentSt.step}/${agentSt.maxSteps}" to COLOR_WARN
+            state == "error" -> "转写失败" to COLOR_FAIL
+            agentSt.state == AgentRunner.STATE_ERROR -> "执行失败" to COLOR_FAIL
+            agentSt.state == AgentRunner.STATE_DONE -> "已完成" to COLOR_ACCENT
             state == "connecting" -> "连接语音…" to COLOR_PENDING
             isOpen && state == "listening" -> "实时聆听" to COLOR_ACCENT
             isOpen -> "本地拾音" to COLOR_WARN
@@ -657,11 +786,27 @@ class MainActivity : Activity() {
             )
             state == "transcribing" -> Sextuple(
                 "正在转写…",
-                "请稍候",
-                "处理中",
+                "已用 ${"%.1f".format(trElapsed)}s（${trTimeout}s 超时自动报错）",
                 "转写中",
+                "${"%.0f".format(trElapsed)}s",
                 COLOR_ORB_BUSY,
                 COLOR_PENDING,
+            )
+            agentRunning -> Sextuple(
+                "自动执行中 ${agentSt.step}/${agentSt.maxSteps}",
+                agentSt.lastAction.ifBlank { agentSt.lastReason }.ifBlank { "截图并决策下一步…" },
+                "第 ${agentSt.step} 步",
+                "执行中",
+                COLOR_ORB_OPEN,
+                COLOR_WARN,
+            )
+            state == "error" -> Sextuple(
+                "转写失败",
+                if (canRetry) "可点下方「重试转写」或重新按住说话" else "请检查网络后重新按住说话",
+                "按住说话",
+                "重试录音",
+                COLOR_ORB_REC,
+                COLOR_FAIL,
             )
             isOpen -> Sextuple(
                 if (state == "listening") "实时聆听中" else "本地拾音监听",
@@ -681,7 +826,7 @@ class MainActivity : Activity() {
             )
             else -> Sextuple(
                 "按住说话",
-                "松开转写 · 悬浮球随时唤起",
+                "松开转写并自动执行 · 悬浮球随时唤起",
                 "按住说话",
                 "松开执行",
                 COLOR_ORB_IDLE,
@@ -697,10 +842,14 @@ class MainActivity : Activity() {
             setColor(orbFill)
             setStroke(dp(2), orbStroke)
         }
-        orbRing.update(level = level, accent = orbStroke, active = isPtt || isOpen)
+        orbRing.update(level = level, accent = orbStroke, active = isPtt || isOpen || agentRunning)
 
-        // 5. Transcript / Error (no layout jumping)
-        val tr = caption.ifEmpty { lastTr }
+        // 5. Transcript / Error / Context Action (fixed slots so orb NEVER jumps)
+        val tr = when {
+            agentRunning && agentSt.lastReason.isNotBlank() -> "${agentSt.task}\n${agentSt.lastAction.ifBlank { "思考中" }} · ${agentSt.lastReason}"
+            agentSt.state == AgentRunner.STATE_DONE && agentSt.lastSummary.isNotBlank() -> "✓ ${agentSt.lastSummary}"
+            else -> caption.ifEmpty { lastTr }
+        }
         if (tr.isNotEmpty()) {
             transcriptText.text = tr
             transcriptText.visibility = View.VISIBLE
@@ -712,6 +861,43 @@ class MainActivity : Activity() {
             errorText.visibility = View.VISIBLE
         } else {
             errorText.visibility = View.INVISIBLE
+        }
+
+        when {
+            state == "transcribing" -> {
+                contextActionKind = "cancel_transcribe"
+                contextActionBtn.text = "取消转写"
+                contextActionBtn.setTextColor(COLOR_FAIL)
+                (contextActionBtn.background as? GradientDrawable)?.apply {
+                    setColor(COLOR_FAIL_BG)
+                    setStroke(dp(1), COLOR_FAIL)
+                }
+                contextActionBtn.visibility = View.VISIBLE
+            }
+            agentRunning -> {
+                contextActionKind = "stop_agent"
+                contextActionBtn.text = "停止执行"
+                contextActionBtn.setTextColor(COLOR_WARN)
+                (contextActionBtn.background as? GradientDrawable)?.apply {
+                    setColor(COLOR_WARN_BG)
+                    setStroke(dp(1), COLOR_WARN)
+                }
+                contextActionBtn.visibility = View.VISIBLE
+            }
+            state == "error" && canRetry -> {
+                contextActionKind = "retry_transcribe"
+                contextActionBtn.text = "重试转写"
+                contextActionBtn.setTextColor(COLOR_ACCENT)
+                (contextActionBtn.background as? GradientDrawable)?.apply {
+                    setColor(COLOR_ACCENT_BG)
+                    setStroke(dp(1), COLOR_ACCENT)
+                }
+                contextActionBtn.visibility = View.VISIBLE
+            }
+            else -> {
+                contextActionKind = ""
+                contextActionBtn.visibility = View.INVISIBLE
+            }
         }
 
         // 6. Bottom Buttons

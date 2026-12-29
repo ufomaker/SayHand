@@ -66,13 +66,24 @@ class FloatingBallService : Service() {
     private var pttToken: Long = 0L
     private var lastSeenErrorSeq: Long = 0L
     private var snappedRight = false
+    private var lastVoiceState = "idle"
+
+    private val agentListener: () -> Unit = {
+        if (isRunning) {
+            updateStatusText()
+            handler.removeCallbacks(refreshTick)
+            if (expanded || VoiceForegroundService.isRunning || pttActiveByBall || AgentRunner.isRunning || lastVoiceState == "transcribing") {
+                handler.postDelayed(refreshTick, 180L)
+            }
+        }
+    }
 
     private val refreshTick = object : Runnable {
         override fun run() {
             if (!isRunning) return
             updateStatusText()
-            if (expanded || VoiceForegroundService.isRunning || pttActiveByBall) {
-                handler.postDelayed(this, 160L)
+            if (expanded || VoiceForegroundService.isRunning || pttActiveByBall || AgentRunner.isRunning || lastVoiceState == "transcribing") {
+                handler.postDelayed(this, 180L)
             }
         }
     }
@@ -127,6 +138,7 @@ class FloatingBallService : Service() {
             windowManager.addView(rootView, params)
             isRunning = true
             lastError = ""
+            AgentRunner.addListener(agentListener)
             updateStatusText()
             SayHandCore.syncRuntimeState(this)
             onStateChanged?.invoke()
@@ -150,6 +162,7 @@ class FloatingBallService : Service() {
     }
 
     override fun onDestroy() {
+        AgentRunner.removeListener(agentListener)
         snapAnimator?.cancel()
         if (pttActiveByBall) {
             val tok = pttToken
@@ -360,7 +373,20 @@ class FloatingBallService : Service() {
             setPadding(0, dp(10), 0, 0)
         }
         openMicBtn = smallBtn("常开语音", COLOR_ACCENT_BG, COLOR_ACCENT) {
-            if (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC) {
+            if (AgentRunner.isRunning) {
+                AgentRunner.stop()
+            } else if (lastVoiceState == "transcribing" && SayHandCore.isLoaded) {
+                try {
+                    SayHandCore.nativeCancelTranscribe()
+                } catch (_: Throwable) {
+                }
+            } else if (lastVoiceState == "error" && SayHandCore.isLoaded) {
+                try {
+                    SayHandCore.nativeRetryTranscribe()
+                    AgentRunner.watchPendingTranscript(applicationContext)
+                } catch (_: Throwable) {
+                }
+            } else if (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC) {
                 VoiceForegroundService.stop(this)
             } else if (SayHandCore.hasRecordAudioPermission(this)) {
                 val ok = VoiceForegroundService.startOpenMic(this)
@@ -496,7 +522,10 @@ class FloatingBallService : Service() {
                 showPttFeedback(false)
                 Log.i(TAG, "ball PTT end via $actionLabel heldMs=$heldMs token=$tok")
                 VoiceForegroundService.stopPtt(this, tok)
+                AgentRunner.watchPendingTranscript(applicationContext)
                 updateStatusText()
+                handler.removeCallbacks(refreshTick)
+                handler.postDelayed(refreshTick, 180L)
             } else if (dragging && !expanded) {
                 snapToNearestEdge()
             } else if (!dragging && !longPressTriggered && toggleOnTap && allowTap) {
@@ -682,13 +711,26 @@ class FloatingBallService : Service() {
 
         var pttSecs = 0.0
         var trLine = ""
+        var voiceState = "idle"
+        var rustErr = ""
+        var trElapsed = 0.0
+        var trTimeout = 28L
+        var canRetry = false
+        var lastTrSeq = 0L
+        var lastTr = ""
         if (SayHandCore.isLoaded) {
             try {
                 val vs = JSONObject(SayHandCore.nativeVoiceStatus())
+                voiceState = vs.optString("state", "idle")
                 pttSecs = vs.optDouble("ptt_seconds", 0.0)
+                trElapsed = vs.optDouble("transcribe_elapsed_s", 0.0)
+                trTimeout = vs.optLong("transcribe_timeout_s", 28L)
+                canRetry = vs.optBoolean("can_retry_transcribe", false)
+                rustErr = vs.optString("last_error", "")
                 val cap = vs.optString("live_caption", "")
-                val last = vs.optString("last_transcript", "")
-                trLine = cap.ifEmpty { last }
+                lastTr = vs.optString("last_transcript", "")
+                lastTrSeq = vs.optLong("last_transcript_seq", 0L)
+                trLine = cap.ifEmpty { lastTr }
                 val sObj = JSONObject(SayHandCore.nativeLoadSettings())
                 statusModelLine.text = ModelPresets.summaryFromSettings(sObj)
 
@@ -712,15 +754,38 @@ class FloatingBallService : Service() {
             statusModelLine.text = "核心未加载"
         }
 
-        val errNote = VoiceForegroundService.lastError
+        lastVoiceState = voiceState
+        if (lastTrSeq > 0L && lastTr.isNotBlank() && voiceState != "transcribing" && voiceState != "recording") {
+            AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
+        }
+
+        val agentSt = AgentRunner.status
+        val agentRunning = agentSt.state == AgentRunner.STATE_RUNNING
+        val isTranscribing = voiceState == "transcribing"
+
+        val errNote = when {
+            VoiceForegroundService.lastError.isNotEmpty() -> VoiceForegroundService.lastError
+            rustErr.isNotEmpty() -> rustErr
+            agentSt.state == AgentRunner.STATE_ERROR -> agentSt.lastError
+            else -> ""
+        }
         val displayStrip = when {
+            agentRunning -> "执行 ${agentSt.step}/${agentSt.maxSteps}：${agentSt.lastAction.ifBlank { agentSt.lastReason }}"
+            isTranscribing -> "转写中 ${"%.1f".format(trElapsed)}/${trTimeout}s…"
             errNote.isNotEmpty() && !voiceRunning -> errNote
+            agentSt.state == AgentRunner.STATE_DONE && agentSt.lastSummary.isNotBlank() -> "✓ ${agentSt.lastSummary}"
             trLine.isNotEmpty() -> trLine
             else -> ""
         }
         if (displayStrip.isNotEmpty()) {
             statusTranscript.text = displayStrip
-            statusTranscript.setTextColor(if (errNote.isNotEmpty() && !voiceRunning) COLOR_FAIL else COLOR_TEXT_PRIMARY)
+            statusTranscript.setTextColor(
+                when {
+                    agentRunning -> COLOR_WARN
+                    errNote.isNotEmpty() && !voiceRunning && !isTranscribing -> COLOR_FAIL
+                    else -> COLOR_TEXT_PRIMARY
+                },
+            )
             statusTranscript.visibility = View.VISIBLE
         } else {
             statusTranscript.visibility = View.GONE
@@ -735,17 +800,40 @@ class FloatingBallService : Service() {
             if (pttTooltipRight.visibility == View.VISIBLE) pttTooltipRight.text = tipText
         }
 
-        openMicBtn.text = if (isOpenMic) "停止常开" else "常开语音"
-        openMicBtn.setTextColor(if (isOpenMic) COLOR_FAIL else COLOR_ACCENT)
-        (openMicBtn.background as? GradientDrawable)?.setColor(if (isOpenMic) COLOR_FAIL_BG else COLOR_ACCENT_BG)
+        when {
+            agentRunning -> {
+                openMicBtn.text = "停止执行"
+                openMicBtn.setTextColor(COLOR_WARN)
+                (openMicBtn.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
+            }
+            isTranscribing -> {
+                openMicBtn.text = "取消转写"
+                openMicBtn.setTextColor(COLOR_FAIL)
+                (openMicBtn.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
+            }
+            voiceState == "error" && canRetry -> {
+                openMicBtn.text = "重试转写"
+                openMicBtn.setTextColor(COLOR_ACCENT)
+                (openMicBtn.background as? GradientDrawable)?.setColor(COLOR_ACCENT_BG)
+            }
+            else -> {
+                openMicBtn.text = if (isOpenMic) "停止常开" else "常开语音"
+                openMicBtn.setTextColor(if (isOpenMic) COLOR_FAIL else COLOR_ACCENT)
+                (openMicBtn.background as? GradientDrawable)?.setColor(if (isOpenMic) COLOR_FAIL_BG else COLOR_ACCENT_BG)
+            }
+        }
 
         ballLabel.text = when {
             isPtt -> "说"
+            isTranscribing -> "转"
+            agentRunning -> "${agentSt.step.coerceAtLeast(1)}"
             isOpenMic -> "听"
             else -> "SH"
         }
         val strokeColor = when {
             isPtt -> COLOR_FAIL
+            isTranscribing -> Color.parseColor("#60A5FA")
+            agentRunning -> COLOR_WARN
             isOpenMic -> COLOR_WARN
             else -> COLOR_ACCENT
         }
@@ -753,6 +841,8 @@ class FloatingBallService : Service() {
 
         val dotColor = when {
             isPtt -> COLOR_FAIL
+            isTranscribing -> Color.parseColor("#60A5FA")
+            agentRunning -> COLOR_WARN
             isOpenMic -> COLOR_WARN
             a11yOk && micOk -> COLOR_ACCENT
             a11yOk || micOk -> COLOR_WARN

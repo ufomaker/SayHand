@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -12,8 +13,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.nio.ByteBuffer
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * SayHand A1 Accessibility Service ("hands"):
@@ -168,6 +173,151 @@ class SayHandAccessibilityService : AccessibilityService() {
         } catch (t: Throwable) {
             setError("无障碍输入异常：${t.javaClass.simpleName}: ${t.message}")
             false
+        }
+    }
+
+    /**
+     * Press a system navigation key (`back`, `home`, `recents`) or IME enter (`enter`).
+     */
+    fun pressGlobalKey(key: String): Boolean {
+        return when (key.lowercase()) {
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "enter" -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    setError("当前系统版本不支持无障碍 IME 回车动作")
+                    return false
+                }
+                val roots = collectRoots()
+                val target = roots.firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                    ?: roots.firstNotNullOfOrNull { findFirstEditable(it) }
+                if (target == null) {
+                    setError("未找到可发送回车的输入框")
+                    return false
+                }
+                val ok = target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                if (!ok) {
+                    setError("目标输入框不支持 ACTION_IME_ENTER")
+                } else {
+                    lastError = ""
+                }
+                ok
+            }
+            else -> {
+                setError("不支持的按键：$key")
+                false
+            }
+        }
+    }
+
+    /**
+     * Capture the current default display via `AccessibilityService.takeScreenshot` (API 30+)
+     * and push it into Rust `FrameStore`. No MediaProjection permission dialog is required.
+     */
+    fun captureScreenshotToCore(retryOnShortInterval: Boolean = true, onResult: (Boolean, String) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(false, "系统版本低于 Android 11，请先开启「屏幕采集 (MediaProjection)」")
+            return
+        }
+        if (!SayHandCore.isLoaded) {
+            onResult(false, "Rust 核心未加载")
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        var hwBitmap: Bitmap? = null
+                        var softBitmap: Bitmap? = null
+                        var scaledBitmap: Bitmap? = null
+                        try {
+                            val hb = result.hardwareBuffer
+                            val cs = result.colorSpace
+                            hwBitmap = try {
+                                Bitmap.wrapHardwareBuffer(hb, cs)
+                            } finally {
+                                hb.close()
+                            }
+                            if (hwBitmap == null) {
+                                onResult(false, "无障碍截图转换 HardwareBuffer 失败")
+                                return
+                            }
+                            softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            if (softBitmap == null) {
+                                onResult(false, "无障碍截图复制像素失败")
+                                return
+                            }
+                            val origW = softBitmap.width
+                            val origH = softBitmap.height
+                            val maxEdge = 1280f
+                            val scale = if (max(origW, origH) > 1280) {
+                                maxEdge / max(origW, origH).toFloat()
+                            } else {
+                                1f
+                            }
+                            val outBitmap = if (scale < 1f) {
+                                val nw = (origW * scale).roundToInt().coerceAtLeast(1)
+                                val nh = (origH * scale).roundToInt().coerceAtLeast(1)
+                                Bitmap.createScaledBitmap(softBitmap, nw, nh, true).also {
+                                    scaledBitmap = it
+                                }
+                            } else {
+                                softBitmap
+                            }
+                            val w = outBitmap.width
+                            val h = outBitmap.height
+                            val byteCount = outBitmap.rowBytes * h
+                            val buf = ByteBuffer.allocateDirect(byteCount)
+                            outBitmap.copyPixelsToBuffer(buf)
+                            buf.rewind()
+                            val count = SayHandCore.nativePushRgbaFrame(
+                                w = w,
+                                h = h,
+                                rowStride = outBitmap.rowBytes,
+                                pixelStride = 4,
+                                buffer = buf,
+                                offset = 0,
+                                displayX = 0,
+                                displayY = 0,
+                                displayIndex = 0,
+                            )
+                            if (count >= 0L) {
+                                lastError = ""
+                                onResult(true, "${w}x${h}")
+                            } else {
+                                onResult(false, "写入 FrameStore 失败")
+                            }
+                        } catch (t: Throwable) {
+                            onResult(false, "处理无障碍截图异常：${t.javaClass.simpleName}: ${t.message}")
+                        } finally {
+                            if (scaledBitmap != null && scaledBitmap !== softBitmap) {
+                                scaledBitmap?.recycle()
+                            }
+                            softBitmap?.recycle()
+                            hwBitmap?.recycle()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (retryOnShortInterval && errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            mainHandler.postDelayed({
+                                captureScreenshotToCore(retryOnShortInterval = false, onResult = onResult)
+                            }, 450L)
+                            return
+                        }
+                        val msg = "无障碍截图失败 (errorCode=$errorCode)"
+                        setError(msg)
+                        onResult(false, msg)
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            val msg = "调用 takeScreenshot 异常：${t.javaClass.simpleName}: ${t.message}"
+            setError(msg)
+            onResult(false, msg)
         }
     }
 

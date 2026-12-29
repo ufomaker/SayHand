@@ -1,6 +1,6 @@
 //! JNI entrypoints for `com.ufomaker.sayhand.SayHandCore`.
 
-use crate::android::{account, displays, permissions, quota_bridge, self_check, settings, voice};
+use crate::android::{account, agent_loop, displays, permissions, quota_bridge, self_check, settings, voice};
 use crate::{capture, wincrypt};
 use jni::EnvUnowned;
 use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
@@ -400,6 +400,68 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeQuotaStatus<'
         JString::from_str(env, quota_bridge::status_json())
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelTranscribe<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let st = voice::cancel_transcribe();
+        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeRetryTranscribe<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let st = voice::retry_transcribe();
+        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    task: JString<'caller>,
+    step: jint,
+    max_steps: jint,
+    history_json: JString<'caller>,
+    screen_w: jint,
+    screen_h: jint,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let task_str = task.to_string();
+        let hist_str = history_json.to_string();
+        let resp = agent_loop::plan_step_blocking(
+            &task_str,
+            step.max(1) as u32,
+            max_steps.max(1) as u32,
+            &hist_str,
+            screen_w.max(0) as u32,
+            screen_h.max(0) as u32,
+        );
+        let json = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelAgentStep<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    agent_loop::cancel_current_step();
 }
 
 #[unsafe(no_mangle)]
