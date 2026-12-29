@@ -1,10 +1,10 @@
 //! JNI entrypoints for `com.ufomaker.sayhand.SayHandCore`.
 
-use crate::android::{displays, permissions, self_check};
+use crate::android::{displays, permissions, self_check, settings, voice};
 use crate::capture;
 use jni::EnvUnowned;
-use jni::objects::{JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong};
+use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCoreInfo<'caller>(
@@ -27,6 +27,8 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeInit<'caller>
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let dir = files_dir.to_string();
         self_check::set_files_dir(dir);
+        voice::ensure_tls_provider();
+        let _ = settings::load_from_disk();
         let json = self_check::core_info_json();
         JString::from_str(env, json)
     });
@@ -148,6 +150,152 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCaptureStats<
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let json = capture::stats_json();
         JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateVoiceStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    mic_permission: JString<'caller>,
+    notif_permission: JString<'caller>,
+    service_running: jboolean,
+    sample_rate: jint,
+) {
+    let _ = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        let mic = mic_permission.to_string();
+        let notif = notif_permission.to_string();
+        let sr = sample_rate.max(0) as u32;
+        permissions::update_voice_status(mic.clone(), notif.clone(), service_running);
+        voice::update_permissions(mic, notif, service_running, sr);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartVoiceSession<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    mode: JString<'caller>,
+    sample_rate: jint,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let mode_str = mode.to_string();
+        let sr = sample_rate.max(0) as u32;
+        let st = voice::start_session(&mode_str, sr);
+        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStopVoiceSession<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let st = voice::stop_session();
+        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushPcm16<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    samples: JShortArray<'caller>,
+    count: jint,
+    sample_rate: jint,
+) -> jfloat {
+    let outcome = unowned_env.with_env(|env| -> Result<jfloat, jni::errors::Error> {
+        if count <= 0 {
+            return Ok(0.0);
+        }
+        let n = count as usize;
+        let mut buf = vec![0i16; n];
+        if samples.get_region(env, 0, &mut buf).is_err() {
+            return Ok(-1.0);
+        }
+        let sr = sample_rate.max(0) as u32;
+        Ok(voice::push_pcm16(&buf, sr))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeVoiceStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let json = voice::stats_json();
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeLoadSettings<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let _ = settings::load_from_disk();
+        JString::from_str(env, settings::redacted_json())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeLoadSettingsForEdit<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let _ = settings::load_from_disk();
+        JString::from_str(env, settings::editable_json())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSaveSettings<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    raw_json: JString<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let txt = raw_json.to_string();
+        let resp = match settings::save_json(&txt) {
+            Ok(_) => serde_json::json!({
+                "ok": true,
+                "settings": serde_json::from_str::<serde_json::Value>(&settings::redacted_json()).unwrap_or(serde_json::Value::Null),
+            }),
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "error": settings::redact_text(&format!("{e:#}")),
+            }),
+        };
+        JString::from_str(env, resp.to_string())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeClearKeys<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let resp = match settings::clear_keys() {
+            Ok(_) => serde_json::json!({"ok": true}),
+            Err(e) => serde_json::json!({"ok": false, "error": settings::redact_text(&format!("{e:#}"))}),
+        };
+        JString::from_str(env, resp.to_string())
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

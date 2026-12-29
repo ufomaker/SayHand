@@ -1,6 +1,7 @@
-//! Real Rust core self-checks for SayHand Android (A1).
+//! Real Rust core self-checks for SayHand Android (A2).
 //! Exercises actual SayHand core modules (`config`, `key`, `keys`, `action`, `frame`, `quota`,
-//! `wincrypt`, `android::capture`, `android::displays`, `android::permissions`) without mocking.
+//! `wincrypt`, `audio::Chunker`, `level_meter`, `voice::Gate`, `transcriber::wav`,
+//! `android::capture`, `android::displays`, `android::permissions`, `android::voice`) without mocking.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -52,7 +53,7 @@ pub fn core_info_json() -> String {
         core_version: env!("CARGO_PKG_VERSION"),
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
-        milestone: "A1",
+        milestone: "A2",
         tls_backend: "rustls",
         initialized: !dir.is_empty(),
         files_dir: dir,
@@ -282,12 +283,49 @@ pub fn run_all() -> String {
         detail: ball_detail,
     });
 
-    // 13. Honest future-milestone stubs (not yet implemented)
+    // 13. A2 voice pipeline (offline core probe + live AudioRecord/FGS status)
+    let voice_stats = crate::android::voice::stats();
+    let voice_probe = crate::android::voice::probe_audio_pipeline();
+    let (voice_status, voice_detail) = match voice_probe {
+        Err(e) => ("fail", format!("核心音频链路自检失败: {e}")),
+        Ok(probe_info) => {
+            if perms.microphone == "granted"
+                && (voice_stats.frames_in > 0 || voice_stats.service_running)
+            {
+                (
+                    "pass",
+                    format!(
+                        "FGS={} · {}Hz · {}帧/{}块(24k) · {} · {}",
+                        if voice_stats.service_running { "运行中" } else { "已停止" },
+                        voice_stats.sample_rate,
+                        voice_stats.frames_in,
+                        voice_stats.chunks_24k,
+                        voice_stats.meter.trim(),
+                        probe_info
+                    ),
+                )
+            } else if perms.microphone == "granted" {
+                (
+                    "pending",
+                    format!(
+                        "麦克风已授权，待采集首帧验证 · 核心自检通过: {probe_info}"
+                    ),
+                )
+            } else {
+                (
+                    "pending",
+                    format!(
+                        "A2 已实现（待授予 RECORD_AUDIO）· 核心自检通过: {probe_info}"
+                    ),
+                )
+            }
+        }
+    };
     checks.push(CheckItem {
         id: "voice",
         label: "麦克风前台保活与语音链路",
-        status: "stub",
-        detail: "A2 待实现（ForegroundService + AudioRecord / live）".into(),
+        status: voice_status,
+        detail: voice_detail,
     });
     let seal_res = crate::wincrypt::seal(b"probe");
     checks.push(CheckItem {
@@ -295,7 +333,7 @@ pub fn run_all() -> String {
         label: "密钥安全存储 (Android Keystore)",
         status: "stub",
         detail: match seal_res {
-            Err(e) => format!("A3 待实现: {e}"),
+            Err(e) => format!("A3 待实现（当前 Key 明文存应用私有目录）: {e}"),
             Ok(_) => "已实现".into(),
         },
     });
@@ -309,7 +347,7 @@ pub fn run_all() -> String {
         "ok": fail_count == 0,
         "core_version": env!("CARGO_PKG_VERSION"),
         "crate_name": env!("CARGO_PKG_NAME"),
-        "milestone": "A1",
+        "milestone": "A2",
         "target_os": std::env::consts::OS,
         "target_arch": std::env::consts::ARCH,
         "files_dir": files_dir(),
@@ -322,6 +360,8 @@ pub fn run_all() -> String {
         },
         "permissions": perms,
         "capture": cap_stats,
+        "voice": voice_stats,
+        "settings": serde_json::from_str::<Value>(&crate::android::settings::redacted_json()).unwrap_or(Value::Null),
         "display": {
             "w": crate::android::displays::get_primary().w,
             "h": crate::android::displays::get_primary().h,

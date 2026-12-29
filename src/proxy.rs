@@ -253,12 +253,30 @@ pub fn client() -> ClientBuilder {
     client_with(current, windows_system)
 }
 
+#[cfg(target_os = "android")]
+#[allow(deprecated)]
+fn android_tls_config() -> rustls::ClientConfig {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg
+}
+
 fn client_with(mode: impl Fn() -> Mode + Send + Sync + 'static, system: impl Fn() -> Option<System> + Send + Sync + 'static) -> ClientBuilder {
     // Proxy::custom disables reqwest's own env/system proxy discovery so Mode::Direct truly connects directly.
-    Client::builder().proxy(Proxy::custom(move |url| {
+    let builder = Client::builder().proxy(Proxy::custom(move |url| {
         let host = url.host_str()?;
         resolve_in(&mode(), &system, url.scheme(), host, url.port_or_known_default())
-    }))
+    }));
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_backend_preconfigured(android_tls_config());
+    builder
 }
 
 pub async fn connect(req: Request) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), Error> {

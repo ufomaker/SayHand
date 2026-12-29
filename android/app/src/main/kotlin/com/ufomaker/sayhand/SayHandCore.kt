@@ -1,10 +1,12 @@
 package com.ufomaker.sayhand
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 
 /**
@@ -47,6 +49,22 @@ object SayHandCore {
     ): Long
     external fun nativeCaptureStats(): String
 
+    // A2 voice & settings JNI entrypoints
+    external fun nativeUpdateVoiceStatus(
+        micPermission: String,
+        notifPermission: String,
+        serviceRunning: Boolean,
+        sampleRate: Int,
+    )
+    external fun nativeStartVoiceSession(mode: String, sampleRate: Int): String
+    external fun nativeStopVoiceSession(): String
+    external fun nativePushPcm16(samples: ShortArray, count: Int, sampleRate: Int): Float
+    external fun nativeVoiceStatus(): String
+    external fun nativeLoadSettings(): String
+    external fun nativeLoadSettingsForEdit(): String
+    external fun nativeSaveSettings(rawJson: String): String
+    external fun nativeClearKeys(): String
+
     fun getScreenMetrics(context: Context): Triple<Int, Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dpi = context.resources.displayMetrics.densityDpi
@@ -61,6 +79,28 @@ object SayHandCore {
         }
     }
 
+    fun hasRecordAudioPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun hasNotificationsPermission(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+    fun micStatusString(context: Context): String =
+        if (hasRecordAudioPermission(context)) "granted" else "not_granted"
+
+    fun notifStatusString(context: Context): String =
+        if (hasNotificationsPermission(context)) "granted" else "not_granted"
+
     fun overlayStatusString(context: Context): String = when {
         FloatingBallService.isRunning -> "running"
         Settings.canDrawOverlays(context) -> "granted"
@@ -71,6 +111,17 @@ object SayHandCore {
         ScreenCaptureService.isCapturing -> "capturing"
         ScreenCaptureService.hasFrames -> "granted"
         else -> "not_granted"
+    }
+
+    fun configuredSampleRate(): Int {
+        if (!isLoaded) return 16000
+        return try {
+            val obj = org.json.JSONObject(nativeLoadSettings())
+            val sr = obj.optInt("sample_rate", 16000)
+            if (sr == 48000) 48000 else 16000
+        } catch (_: Throwable) {
+            16000
+        }
     }
 
     fun syncRuntimeState(context: Context) {
@@ -87,6 +138,12 @@ object SayHandCore {
                 overlay = ov,
                 ballRunning = FloatingBallService.isRunning,
                 capturing = ScreenCaptureService.isCapturing,
+            )
+            nativeUpdateVoiceStatus(
+                micPermission = micStatusString(context),
+                notifPermission = notifStatusString(context),
+                serviceRunning = VoiceForegroundService.isRunning,
+                sampleRate = VoiceForegroundService.activeSampleRate,
             )
         } catch (_: Throwable) {
             // Keep UI resilient even if a JNI call throws.

@@ -1,5 +1,5 @@
-//! Android permission and A1 runtime status tracking.
-//! Updated from Kotlin via `SayHandCore.nativeUpdateA1Status`.
+//! Android permission and A1/A2 runtime status tracking.
+//! Updated from Kotlin via `SayHandCore.nativeUpdateA1Status` and `SayHandCore.nativeUpdateVoiceStatus`.
 
 use serde::Serialize;
 use std::sync::{Mutex, OnceLock};
@@ -14,8 +14,11 @@ pub struct PermissionStatus {
     pub overlay: String,
     pub ball_running: bool,
     pub capturing: bool,
-    pub microphone: &'static str,
-    pub notifications: &'static str,
+    /// "granted" | "not_granted" | "unknown"
+    pub microphone: String,
+    /// "granted" | "not_granted" | "unknown"
+    pub notifications: String,
+    pub voice_service_running: bool,
 }
 
 impl Default for PermissionStatus {
@@ -26,8 +29,9 @@ impl Default for PermissionStatus {
             overlay: "unknown".into(),
             ball_running: false,
             capturing: false,
-            microphone: "pending_a2",
-            notifications: "pending_a2",
+            microphone: "unknown".into(),
+            notifications: "unknown".into(),
+            voice_service_running: false,
         }
     }
 }
@@ -51,6 +55,14 @@ pub fn update_a1_status(
         g.overlay = overlay;
         g.ball_running = ball_running;
         g.capturing = capturing;
+    }
+}
+
+pub fn update_voice_status(microphone: String, notifications: String, voice_service_running: bool) {
+    if let Ok(mut g) = slot().lock() {
+        g.microphone = microphone;
+        g.notifications = notifications;
+        g.voice_service_running = voice_service_running;
     }
 }
 

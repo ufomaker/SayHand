@@ -58,7 +58,7 @@ impl Resampler {
 }
 
 /// Turns interleaved samples into finished chunks.
-struct Chunker {
+pub(crate) struct Chunker {
     rs: Option<Resampler>,
     channels: usize,
     mono: Vec<f32>,
@@ -66,11 +66,11 @@ struct Chunker {
 }
 
 impl Chunker {
-    fn new(rate: u32, channels: usize) -> Self {
+    pub(crate) fn new(rate: u32, channels: usize) -> Self {
         Self { rs: (rate != RATE).then(|| Resampler::new(rate, RATE)), channels, mono: vec![], ready: vec![] }
     }
 
-    fn feed(&mut self, data: impl Iterator<Item = f32>, mut out: impl FnMut(Vec<i16>)) {
+    pub(crate) fn feed(&mut self, data: impl Iterator<Item = f32>, mut out: impl FnMut(Vec<i16>)) {
         let (mut acc, mut n) = (0.0, 0);
         self.mono.clear();
         for v in data {

@@ -13,6 +13,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -21,12 +22,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONObject
 import kotlin.math.abs
 
 /**
- * SayHand A1 Floating Ball Overlay (`TYPE_APPLICATION_OVERLAY`):
+ * SayHand A2 Floating Ball Overlay (`TYPE_APPLICATION_OVERLAY`):
  * - Draggable anywhere within screen bounds.
- * - Tap toggles between collapsed 52dp ball and expanded live status panel.
+ * - Short tap toggles between collapsed 52dp ball and expanded live status panel.
+ * - Long press on the collapsed ball starts Push-to-Talk (PTT); releasing stops & transcribes.
  */
 class FloatingBallService : Service() {
 
@@ -34,22 +37,26 @@ class FloatingBallService : Service() {
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var rootView: FrameLayout
     private lateinit var ballView: FrameLayout
+    private lateinit var ballLabel: TextView
     private lateinit var dotView: View
     private lateinit var panelView: LinearLayout
     private lateinit var statusA11y: TextView
     private lateinit var statusCapture: TextView
     private lateinit var statusFrames: TextView
+    private lateinit var statusVoice: TextView
+    private lateinit var openMicBtn: Button
 
     private val handler = Handler(Looper.getMainLooper())
     private var expanded = false
     private var touchSlop = 0
+    private var pttActiveByBall = false
 
     private val refreshTick = object : Runnable {
         override fun run() {
             if (!isRunning) return
             updateStatusText()
-            if (expanded) {
-                handler.postDelayed(this, 1000L)
+            if (expanded || VoiceForegroundService.isRunning || pttActiveByBall) {
+                handler.postDelayed(this, 250L)
             }
         }
     }
@@ -109,7 +116,7 @@ class FloatingBallService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(refreshTick)
+        handler.removeCallbacksAndMessages(null)
         if (::rootView.isInitialized && rootView.isAttachedToWindow) {
             try {
                 windowManager.removeView(rootView)
@@ -145,6 +152,7 @@ class FloatingBallService : Service() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
+        ballLabel = label
         container.addView(label)
 
         dotView = View(this).apply {
@@ -161,7 +169,7 @@ class FloatingBallService : Service() {
         }
         container.addView(dotView)
 
-        attachDragAndTap(container)
+        attachDragAndTap(container, toggleOnTap = true, enableLongPressPtt = true)
         return container
     }
 
@@ -186,7 +194,7 @@ class FloatingBallService : Service() {
             setPadding(0, 0, 0, dp(8))
         }
         val title = TextView(this).apply {
-            text = "SayHand · A1"
+            text = "SayHand · A2"
             setTextColor(COLOR_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -201,19 +209,56 @@ class FloatingBallService : Service() {
         }
         header.addView(title)
         header.addView(collapseBtn)
-        attachDragAndTap(header, toggleOnTap = false)
+        attachDragAndTap(header, toggleOnTap = false, enableLongPressPtt = false)
         panel.addView(header)
 
         statusA11y = statusLine("无障碍：-")
         statusCapture = statusLine("截图：-")
         statusFrames = statusLine("帧缓存：-")
+        statusVoice = statusLine("语音：-")
         panel.addView(statusA11y)
         panel.addView(statusCapture)
         panel.addView(statusFrames)
+        panel.addView(statusVoice)
+
+        val voiceTip = TextView(this).apply {
+            text = "提示：收起后长按小球可按住说话"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(4), 0, 0)
+        }
+        panel.addView(voiceTip)
+
+        val voiceBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        openMicBtn = smallBtn("开启常开语音", COLOR_ACCENT_BG, COLOR_ACCENT) {
+            if (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC) {
+                VoiceForegroundService.stop(this)
+            } else if (SayHandCore.hasRecordAudioPermission(this)) {
+                VoiceForegroundService.startOpenMic(this)
+            } else {
+                setExpanded(false)
+                startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+            }
+            updateStatusText()
+        }
+        val settingsBtn = smallBtn("设置", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            setExpanded(false)
+            startActivity(Intent(this, SettingsActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            })
+        }
+        voiceBtnRow.addView(openMicBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.6f).apply { marginEnd = dp(4) })
+        voiceBtnRow.addView(settingsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(voiceBtnRow)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         val openAppBtn = smallBtn("主界面", COLOR_ACCENT_BG, COLOR_ACCENT) {
             setExpanded(false)
@@ -262,12 +307,34 @@ class FloatingBallService : Service() {
         setOnClickListener { onClick() }
     }
 
-    private fun attachDragAndTap(target: View, toggleOnTap: Boolean = true) {
+    private fun attachDragAndTap(
+        target: View,
+        toggleOnTap: Boolean = true,
+        enableLongPressPtt: Boolean = false,
+    ) {
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!isRunning || dragging || !enableLongPressPtt || expanded) return@Runnable
+            longPressTriggered = true
+                if (SayHandCore.hasRecordAudioPermission(this)) {
+                    pttActiveByBall = true
+                    target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    VoiceForegroundService.startPtt(this)
+                    updateStatusText()
+                    handler.removeCallbacks(refreshTick)
+                    handler.postDelayed(refreshTick, 200L)
+                } else {
+                    startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    })
+                }
+        }
 
         target.setOnTouchListener { _, event ->
             when (event.actionMasked) {
@@ -277,13 +344,18 @@ class FloatingBallService : Service() {
                     startX = params.x
                     startY = params.y
                     dragging = false
+                    longPressTriggered = false
+                    if (enableLongPressPtt) {
+                        handler.postDelayed(longPressRunnable, LONG_PRESS_MS)
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
-                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                    if (!longPressTriggered && !dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
+                        handler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging) {
                         val (screenW, screenH, _) = SayHandCore.getScreenMetrics(this)
@@ -295,8 +367,13 @@ class FloatingBallService : Service() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!dragging && toggleOnTap) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
+                    if (pttActiveByBall) {
+                        pttActiveByBall = false
+                        VoiceForegroundService.stopPtt(this)
+                        updateStatusText()
+                    } else if (!dragging && !longPressTriggered && toggleOnTap && event.actionMasked == MotionEvent.ACTION_UP) {
                         setExpanded(!expanded)
                     }
                     true
@@ -315,14 +392,14 @@ class FloatingBallService : Service() {
 
         val (screenW, screenH, _) = SayHandCore.getScreenMetrics(this)
         val expectedW = if (expanded) dp(PANEL_WIDTH_DP) else dp(BALL_SIZE_DP)
-        val expectedH = if (expanded) dp(156) else dp(BALL_SIZE_DP)
+        val expectedH = if (expanded) dp(236) else dp(BALL_SIZE_DP)
         params.x = params.x.coerceIn(0, (screenW - expectedW).coerceAtLeast(0))
         params.y = params.y.coerceIn(0, (screenH - expectedH).coerceAtLeast(0))
         safeUpdateLayout()
 
         handler.removeCallbacks(refreshTick)
         if (expanded) {
-            handler.postDelayed(refreshTick, 1000L)
+            handler.postDelayed(refreshTick, 250L)
         }
     }
 
@@ -332,12 +409,56 @@ class FloatingBallService : Service() {
         val frames = ScreenCaptureService.framesCaptured
         val w = ScreenCaptureService.captureWidth
         val h = ScreenCaptureService.captureHeight
+        val voiceRunning = VoiceForegroundService.isRunning
+        val voiceMode = VoiceForegroundService.currentMode
 
         statusA11y.text = "无障碍：${SayHandAccessibilityService.displayLabel(a11y)}"
         statusCapture.text = "采集：${if (capturing) "运行中" else "未启动"}"
         statusFrames.text = if (frames > 0) "帧缓存：${frames}帧 ${w}×${h}" else "帧缓存：暂无帧"
 
+        val voiceText = if (SayHandCore.isLoaded) {
+            try {
+                val vs = JSONObject(SayHandCore.nativeVoiceStatus())
+                val st = vs.optString("state", "idle")
+                val db = vs.optInt("db", -100)
+                val sr = vs.optInt("sample_rate", 16000) / 1000
+                when {
+                    pttActiveByBall || (voiceRunning && voiceMode == VoiceForegroundService.MODE_PTT) ->
+                        "语音：录音中 ${sr}k ${db}dB"
+                    voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC ->
+                        "语音：常开 ${sr}k ${db}dB"
+                    st == "transcribing" -> "语音：转写中..."
+                    else -> "语音：空闲（${sr}k）"
+                }
+            } catch (_: Throwable) {
+                if (voiceRunning) "语音：运行中" else "语音：空闲"
+            }
+        } else {
+            if (voiceRunning) "语音：运行中" else "语音：核心未加载"
+        }
+        statusVoice.text = voiceText
+
+        val isOpenMic = voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC
+        openMicBtn.text = if (isOpenMic) "停止常开语音" else "开启常开语音"
+        openMicBtn.setTextColor(if (isOpenMic) COLOR_FAIL else COLOR_ACCENT)
+        (openMicBtn.background as? GradientDrawable)?.setColor(if (isOpenMic) COLOR_FAIL_BG else COLOR_ACCENT_BG)
+
+        val isPtt = pttActiveByBall || (voiceRunning && voiceMode == VoiceForegroundService.MODE_PTT)
+        ballLabel.text = when {
+            isPtt -> "说"
+            isOpenMic -> "听"
+            else -> "SH"
+        }
+        val strokeColor = when {
+            isPtt -> COLOR_FAIL
+            isOpenMic -> COLOR_WARN
+            else -> COLOR_ACCENT
+        }
+        (ballView.background as? GradientDrawable)?.setStroke(dp(2), strokeColor)
+
         val dotColor = when {
+            isPtt -> COLOR_FAIL
+            isOpenMic -> COLOR_WARN
             a11y == SayHandAccessibilityService.STATUS_ENABLED && capturing -> COLOR_ACCENT
             a11y == SayHandAccessibilityService.STATUS_ENABLED || capturing -> COLOR_WARN
             else -> COLOR_TEXT_MUTED
@@ -363,7 +484,8 @@ class FloatingBallService : Service() {
     companion object {
         const val ACTION_STOP = "com.ufomaker.sayhand.action.BALL_STOP"
         private const val BALL_SIZE_DP = 52
-        private const val PANEL_WIDTH_DP = 236
+        private const val PANEL_WIDTH_DP = 252
+        private const val LONG_PRESS_MS = 350L
 
         @Volatile
         var isRunning: Boolean = false

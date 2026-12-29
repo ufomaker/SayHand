@@ -1,0 +1,679 @@
+//! Android A2 voice pipeline reusing SayHand Rust core modules:
+//! - `crate::audio::{Chunker, RATE, CHUNK, peak}` for windowed-sinc resampling (16k/48k -> 24kHz 40ms PCM16)
+//! - `crate::level_meter::{Monitor, db, meter}` for peak dB and level bar display
+//! - `crate::transcriber::{Transcriber, speaks, wav}` for push-to-talk whole-utterance transcription
+//! - `crate::listener::{Listener, ListenEv}` for always-on realtime voice (WebSocket, audio-only)
+//! - `crate::voice::{Gate, Cut}` for local VAD fallback when `live_model` is empty or no voice key is set
+
+use crate::android::settings;
+use crate::audio::{CHUNK, Chunker, RATE, peak};
+use crate::config::{Api, Budget, Live, Price, Transcribe};
+use crate::ledger::Ledger;
+use crate::level_meter::{self, Monitor};
+use crate::listener::{ListenEv, Listener};
+use crate::log::Log;
+use crate::prompts::Prompts;
+use crate::transcriber::{self, Transcriber};
+use crate::voice::{Cut, Gate};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
+
+/// Safety cap for a single PTT utterance: 180 s at 24 kHz mono (~8.6 MB PCM16).
+const MAX_PTT_SAMPLES: usize = RATE as usize * 180;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceStats {
+    /// "idle" | "ptt" | "open_mic"
+    pub mode: String,
+    /// "idle" | "recording" | "transcribing" | "connecting" | "listening" | "listening_local" | "error"
+    pub state: String,
+    pub sample_rate: u32,
+    pub frames_in: u64,
+    pub chunks_24k: u64,
+    pub ptt_seconds: f32,
+    pub level: f32,
+    pub peak_level: f32,
+    pub db: i32,
+    pub meter: String,
+    pub voice_active: bool,
+    pub service_running: bool,
+    pub mic_permission: String,
+    pub notif_permission: String,
+    pub network_active: bool,
+    pub last_transcript: String,
+    pub live_caption: String,
+    pub last_error: String,
+    pub last_update_unix_ms: u64,
+}
+
+impl Default for VoiceStats {
+    fn default() -> Self {
+        Self {
+            mode: "idle".into(),
+            state: "idle".into(),
+            sample_rate: 16000,
+            frames_in: 0,
+            chunks_24k: 0,
+            ptt_seconds: 0.0,
+            level: 0.0,
+            peak_level: 0.0,
+            db: -100,
+            meter: level_meter::meter(0.0),
+            voice_active: false,
+            service_running: false,
+            mic_permission: "unknown".into(),
+            notif_permission: "unknown".into(),
+            network_active: false,
+            last_transcript: String::new(),
+            live_caption: String::new(),
+            last_error: String::new(),
+            last_update_unix_ms: 0,
+        }
+    }
+}
+
+struct EngineInner {
+    stats: VoiceStats,
+    chunker: Chunker,
+    chunker_rate: u32,
+    monitor: Monitor,
+    ptt_samples: Vec<i16>,
+    open_mic_tx: Option<mpsc::UnboundedSender<Vec<i16>>>,
+    open_mic_stop: Option<oneshot::Sender<()>>,
+    gate: Gate,
+    generation: u64,
+}
+
+impl EngineInner {
+    fn new() -> Self {
+        Self {
+            stats: VoiceStats::default(),
+            chunker: Chunker::new(16000, 1),
+            chunker_rate: 16000,
+            monitor: Monitor::new(Instant::now()),
+            ptt_samples: Vec::new(),
+            open_mic_tx: None,
+            open_mic_stop: None,
+            gate: Gate::default(),
+            generation: 0,
+        }
+    }
+
+    fn touch(&mut self) {
+        self.stats.last_update_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+    }
+
+    fn reset_chunker(&mut self, rate: u32) {
+        let valid_rate = if rate == 48000 { 48000 } else { 16000 };
+        self.chunker = Chunker::new(valid_rate, 1);
+        self.chunker_rate = valid_rate;
+        self.stats.sample_rate = valid_rate;
+    }
+}
+
+static ENGINE: OnceLock<Mutex<EngineInner>> = OnceLock::new();
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+fn engine() -> &'static Mutex<EngineInner> {
+    ENGINE.get_or_init(|| Mutex::new(EngineInner::new()))
+}
+
+pub fn runtime() -> Result<&'static Runtime> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_io()
+        .enable_time()
+        .thread_name("sayhand-voice")
+        .build()
+        .context("无法启动 Tokio 语音运行时")?;
+    let _ = RUNTIME.set(rt);
+    Ok(RUNTIME.get().expect("runtime initialized"))
+}
+
+pub fn ensure_tls_provider() {
+    #[cfg(target_os = "android")]
+    #[allow(deprecated)]
+    {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+fn logs_dir() -> PathBuf {
+    let base = crate::android::self_check::files_dir();
+    if base.is_empty() {
+        std::env::temp_dir().join("sayhand-android-logs")
+    } else {
+        PathBuf::from(base).join("logs")
+    }
+}
+
+fn open_ledger_and_log() -> Result<(Ledger, Log)> {
+    let dir = logs_dir();
+    std::fs::create_dir_all(&dir)?;
+    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?;
+    let log = Log::open(&dir, false)?;
+    Ok((ledger, log))
+}
+
+fn make_transcribe_cfg(s: &settings::AndroidSettings) -> Transcribe {
+    Transcribe {
+        api: Api::OpenAi,
+        model: s.transcribe_model.clone(),
+        url: s.transcribe_url.clone(),
+        key_env: "VOICE_API_KEY".into(),
+        languages: vec!["zh".into(), "en".into()],
+        keywords: vec![],
+        usd_per_hour: 0.27,
+        streaming_model: String::new(),
+        streaming_delay: "low".into(),
+        streaming_usd_per_hour: 1.02,
+    }
+}
+
+pub fn update_permissions(mic: String, notif: String, service_running: bool, sample_rate: u32) {
+    if let Ok(mut g) = engine().lock() {
+        g.stats.mic_permission = mic;
+        g.stats.notif_permission = notif;
+        g.stats.service_running = service_running;
+        if sample_rate == 16000 || sample_rate == 48000 {
+            g.stats.sample_rate = sample_rate;
+        }
+        g.touch();
+    }
+}
+
+pub fn stats() -> VoiceStats {
+    engine().lock().map(|g| g.stats.clone()).unwrap_or_default()
+}
+
+pub fn stats_json() -> String {
+    serde_json::to_string(&stats()).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
+    ensure_tls_provider();
+    let cfg = settings::current();
+    let rate = if sample_rate == 48000 { 48000 } else { 16000 };
+    let is_open_mic = mode.eq_ignore_ascii_case("open_mic");
+
+    let (session_id, prev_stop, audio_rx_opt, should_spawn_live) = {
+        let Ok(mut g) = engine().lock() else {
+            return VoiceStats::default();
+        };
+        let prev_stop = g.open_mic_stop.take();
+        g.open_mic_tx = None;
+        g.ptt_samples.clear();
+        g.gate = Gate::default();
+        g.monitor = Monitor::new(Instant::now());
+        g.reset_chunker(rate);
+        g.generation += 1;
+        g.stats.peak_level = 0.0;
+        g.stats.level = 0.0;
+        g.stats.db = -100;
+        g.stats.meter = level_meter::meter(0.0);
+        g.stats.voice_active = false;
+        g.stats.ptt_seconds = 0.0;
+        g.stats.last_error.clear();
+        g.stats.live_caption.clear();
+        g.stats.service_running = true;
+
+        if is_open_mic {
+            g.stats.mode = "open_mic".into();
+            let key_res = settings::effective_voice_key(&cfg, &cfg.live_url);
+            if key_res.is_ok() && !cfg.live_model.is_empty() {
+                let (tx, rx) = mpsc::unbounded_channel();
+                g.open_mic_tx = Some(tx);
+                g.stats.state = "connecting".into();
+                g.stats.network_active = true;
+                g.touch();
+                (g.generation, prev_stop, Some(rx), true)
+            } else {
+                g.stats.state = "listening_local".into();
+                g.stats.network_active = false;
+                if let Err(e) = key_res {
+                    g.stats.last_error = format!("本地电平监听中（{e}）");
+                }
+                g.touch();
+                (g.generation, prev_stop, None, false)
+            }
+        } else {
+            g.stats.mode = "ptt".into();
+            g.stats.state = "recording".into();
+            g.stats.network_active = false;
+            g.touch();
+            (g.generation, prev_stop, None, false)
+        }
+    };
+
+    if let Some(stop_tx) = prev_stop {
+        let _ = stop_tx.send(());
+    }
+
+    if should_spawn_live
+        && let Some(audio_rx) = audio_rx_opt
+    {
+        spawn_open_mic_listener(session_id, cfg, audio_rx);
+    }
+
+    stats()
+}
+
+fn spawn_open_mic_listener(
+    session_id: u64,
+    cfg: settings::AndroidSettings,
+    audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+) {
+    let key = match settings::effective_voice_key(&cfg, &cfg.live_url) {
+        Ok(k) => k,
+        Err(e) => {
+            if let Ok(mut g) = engine().lock()
+                && g.generation == session_id
+            {
+                g.stats.state = "listening_local".into();
+                g.stats.network_active = false;
+                g.stats.last_error = e.to_string();
+                g.touch();
+            }
+            return;
+        }
+    };
+    let rt = match runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            if let Ok(mut g) = engine().lock()
+                && g.generation == session_id
+            {
+                g.stats.state = "error".into();
+                g.stats.network_active = false;
+                g.stats.last_error = e.to_string();
+                g.touch();
+            }
+            return;
+        }
+    };
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    if let Ok(mut g) = engine().lock()
+        && g.generation == session_id
+    {
+        g.open_mic_stop = Some(stop_tx);
+    }
+
+    rt.spawn(async move {
+        let (ledger, log) = match open_ledger_and_log() {
+            Ok(v) => v,
+            Err(e) => {
+                update_live_error(session_id, format!("初始化日志/账本失败: {e}"));
+                return;
+            }
+        };
+        let http = match crate::vision::client() {
+            Ok(c) => c,
+            Err(e) => {
+                update_live_error(session_id, format!("初始化 HTTP 客户端失败: {e}"));
+                return;
+            }
+        };
+        let model = Live {
+            model: cfg.live_model.clone(),
+            watch: false,
+            decide: "gpt-6-luna".into(),
+            url: cfg.live_url.clone(),
+            key_env: "VOICE_API_KEY".into(),
+            apps: Arc::default(),
+        };
+        let (_notes_tx, notes_rx) = mpsc::unbounded_channel();
+        let listener = Listener {
+            key,
+            model,
+            ledger,
+            log,
+            screen: None,
+            http,
+            prompts: Arc::default(),
+            line_url: String::new(),
+        };
+        listener
+            .run(audio_rx, notes_rx, stop_rx, move |ev| {
+                let Ok(mut g) = engine().lock() else { return };
+                if g.generation != session_id {
+                    return;
+                }
+                match ev {
+                    ListenEv::Up { .. } => {
+                        g.stats.state = "listening".into();
+                        g.stats.network_active = true;
+                        g.stats.last_error.clear();
+                    }
+                    ListenEv::Heard { text, .. } => {
+                        g.stats.live_caption.push_str(&text);
+                        if g.stats.live_caption.chars().count() > 240 {
+                            let tail: String = g
+                                .stats
+                                .live_caption
+                                .chars()
+                                .rev()
+                                .take(240)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            g.stats.live_caption = tail;
+                        }
+                    }
+                    ListenEv::Words { text, .. } => {
+                        g.stats.last_transcript = text;
+                    }
+                    ListenEv::Warn(w) => {
+                        g.stats.last_error = settings::redact_text(&w);
+                    }
+                    ListenEv::Down { error } => {
+                        g.stats.network_active = false;
+                        g.open_mic_tx = None;
+                        g.open_mic_stop = None;
+                        if let Some(err) = error {
+                            g.stats.state = "error".into();
+                            g.stats.last_error = settings::redact_text(&err);
+                        } else if g.stats.mode == "open_mic" {
+                            g.stats.state = "idle".into();
+                            g.stats.mode = "idle".into();
+                        }
+                        if !g.stats.live_caption.trim().is_empty() {
+                            g.stats.last_transcript = g.stats.live_caption.trim().to_string();
+                        }
+                    }
+                    _ => {}
+                }
+                g.touch();
+            })
+            .await;
+    });
+}
+
+fn update_live_error(session_id: u64, msg: String) {
+    if let Ok(mut g) = engine().lock()
+        && g.generation == session_id
+    {
+        g.stats.state = "error".into();
+        g.stats.network_active = false;
+        g.stats.last_error = settings::redact_text(&msg);
+        g.open_mic_tx = None;
+        g.open_mic_stop = None;
+        g.touch();
+    }
+}
+
+pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
+    let rate = if sample_rate == 48000 { 48000 } else { 16000 };
+    let mut local_piece_to_transcribe: Option<(u64, Vec<i16>)> = None;
+
+    let level = {
+        let Ok(mut g) = engine().lock() else {
+            return 0.0;
+        };
+        if g.chunker_rate != rate {
+            g.reset_chunker(rate);
+        }
+        let raw_peak = peak(samples);
+        g.stats.frames_in += 1;
+
+        let mut produced: Vec<Vec<i16>> = Vec::new();
+        g.chunker
+            .feed(samples.iter().map(|&v| v as f32 / 32768.0), |chunk| {
+                produced.push(chunk);
+            });
+
+        let mut smoothed = g.stats.level * 0.78;
+        smoothed = smoothed.max(raw_peak);
+        let mut any_voice = false;
+        let is_ptt = g.stats.mode == "ptt";
+        let is_open_mic = g.stats.mode == "open_mic";
+        let is_local_vad = is_open_mic && g.open_mic_tx.is_none();
+
+        for chunk in produced {
+            let p = peak(&chunk);
+            g.monitor.level(p);
+            g.stats.chunks_24k += 1;
+            smoothed = smoothed.max(p);
+            any_voice |= g.monitor.voice();
+
+            if is_ptt {
+                if g.ptt_samples.len() < MAX_PTT_SAMPLES {
+                    let take = (MAX_PTT_SAMPLES - g.ptt_samples.len()).min(chunk.len());
+                    g.ptt_samples.extend_from_slice(&chunk[..take]);
+                }
+                g.stats.ptt_seconds = g.ptt_samples.len() as f32 / RATE as f32;
+            } else if is_open_mic {
+                if let Some(tx) = &g.open_mic_tx {
+                    let _ = tx.send(chunk);
+                } else if is_local_vad {
+                    let cuts = g.gate.hear(&chunk);
+                    for c in cuts {
+                        if let Cut::Try(piece, _) = c {
+                            local_piece_to_transcribe = Some((g.generation, piece));
+                        }
+                    }
+                }
+            }
+        }
+
+        g.stats.level = smoothed;
+        g.stats.peak_level = g.stats.peak_level.max(smoothed);
+        g.stats.db = level_meter::db(smoothed);
+        g.stats.meter = level_meter::meter(smoothed);
+        g.stats.voice_active = any_voice || smoothed >= level_meter::VOICE;
+        g.touch();
+        smoothed
+    };
+
+    // If open-mic is running in Gate + Transcriber mode (live_model empty, voice_key set), transcribe pieces.
+    if let Some((session_id, piece)) = local_piece_to_transcribe {
+        let cfg = settings::current();
+        if cfg.live_model.is_empty() && settings::effective_voice_key(&cfg, &cfg.transcribe_url).is_ok() {
+            spawn_transcribe_job(session_id, cfg, piece, false);
+        }
+    }
+
+    level
+}
+
+pub fn stop_session() -> VoiceStats {
+    let (session_id, mode, samples, stop_tx) = {
+        let Ok(mut g) = engine().lock() else {
+            return VoiceStats::default();
+        };
+        let mode = g.stats.mode.clone();
+        let stop_tx = g.open_mic_stop.take();
+        g.open_mic_tx = None;
+        g.stats.service_running = false;
+        g.stats.voice_active = false;
+        g.stats.level = 0.0;
+        g.stats.db = -100;
+        g.stats.meter = level_meter::meter(0.0);
+        g.stats.network_active = false;
+
+        let samples = if mode == "ptt" {
+            std::mem::take(&mut g.ptt_samples)
+        } else {
+            Vec::new()
+        };
+
+        if mode == "ptt" {
+            if transcriber::speaks(&samples) {
+                g.stats.state = "transcribing".into();
+                g.stats.last_error.clear();
+            } else {
+                g.stats.state = "idle".into();
+                g.stats.mode = "idle".into();
+                g.stats.last_error = if samples.is_empty() {
+                    "未采集到音频数据".into()
+                } else {
+                    "未检测到有效语音（录音过短或过于安静）".into()
+                };
+            }
+        } else {
+            g.stats.state = "idle".into();
+            g.stats.mode = "idle".into();
+        }
+        g.touch();
+        (g.generation, mode, samples, stop_tx)
+    };
+
+    if let Some(tx) = stop_tx {
+        let _ = tx.send(());
+    }
+
+    if mode == "ptt" && transcriber::speaks(&samples) {
+        let cfg = settings::current();
+        spawn_transcribe_job(session_id, cfg, samples, true);
+    }
+
+    stats()
+}
+
+fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples: Vec<i16>, is_ptt: bool) {
+    ensure_tls_provider();
+    let key = match settings::effective_voice_key(&cfg, &cfg.transcribe_url) {
+        Ok(k) => k,
+        Err(e) => {
+            if let Ok(mut g) = engine().lock()
+                && g.generation == session_id
+            {
+                if is_ptt {
+                    g.stats.state = "idle".into();
+                    g.stats.mode = "idle".into();
+                }
+                g.stats.network_active = false;
+                g.stats.last_error = format!("{}（已录制 {:.1}s）", e, samples.len() as f32 / RATE as f32);
+                g.touch();
+            }
+            return;
+        }
+    };
+    let rt = match runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            update_live_error(session_id, e.to_string());
+            return;
+        }
+    };
+    if let Ok(mut g) = engine().lock()
+        && g.generation == session_id
+    {
+        g.stats.network_active = true;
+        g.touch();
+    }
+    rt.spawn(async move {
+        let res = async {
+            let (ledger, log) = open_ledger_and_log()?;
+            let to = make_transcribe_cfg(&cfg);
+            let tr = Transcriber::new(to, key)?;
+            tr.write_down(&samples, &ledger, &log).await
+        }
+        .await;
+
+        if let Ok(mut g) = engine().lock()
+            && g.generation == session_id
+        {
+            g.stats.network_active = false;
+            match res {
+                Ok(text) => {
+                    g.stats.last_transcript = text;
+                    g.stats.last_error.clear();
+                    if is_ptt {
+                        g.stats.state = "idle".into();
+                        g.stats.mode = "idle".into();
+                    }
+                }
+                Err(e) => {
+                    g.stats.last_error = settings::redact_text(&format!("{e:#}"));
+                    if is_ptt {
+                        g.stats.state = "error".into();
+                        g.stats.mode = "idle".into();
+                    }
+                }
+            }
+            g.touch();
+        }
+    });
+}
+
+/// Real offline self-test exercising core `audio::Chunker` (16k & 48k -> 24kHz 40ms chunks),
+/// `level_meter::meter`, `voice::Gate`, and `transcriber::wav` without network access.
+pub fn probe_audio_pipeline() -> Result<String> {
+    let mut details = Vec::new();
+    for rate in [16000u32, 48000u32] {
+        let mut chunker = Chunker::new(rate, 1);
+        let mut out_samples = Vec::new();
+        let n = (rate / 2) as usize; // 0.5s sine wave at 1 kHz, amplitude 0.5
+        let input: Vec<f32> = (0..n)
+            .map(|i| (i as f64 * 1000.0 * std::f64::consts::TAU / rate as f64).sin() as f32 * 0.5)
+            .collect();
+        chunker.feed(input.into_iter(), |c| {
+            assert_eq!(c.len(), CHUNK);
+            out_samples.extend(c);
+        });
+        let expected = RATE as usize / 2;
+        if (out_samples.len() as i64 - expected as i64).abs() > 2 * CHUNK as i64 {
+            anyhow::bail!("{rate}Hz 重采样长度异常: {}", out_samples.len());
+        }
+        let rms = (out_samples
+            .iter()
+            .map(|&x| (x as f64 / 32767.0).powi(2))
+            .sum::<f64>()
+            / out_samples.len().max(1) as f64)
+            .sqrt();
+        if (rms - 0.3535).abs() > 0.02 {
+            anyhow::bail!("{rate}Hz 重采样 RMS 异常: {rms:.4}");
+        }
+        let wav_bytes = transcriber::wav(&out_samples);
+        if wav_bytes.len() != 44 + out_samples.len() * 2 || &wav_bytes[..4] != b"RIFF" {
+            anyhow::bail!("{rate}Hz WAV 封装校验失败");
+        }
+        let mut gate = Gate::default();
+        let begun = out_samples
+            .chunks_exact(CHUNK)
+            .flat_map(|c| gate.hear(c))
+            .any(|ev| matches!(ev, Cut::Begun));
+        let bar = level_meter::meter(peak(&out_samples));
+        details.push(format!("{rate}→24k {}B vad={begun} {bar}", wav_bytes.len()));
+    }
+    Ok(details.join(" | "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_audio_pipeline_probe_passes_16k_and_48k() {
+        let info = probe_audio_pipeline().unwrap();
+        assert!(info.contains("16000→24k"), "{info}");
+        assert!(info.contains("48000→24k"), "{info}");
+    }
+
+    #[test]
+    fn ptt_push_and_stop_without_key_preserves_local_stats() {
+        let _ = start_session("ptt", 16000);
+        let tone: Vec<i16> = (0..8000)
+            .map(|i| ((i as f64 * 0.2).sin() * 9000.0) as i16)
+            .collect();
+        let lvl = push_pcm16(&tone, 16000);
+        assert!(lvl > 0.1, "expected voice level, got {lvl}");
+        let st = stats();
+        assert!(st.frames_in >= 1 && st.chunks_24k >= 10, "{st:?}");
+        let stopped = stop_session();
+        assert!(stopped.ptt_seconds > 0.3, "{stopped:?}");
+    }
+}

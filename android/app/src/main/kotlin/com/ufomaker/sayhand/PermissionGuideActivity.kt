@@ -1,5 +1,6 @@
 package com.ufomaker.sayhand
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
@@ -7,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.TypedValue
@@ -21,7 +23,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 
 /**
- * Dedicated permission & accessibility service guide page (A1).
+ * Dedicated permission & service guide page (A1/A2).
  */
 class PermissionGuideActivity : Activity() {
 
@@ -67,6 +69,16 @@ class PermissionGuideActivity : Activity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        SayHandCore.syncRuntimeState(this)
+        render()
+    }
+
     private fun render() {
         contentColumn.removeAllViews()
 
@@ -85,7 +97,7 @@ class PermissionGuideActivity : Activity() {
         contentColumn.addView(headerRow)
 
         contentColumn.addView(TextView(this).apply {
-            text = "SayHand A1 手脚需要三项系统权限：无障碍操控、屏幕采集（MediaProjection）和悬浮窗。"
+            text = "SayHand A1/A2 需要五项权限：无障碍操控、屏幕采集、悬浮窗、麦克风录音和前台通知。"
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(6), 0, dp(14))
@@ -220,6 +232,81 @@ class PermissionGuideActivity : Activity() {
         )
         ovCard.addView(ovBtns)
         contentColumn.addView(ovCard)
+        contentColumn.addView(spacer(12))
+
+        // Step 4: Microphone (A2)
+        val hasMic = SayHandCore.hasRecordAudioPermission(this)
+        val voiceRunning = VoiceForegroundService.isRunning
+        val micLabel = when {
+            voiceRunning -> "采集中"
+            hasMic -> "已授权"
+            else -> "未授权"
+        }
+        val micCard = card()
+        micCard.addView(cardHeader("4. 麦克风权限（AudioRecord / 前台语音）", micLabel, hasMic))
+        micCard.addView(bodyText(
+            "用于按键说话（长按悬浮球）整段转写与常开实时语音（FOREGROUND_SERVICE_MICROPHONE）。\n" +
+                "默认 16kHz / 可切 48kHz，音频帧经 JNI 送入 Rust 核心重采样为 24kHz。"
+        ))
+        if (VoiceForegroundService.lastError.isNotEmpty()) {
+            micCard.addView(spacer(6))
+            micCard.addView(noteBox("最近语音错误：${VoiceForegroundService.lastError}"))
+        }
+        micCard.addView(spacer(10))
+        val micBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        micBtns.addView(
+            actionBtn(
+                if (hasMic) "已授予麦克风权限" else "请求麦克风权限",
+                if (hasMic) COLOR_PASS_BG else COLOR_ACCENT,
+                if (hasMic) COLOR_ACCENT else Color.parseColor("#0B0F14"),
+            ) {
+                if (!hasMic) {
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+                } else {
+                    render()
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(8) },
+        )
+        micBtns.addView(
+            actionBtn("打开应用信息", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        micCard.addView(micBtns)
+        contentColumn.addView(micCard)
+        contentColumn.addView(spacer(12))
+
+        // Step 5: Notifications (Android 13+ foreground service notification)
+        val hasNotif = SayHandCore.hasNotificationsPermission(this)
+        val notifCard = card()
+        notifCard.addView(cardHeader(
+            "5. 通知权限（前台服务状态条）",
+            if (hasNotif) "已授权" else "未授权",
+            hasNotif,
+        ))
+        notifCard.addView(bodyText(
+            "Android 13+ 建议授予通知权限，以便麦克风与屏幕采集前台服务显示常驻状态及「停止」按钮。"
+        ))
+        notifCard.addView(spacer(10))
+        notifCard.addView(
+            actionBtn(
+                if (hasNotif) "已授予通知权限" else "请求通知权限",
+                if (hasNotif) COLOR_PASS_BG else COLOR_ACCENT,
+                if (hasNotif) COLOR_ACCENT else Color.parseColor("#0B0F14"),
+            ) {
+                if (!hasNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+                } else {
+                    render()
+                }
+            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+        contentColumn.addView(notifCard)
     }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
@@ -300,6 +387,8 @@ class PermissionGuideActivity : Activity() {
 
     companion object {
         private const val REQ_MEDIA_PROJECTION = 2001
+        private const val REQ_RECORD_AUDIO = 2002
+        private const val REQ_POST_NOTIFICATIONS = 2003
 
         private val COLOR_BG = Color.parseColor("#0B0F14")
         private val COLOR_CARD = Color.parseColor("#131A24")

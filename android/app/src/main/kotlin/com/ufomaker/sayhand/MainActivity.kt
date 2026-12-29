@@ -1,17 +1,24 @@
 package com.ufomaker.sayhand
 
+import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -22,15 +29,44 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.sqrt
 
 class MainActivity : Activity() {
 
     private lateinit var contentColumn: LinearLayout
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    // Lightweight live references updated by ticker without rebuilding the whole ScrollView
+    private var voiceStatePill: TextView? = null
+    private var voiceLevelBar: LevelBarView? = null
+    private var voiceMetaLine: TextView? = null
+    private var voiceTranscriptView: TextView? = null
+    private var voiceErrorView: TextView? = null
+    private var voiceOpenMicBtn: Button? = null
+    private var isResumed = false
+    private var lastVoiceRunning = false
+    private var lastVoiceState = "idle"
 
     private val stateListener: () -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
-                renderDiagnostics()
+                val runningNow = VoiceForegroundService.isRunning
+                if (runningNow != lastVoiceRunning) {
+                    lastVoiceRunning = runningNow
+                    renderDiagnostics()
+                } else {
+                    updateVoiceViewsOnly()
+                }
+            }
+        }
+    }
+
+    private val voiceTicker = object : Runnable {
+        override fun run() {
+            if (!isResumed || isFinishing || isDestroyed) return
+            updateVoiceViewsOnly()
+            if (VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting") {
+                uiHandler.postDelayed(this, 100L)
             }
         }
     }
@@ -63,16 +99,26 @@ class MainActivity : Activity() {
         SayHandAccessibilityService.onStateChanged = stateListener
         ScreenCaptureService.onStateChanged = stateListener
         FloatingBallService.onStateChanged = stateListener
+        VoiceForegroundService.onStateChanged = stateListener
 
         renderDiagnostics()
     }
 
     override fun onResume() {
         super.onResume()
+        isResumed = true
         renderDiagnostics()
+        scheduleVoiceTickerIfNeeded()
+    }
+
+    override fun onPause() {
+        isResumed = false
+        uiHandler.removeCallbacks(voiceTicker)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(voiceTicker)
         if (SayHandAccessibilityService.onStateChanged === stateListener) {
             SayHandAccessibilityService.onStateChanged = null
         }
@@ -82,7 +128,20 @@ class MainActivity : Activity() {
         if (FloatingBallService.onStateChanged === stateListener) {
             FloatingBallService.onStateChanged = null
         }
+        if (VoiceForegroundService.onStateChanged === stateListener) {
+            VoiceForegroundService.onStateChanged = null
+        }
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        SayHandCore.syncRuntimeState(this)
+        renderDiagnostics()
     }
 
     @Deprecated("Deprecated in Java")
@@ -101,8 +160,16 @@ class MainActivity : Activity() {
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
     }
 
+    private fun scheduleVoiceTickerIfNeeded() {
+        uiHandler.removeCallbacks(voiceTicker)
+        if (isResumed && (VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting")) {
+            uiHandler.postDelayed(voiceTicker, 100L)
+        }
+    }
+
     private fun renderDiagnostics() {
         contentColumn.removeAllViews()
+        lastVoiceRunning = VoiceForegroundService.isRunning
 
         // Header
         val headerRow = LinearLayout(this).apply {
@@ -116,8 +183,31 @@ class MainActivity : Activity() {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val milestoneBadge = pill("A1 手脚", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
+        val settingsTopBtn = Button(this).apply {
+            text = "设置"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            minWidth = dp(58)
+            minimumWidth = dp(58)
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(99).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+        val milestoneBadge = pill("A2 语音", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
         headerRow.addView(title)
+        headerRow.addView(settingsTopBtn)
         headerRow.addView(milestoneBadge)
         contentColumn.addView(headerRow)
 
@@ -151,35 +241,42 @@ class MainActivity : Activity() {
         val coreOs = coreInfoJson?.optString("target_os").takeUnless { it.isNullOrBlank() } ?: "未知"
         val tlsBackend = coreInfoJson?.optString("tls_backend").takeUnless { it.isNullOrBlank() } ?: "未知"
 
-        // Card 1: A1 Permissions & Hands/Feet status
+        // Card 1: A2 Voice status & live level meter
+        contentColumn.addView(buildVoiceCard(selfCheckJson?.optJSONObject("settings")))
+        contentColumn.addView(spacer(14))
+
+        // Card 2: A1/A2 Permissions & Services status
         val permCard = card()
         val permHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        permHeader.addView(sectionTitle("A1 权限与手脚").apply {
+        permHeader.addView(sectionTitle("权限与手脚").apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         val a11yStatus = SayHandAccessibilityService.statusString(this)
         val canOverlay = Settings.canDrawOverlays(this)
         val ballRunning = FloatingBallService.isRunning
         val capturing = ScreenCaptureService.isCapturing
+        val hasMic = SayHandCore.hasRecordAudioPermission(this)
+        val hasNotif = SayHandCore.hasNotificationsPermission(this)
         val readyCount = listOf(
             a11yStatus == SayHandAccessibilityService.STATUS_ENABLED,
             capturing || ScreenCaptureService.hasFrames,
             canOverlay,
+            hasMic,
+            hasNotif,
         ).count { it }
         permHeader.addView(
             pill(
-                "就绪 $readyCount/3",
-                if (readyCount == 3) COLOR_PASS_BG else COLOR_PENDING_BG,
-                if (readyCount == 3) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
+                "就绪 $readyCount/5",
+                if (readyCount == 5) COLOR_PASS_BG else COLOR_PENDING_BG,
+                if (readyCount == 5) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
             )
         )
         permCard.addView(permHeader)
         permCard.addView(spacer(8))
 
-        // Row 1: Accessibility
         permCard.addView(
             permissionRow(
                 title = "无障碍服务",
@@ -192,7 +289,6 @@ class MainActivity : Activity() {
         )
         permCard.addView(divider())
 
-        // Row 2: MediaProjection capture
         val mpDetail = when {
             capturing && ScreenCaptureService.hasFrames ->
                 "帧缓存 ${ScreenCaptureService.framesCaptured} 帧 · ${ScreenCaptureService.captureWidth}×${ScreenCaptureService.captureHeight}"
@@ -227,14 +323,13 @@ class MainActivity : Activity() {
         )
         permCard.addView(divider())
 
-        // Row 3: Overlay + Floating Ball
         val ovBadge = when {
             ballRunning -> "运行中"
             canOverlay -> "已授权"
             else -> "未授权"
         }
         val ovDetail = when {
-            ballRunning -> "悬浮小球已开启，可拖动、点击展开/收起"
+            ballRunning -> "悬浮球运行中（拖动 / 短按展开 / 长按说话）"
             canOverlay -> "权限已授予，点击右侧启动悬浮小球"
             else -> "TYPE_APPLICATION_OVERLAY 悬浮小球权限"
         }
@@ -265,6 +360,48 @@ class MainActivity : Activity() {
                 },
             )
         )
+        permCard.addView(divider())
+
+        permCard.addView(
+            permissionRow(
+                title = "麦克风权限 (RECORD_AUDIO)",
+                subtitle = if (VoiceForegroundService.isRunning) {
+                    "前台服务运行中 · ${VoiceForegroundService.activeSampleRate} Hz"
+                } else {
+                    "AudioRecord 16k/48k · microphone 前台服务保活"
+                },
+                badgeText = when {
+                    VoiceForegroundService.isRunning -> "采集中"
+                    hasMic -> "已授权"
+                    else -> "未授权"
+                },
+                badgeOk = hasMic,
+                btnLabel = if (hasMic) "已授权" else "授权",
+                onClick = {
+                    if (!hasMic) {
+                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+                    } else {
+                        startActivity(Intent(this, PermissionGuideActivity::class.java))
+                    }
+                },
+            )
+        )
+        permCard.addView(divider())
+
+        permCard.addView(
+            permissionRow(
+                title = "通知权限 (POST_NOTIFICATIONS)",
+                subtitle = "显示录屏与麦克风前台保活状态条",
+                badgeText = if (hasNotif) "已授权" else "未授权",
+                badgeOk = hasNotif,
+                btnLabel = if (hasNotif) "已授权" else "授权",
+                onClick = {
+                    if (!hasNotif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+                    }
+                },
+            )
+        )
         permCard.addView(spacer(10))
 
         val guideBtn = Button(this).apply {
@@ -291,7 +428,7 @@ class MainActivity : Activity() {
         contentColumn.addView(permCard)
         contentColumn.addView(spacer(14))
 
-        // Card 2: Version & core library status
+        // Card 3: Version & core library status
         val statusCard = card()
         val statusTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -326,7 +463,7 @@ class MainActivity : Activity() {
         contentColumn.addView(statusCard)
         contentColumn.addView(spacer(14))
 
-        // Card 3: Self-check results
+        // Card 4: Self-check results
         val checkCard = card()
         val summary = selfCheckJson?.optJSONObject("summary")
         val pass = summary?.optInt("pass") ?: 0
@@ -405,12 +542,250 @@ class MainActivity : Activity() {
         )
 
         val footnote = TextView(this).apply {
-            text = "里程碑说明：A1 已实现无障碍手势/文本输入、MediaProjection→FrameStore 采集与可拖动悬浮球（WAIT=待授权/待真机运行）；A2 语音前台保活，A3 Keystore 与设置页。"
+            text = "里程碑说明：A2 已实现 microphone 前台保活、AudioRecord 16k/48k、JNI 音频帧直传 Rust 核心、按键说话/常开实时语音与 A2 明文设置页；A3 将迁移 Android Keystore。"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(4), dp(12), dp(4), dp(8))
         }
         contentColumn.addView(footnote)
+
+        updateVoiceViewsOnly()
+        scheduleVoiceTickerIfNeeded()
+    }
+
+    private fun buildVoiceCard(settingsJson: JSONObject?): View {
+        val voiceCard = card()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(sectionTitle("A2 语音与电平").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val stPill = pill("空闲", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        voiceStatePill = stPill
+        header.addView(stPill)
+        voiceCard.addView(header)
+        voiceCard.addView(spacer(10))
+
+        val bar = LevelBarView(this)
+        voiceLevelBar = bar
+        voiceCard.addView(
+            bar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(22)),
+        )
+        voiceCard.addView(spacer(8))
+
+        val meta = TextView(this).apply {
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+        }
+        voiceMetaLine = meta
+        voiceCard.addView(meta)
+
+        val provUrl = settingsJson?.optString("provider_url").orEmpty()
+        val hasVoiceKey = settingsJson?.optBoolean("has_voice_key", false) == true
+        val liveUrl = settingsJson?.optString("live_url", "https://api.openai.com/v1").orEmpty()
+        voiceCard.addView(TextView(this).apply {
+            text = "主模型：${if (provUrl.isEmpty()) "待填小马网关" else provUrl} · 语音：$liveUrl · Key：${if (hasVoiceKey) "已填" else "未填（仅本地电平）"}"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(3), 0, 0)
+        })
+
+        voiceCard.addView(spacer(8))
+
+        val transcriptBox = TextView(this).apply {
+            text = "转写/实时字幕：暂无"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0D131C"))
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+        voiceTranscriptView = transcriptBox
+        voiceCard.addView(transcriptBox)
+
+        val errView = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(COLOR_STUB_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(COLOR_STUB_BG)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+        voiceErrorView = errView
+        voiceCard.addView(spacer(6))
+        voiceCard.addView(errView)
+        voiceCard.addView(spacer(10))
+
+        // Voice controls: Hold-to-talk + Always-on toggle + Settings
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val pttBtn = Button(this).apply {
+            text = "按住说话"
+            isAllCaps = false
+            setTextColor(COLOR_ACCENT_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(COLOR_ACCENT_BG)
+                setStroke(dp(1), COLOR_ACCENT_TEXT)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        if (!SayHandCore.hasRecordAudioPermission(this@MainActivity)) {
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+                        } else {
+                            v.isPressed = true
+                            text = "松开转写"
+                            VoiceForegroundService.startPtt(this@MainActivity)
+                            scheduleVoiceTickerIfNeeded()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        text = "按住说话"
+                        VoiceForegroundService.stopPtt(this@MainActivity)
+                        updateVoiceViewsOnly()
+                        scheduleVoiceTickerIfNeeded()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
+        val openBtn = Button(this).apply {
+            text = "常开语音"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setOnClickListener {
+                val runningOpen = VoiceForegroundService.isRunning &&
+                    VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
+                if (runningOpen) {
+                    VoiceForegroundService.stop(this@MainActivity)
+                } else if (!SayHandCore.hasRecordAudioPermission(this@MainActivity)) {
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+                } else {
+                    VoiceForegroundService.startOpenMic(this@MainActivity)
+                }
+                scheduleVoiceTickerIfNeeded()
+                updateVoiceViewsOnly()
+            }
+        }
+        voiceOpenMicBtn = openBtn
+
+        val cfgBtn = Button(this).apply {
+            text = "配置"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+
+        row.addView(pttBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginEnd = dp(8) })
+        row.addView(openBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginEnd = dp(8) })
+        row.addView(cfgBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f))
+        voiceCard.addView(row)
+        return voiceCard
+    }
+
+    private fun updateVoiceViewsOnly() {
+        val pillView = voiceStatePill ?: return
+        val barView = voiceLevelBar ?: return
+        val metaView = voiceMetaLine ?: return
+        val trView = voiceTranscriptView ?: return
+        val errView = voiceErrorView ?: return
+        val openBtn = voiceOpenMicBtn ?: return
+
+        val vs = if (SayHandCore.isLoaded) {
+            try {
+                JSONObject(SayHandCore.nativeVoiceStatus())
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+
+        val state = vs?.optString("state", "idle") ?: "idle"
+        lastVoiceState = state
+        val level = (vs?.optDouble("level", VoiceForegroundService.currentLevel.toDouble()) ?: 0.0).toFloat()
+        val db = vs?.optInt("db", -100) ?: -100
+        val rate = vs?.optInt("sample_rate", VoiceForegroundService.activeSampleRate) ?: 16000
+        val frames = vs?.optLong("frames_in", 0L) ?: 0L
+        val chunks = vs?.optLong("chunks_24k", 0L) ?: 0L
+        val voiceActive = vs?.optBoolean("voice_active", false) == true
+        val pttSecs = vs?.optDouble("ptt_seconds", 0.0) ?: 0.0
+        val caption = vs?.optString("live_caption").orEmpty()
+        val lastTranscript = vs?.optString("last_transcript").orEmpty()
+        val rustErr = vs?.optString("last_error").orEmpty()
+        val err = rustErr.ifEmpty { VoiceForegroundService.lastError }
+
+        val (pillLabel, pillBg, pillFg) = when (state) {
+            "recording" -> Triple("录音中 ${"%.1f".format(pttSecs)}s", COLOR_FAIL_BG, COLOR_FAIL_TEXT)
+            "transcribing" -> Triple("转写中", COLOR_PENDING_BG, COLOR_PENDING_TEXT)
+            "connecting" -> Triple("连接 Live", COLOR_PENDING_BG, COLOR_PENDING_TEXT)
+            "listening" -> Triple("实时聆听", COLOR_PASS_BG, COLOR_PASS_TEXT)
+            "listening_local" -> Triple("本地监听", COLOR_STUB_BG, COLOR_STUB_TEXT)
+            "error" -> Triple("异常", COLOR_FAIL_BG, COLOR_FAIL_TEXT)
+            else -> Triple("空闲", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        }
+        pillView.text = pillLabel
+        pillView.setTextColor(pillFg)
+        (pillView.background as? GradientDrawable)?.setColor(pillBg)
+
+        barView.update(level, db, voiceActive)
+        metaView.text = "${rate / 1000}kHz · FGS=${if (VoiceForegroundService.isRunning) "ON" else "OFF"} · 帧=$frames · 24k块=$chunks"
+
+        val displayText = when {
+            caption.isNotEmpty() -> "实时字幕：$caption"
+            lastTranscript.isNotEmpty() -> "最近转写：$lastTranscript"
+            else -> "转写/实时字幕：暂无"
+        }
+        trView.text = displayText
+
+        if (err.isNotEmpty()) {
+            errView.text = err
+            errView.visibility = View.VISIBLE
+        } else {
+            errView.visibility = View.GONE
+        }
+
+        val openRunning = VoiceForegroundService.isRunning &&
+            VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
+        openBtn.text = if (openRunning) "停止常开" else "常开语音"
+        openBtn.setTextColor(if (openRunning) COLOR_FAIL_TEXT else COLOR_TEXT_PRIMARY)
+        (openBtn.background as? GradientDrawable)?.apply {
+            setColor(if (openRunning) COLOR_FAIL_BG else COLOR_CHIP_BG)
+            setStroke(dp(1), if (openRunning) COLOR_FAIL_TEXT else COLOR_BORDER)
+        }
     }
 
     private fun permissionRow(
@@ -593,8 +968,62 @@ class MainActivity : Activity() {
         resources.displayMetrics,
     ).toInt()
 
+    /** Compact Canvas level meter matching core `level_meter::db` scale (-72..0 dB). */
+    private class LevelBarView(context: Context) : View(context) {
+        private var level = 0f
+        private var db = -100
+        private var voiced = false
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D131C") }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_BORDER
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT_TEXT }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_TEXT_PRIMARY
+            textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, context.resources.displayMetrics)
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.RIGHT
+        }
+
+        fun update(newLevel: Float, newDb: Int, isVoiced: Boolean) {
+            level = newLevel.coerceIn(0f, 1f)
+            db = newDb
+            voiced = isVoiced
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val r = h / 2f
+            canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
+
+            // Use perceptual sqrt mapping for smooth visual response alongside dB readout
+            val norm = sqrt(level.toDouble()).toFloat().coerceIn(0f, 1f)
+            if (norm > 0.01f) {
+                fillPaint.color = when {
+                    level > 0.85f -> COLOR_FAIL_TEXT
+                    voiced -> COLOR_ACCENT_TEXT
+                    else -> COLOR_PENDING_TEXT
+                }
+                val fw = (w * norm).coerceAtLeast(r)
+                canvas.drawRoundRect(0f, 0f, fw, h, r, r, fillPaint)
+            }
+            canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, r, r, borderPaint)
+
+            val label = if (level < 0.00005f) "静音" else "${db} dB"
+            val fm = textPaint.fontMetrics
+            val baseline = h / 2f - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(label, w - r, baseline, textPaint)
+        }
+    }
+
     companion object {
         private const val REQ_MEDIA_PROJECTION = 1001
+        private const val REQ_RECORD_AUDIO = 1002
+        private const val REQ_POST_NOTIFICATIONS = 1003
 
         private val COLOR_BG = Color.parseColor("#0B0F14")
         private val COLOR_CARD = Color.parseColor("#131A24")
