@@ -119,7 +119,7 @@ class MainActivity : Activity() {
 
         if (SayHandCore.isLoaded) {
             try {
-                SayHandCore.nativeInit(filesDir.absolutePath)
+                SayHandCore.ensureInitializedAndSeeded(this)
                 SayHandCore.syncRuntimeState(this)
             } catch (_: Throwable) {
             }

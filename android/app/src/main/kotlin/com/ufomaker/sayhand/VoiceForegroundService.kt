@@ -220,7 +220,7 @@ class VoiceForegroundService : Service() {
 
         if (SayHandCore.isLoaded) {
             try {
-                SayHandCore.nativeInit(filesDir.absolutePath)
+                SayHandCore.ensureInitializedAndSeeded(this)
                 SayHandCore.nativeUpdateVoiceStatus(
                     micPermission = SayHandCore.micStatusString(this),
                     notifPermission = SayHandCore.notifStatusString(this),

@@ -5,8 +5,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.nio.ByteBuffer
 
 /**
@@ -134,6 +136,99 @@ object SayHandCore {
         ScreenCaptureService.isCapturing -> "capturing"
         ScreenCaptureService.hasFrames -> "granted"
         else -> "not_granted"
+    }
+
+    private const val TAG = "SayHandCore"
+    private const val PREFS_BOOTSTRAP = "sayhand_bootstrap"
+    private const val KEY_DEFAULTS_SEEDED_V1 = "preset_defaults_v1_seeded"
+    private val initLock = Any()
+
+    /**
+     * Initializes the Rust core and, on first launch only, seeds any debug-injected
+     * preset URL/keys into isolated Android Keystore slots without overwriting user values.
+     */
+    fun ensureInitializedAndSeeded(context: Context) {
+        if (!isLoaded) return
+        val appCtx = context.applicationContext ?: context
+        synchronized(initLock) {
+            nativeInit(appCtx.filesDir.absolutePath)
+            seedDefaultsIfNeeded(appCtx)
+        }
+    }
+
+    private fun seedDefaultsIfNeeded(context: Context) {
+        val defaultXiaomaUrl = BuildConfig.DEFAULT_XIAOMA_URL.trim()
+        val defaultXiaomaKey = BuildConfig.DEFAULT_XIAOMA_KEY.trim()
+        val defaultOfficialKey = BuildConfig.DEFAULT_OFFICIAL_OPENAI_KEY.trim()
+        if (defaultXiaomaUrl.isEmpty() && defaultXiaomaKey.isEmpty() && defaultOfficialKey.isEmpty()) {
+            return
+        }
+
+        val prefs = context.getSharedPreferences(PREFS_BOOTSTRAP, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_DEFAULTS_SEEDED_V1, false)) {
+            return
+        }
+
+        try {
+            val current = JSONObject(nativeLoadSettings())
+            val keysObj = current.optJSONObject("keys")
+            val hasXiaoma = keysObj?.optJSONObject("xiaoma_key")?.optBoolean("has", false) == true
+            val hasOfficial = keysObj?.optJSONObject("official_openai_key")?.optBoolean("has", false) == true
+            val curProviderUrl = current.optString("provider_url", "").trim()
+            val curProviderModel = current.optString("provider_model", "").trim()
+            val curXiaomaUrl = current.optString("xiaoma_url", "").trim()
+
+            val patch = JSONObject()
+            if (defaultXiaomaUrl.isNotEmpty()) {
+                if (curXiaomaUrl.isEmpty()) {
+                    patch.put("xiaoma_url", defaultXiaomaUrl)
+                }
+                if (curProviderUrl.isEmpty()) {
+                    patch.put("provider_url", defaultXiaomaUrl)
+                    if (curProviderModel.isEmpty() || curProviderModel == "gpt-6.1-terra") {
+                        patch.put("provider_model", "codex/gpt-6.1-terra")
+                    }
+                }
+            }
+            if (defaultXiaomaKey.isNotEmpty() && !hasXiaoma) {
+                patch.put("xiaoma_key", defaultXiaomaKey)
+            }
+            if (defaultOfficialKey.isNotEmpty() && !hasOfficial) {
+                patch.put("official_openai_key", defaultOfficialKey)
+            }
+
+            if (patch.length() == 0) {
+                prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
+                return
+            }
+
+            val res = JSONObject(nativeSaveSettings(patch.toString()))
+            if (!res.optBoolean("ok", false)) {
+                Log.w(TAG, "preset defaults seed failed: ${res.optString("error", "unknown")}")
+                return
+            }
+
+            val updated = res.optJSONObject("settings") ?: JSONObject(nativeLoadSettings())
+            val updatedKeys = updated.optJSONObject("keys")
+            val xiaomaObj = updatedKeys?.optJSONObject("xiaoma_key")
+            val officialObj = updatedKeys?.optJSONObject("official_openai_key")
+            val xiaomaOk = defaultXiaomaKey.isEmpty() || xiaomaObj?.optBoolean("has", false) == true
+            val officialOk = defaultOfficialKey.isEmpty() || officialObj?.optBoolean("has", false) == true
+            if (xiaomaOk && officialOk) {
+                prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
+                Log.i(
+                    TAG,
+                    "preset defaults seeded: provider_url=${updated.optString("provider_url")} " +
+                        "xiaoma_tail=${xiaomaObj?.optString("tail", "")} " +
+                        "official_tail=${officialObj?.optString("tail", "")} " +
+                        "plaintext_on_disk=${updated.optBoolean("plaintext_keys_on_disk", false)}",
+                )
+            } else {
+                Log.w(TAG, "preset defaults seed incomplete: xiaomaOk=$xiaomaOk officialOk=$officialOk")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "preset defaults seed error: ${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     @Volatile

@@ -675,7 +675,7 @@ class SettingsActivity : Activity() {
             return
         }
         try {
-            SayHandCore.nativeInit(filesDir.absolutePath)
+            SayHandCore.ensureInitializedAndSeeded(this)
             val obj = JSONObject(SayHandCore.nativeLoadSettingsForEdit())
             applyLoadedSettings(obj)
             refreshAccountViews()
@@ -1275,8 +1275,9 @@ class SettingsActivity : Activity() {
     }
 
     private fun resetDefaults() {
-        savedXiaomaUrl = ""
-        providerUrlInput.setText("")
+        val defaultXiaomaUrl = BuildConfig.DEFAULT_XIAOMA_URL.trim()
+        savedXiaomaUrl = defaultXiaomaUrl
+        providerUrlInput.setText(defaultXiaomaUrl)
         providerModelInput.setText("codex/gpt-6.1-terra")
         selectedModelPreset = "xiaoma_gpt"
         selectedVoicePreset = "gpt_live"

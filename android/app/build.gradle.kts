@@ -26,6 +26,25 @@ val hasReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
+val presetPropsFile = rootProject.file("../.signing/preset-keys.properties")
+val presetProps = Properties().apply {
+    if (presetPropsFile.isFile) {
+        presetPropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun presetProp(propKey: String, envKey: String): String =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: presetProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: ""
+
+fun escapeBuildConfigString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "") + "\""
+
+val defaultXiaomaUrl = presetProp("xiaomaUrl", "SAYHAND_DEFAULT_XIAOMA_URL")
+val defaultXiaomaKey = presetProp("xiaomaKey", "SAYHAND_DEFAULT_XIAOMA_KEY")
+val defaultOfficialOpenAiKey = presetProp("officialOpenAiKey", "SAYHAND_DEFAULT_OFFICIAL_OPENAI_KEY")
+
 android {
     namespace = "com.ufomaker.sayhand"
     compileSdk = 36
@@ -35,8 +54,12 @@ android {
         applicationId = "com.ufomaker.sayhand"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.0.4"
+        versionCode = 12
+        versionName = "1.0.5"
+
+        buildConfigField("String", "DEFAULT_XIAOMA_URL", "\"\"")
+        buildConfigField("String", "DEFAULT_XIAOMA_KEY", "\"\"")
+        buildConfigField("String", "DEFAULT_OFFICIAL_OPENAI_KEY", "\"\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -68,6 +91,9 @@ android {
         debug {
             isDebuggable = true
             isMinifyEnabled = false
+            buildConfigField("String", "DEFAULT_XIAOMA_URL", escapeBuildConfigString(defaultXiaomaUrl))
+            buildConfigField("String", "DEFAULT_XIAOMA_KEY", escapeBuildConfigString(defaultXiaomaKey))
+            buildConfigField("String", "DEFAULT_OFFICIAL_OPENAI_KEY", escapeBuildConfigString(defaultOfficialOpenAiKey))
         }
     }
 

@@ -1,6 +1,26 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.4 / `versionCode=11` + Mac `feat-dock-app`）
+## 当前状态（Android `android-port` v1.0.5 / `versionCode=12`）
+- **已完成 debug 构建期预置默认注入（从 git 忽略的 `.signing/preset-keys.properties` 或环境变量读取，密钥不入库）、首次启动自动写入 Android Keystore 独立槽位、界面尾号展示复用及 `v1.0.5` (`versionCode=12`) debug APK 打包。**
+- **待环境就绪后收尾的两项问题**：
+  1. `adb devices -l` 与 `adb mdns services` 均为空（当前无手机连接），尚未执行真机 `adb install -r`、首次启动写入 Keystore、界面尾号目检与运行态校验。
+  2. Mac 侧实测 `https://117.72.26.117/v1/models`（携带小马 Public HTTPS 密钥，尾号 `a20673`）返回 **HTTP 401**（Caddy 返回 `{"error": "请登录", "code": "unauthenticated", "authStatus": "anonymous"}`），而同密钥访问本机 `http://127.0.0.1:3425/v1/models` 返回 **HTTP 200（64 个模型）**；远端 Caddy 反代未对 `/v1/*` 放行到小马网关隧道，待远端服务器侧修正后才能通过 `https://117.72.26.117/v1` 正常调用。
+
+### 本次改动（v1.0.5, `versionCode 11 -> 12`）
+1. **`android/app/build.gradle.kts` & `scripts/build-android.sh`**：
+   - `versionCode` `11 -> 12`，`versionName` `1.0.4 -> 1.0.5`，`MILESTONE="preset-defaults"`。
+   - 仅在 `debug` buildType 从 git 忽略的 `.signing/preset-keys.properties`（或 `SAYHAND_DEFAULT_*` 环境变量）注入 `BuildConfig.DEFAULT_XIAOMA_URL`、`DEFAULT_XIAOMA_KEY`、`DEFAULT_OFFICIAL_OPENAI_KEY`；`defaultConfig` / `release` 保持空字符串，仓库零密钥、零个人地址。
+2. **`SayHandCore.kt`**：
+   - 新增线程安全的 `ensureInitializedAndSeeded(context)`：先调用 `nativeInit`，再通过 `sayhand_bootstrap` 的一次性标记 `preset_defaults_v1_seeded`（`allowBackup="false"`）将未配置的 `xiaoma_url` / `provider_url`（及对应默认模型 `codex/gpt-6.1-terra`）、`xiaoma_key`、`official_openai_key` 经 `nativeSaveSettings` 写入各自独立 Keystore 槽位；仅在回读确认写入成功后置位标记，不覆盖已有用户配置，日志仅记录脱敏尾号。
+3. **`MainActivity.kt`、`SettingsActivity.kt`、`VoiceForegroundService.kt`**：
+   - 初始化入口统一切换为 `SayHandCore.ensureInitializedAndSeeded(this)`；`SettingsActivity.resetDefaults()` 同步读取 `BuildConfig.DEFAULT_XIAOMA_URL`。
+4. **打包产物（`dist/`）**：
+   - `dist/SayHand-1.0.5-android-arm64-preset-defaults-debug.apk`（**30M**，`versionCode='12'` `versionName='1.0.5'`）：SHA-256 `7727532b5d1701b7f55ef7100626fdb1ee9b04c9808b2f51da364c544a52c91d`
+   - 已核验 `BuildConfig` 与 APK dex 内已正确注入地址与两枚密钥；`git diff` 与 `git grep` 均无密钥泄露。
+
+---
+
+## 历史记录（Android `android-port` v1.0.4 / `versionCode=11` + Mac `feat-dock-app`）
 - **已完成双端「每个主模型预设独立存 Key / 独立 Keystore/Keychain / 切换不串 / 界面显示尾号」代码实现与 Android APK 打包（release + debug）及 Mac release 二进制编译。**
 - **待环境解锁/连接后完成两项收尾验收**：
   1. Mac 登录钥匙串在当前非交互会话中锁定（`User interaction is not allowed` / `errSecInternalComponent`），未执行 `WeChatMoments Local` 签名打包、真 Keychain 单测与 `SayHand.app` 重启。
