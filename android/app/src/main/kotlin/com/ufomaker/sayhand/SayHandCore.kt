@@ -65,6 +65,15 @@ object SayHandCore {
     external fun nativeSaveSettings(rawJson: String): String
     external fun nativeClearKeys(): String
 
+    // A3 Keystore, ChatGPT OAuth & quota JNI entrypoints
+    external fun nativeClearKey(name: String): String
+    external fun nativeStartChatGptLogin(fresh: Boolean): String
+    external fun nativeCancelChatGptLogin(): String
+    external fun nativeChatGptLogout(): String
+    external fun nativeChatGptStatus(): String
+    external fun nativeQuotaStatus(): String
+    external fun nativeRefreshQuota(): String
+
     fun getScreenMetrics(context: Context): Triple<Int, Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dpi = context.resources.displayMetrics.densityDpi

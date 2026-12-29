@@ -111,14 +111,14 @@ pub struct DeepSeekBalance {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct RemoteOutcome {
-    deepseek_balance: Option<DeepSeekBalance>,
-    openai_official_usd: Option<f64>,
-    permission_note: Option<String>,
-    transient_error: Option<String>,
+pub(crate) struct RemoteOutcome {
+    pub(crate) deepseek_balance: Option<DeepSeekBalance>,
+    pub(crate) openai_official_usd: Option<f64>,
+    pub(crate) permission_note: Option<String>,
+    pub(crate) transient_error: Option<String>,
 }
 
-fn http_client() -> Result<Client, String> {
+pub(crate) fn http_client() -> Result<Client, String> {
     crate::proxy::client()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
@@ -416,7 +416,7 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
     None
 }
 
-fn build_snapshot(
+pub(crate) fn build_snapshot(
     cfg: &Config,
     summary: &ledger::Summary,
     has_openai_key: bool,

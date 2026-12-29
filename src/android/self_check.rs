@@ -53,7 +53,7 @@ pub fn core_info_json() -> String {
         core_version: env!("CARGO_PKG_VERSION"),
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
-        milestone: "A2",
+        milestone: "A3",
         tls_backend: "rustls",
         initialized: !dir.is_empty(),
         files_dir: dir,
@@ -327,15 +327,67 @@ pub fn run_all() -> String {
         status: voice_status,
         detail: voice_detail,
     });
-    let seal_res = crate::wincrypt::seal(b"probe");
+    // 14. A3 Android Keystore AES-256-GCM encryption + plaintext migration check
+    let probe_plain = b"sayhand-a3-keystore-probe";
+    let seal_res = crate::wincrypt::seal(probe_plain).and_then(|enc| {
+        if enc.windows(probe_plain.len()).any(|w| w == probe_plain) {
+            anyhow::bail!("密文包含明文");
+        }
+        let dec = crate::wincrypt::unseal(&enc)?;
+        if dec != probe_plain {
+            anyhow::bail!("解密结果不一致");
+        }
+        Ok(enc.len())
+    });
+    let (storage_mode, migrated, storage_note) = crate::android::settings::storage_info();
+    let has_plain = crate::android::settings::has_plaintext_keys_on_disk();
+    let ks_status = match (&seal_res, has_plain) {
+        (Ok(_), false) => "pass",
+        (Err(_), _) | (_, true) => "fail",
+    };
+    let ks_detail = match seal_res {
+        Ok(len) if !has_plain => {
+            let mig = if migrated { " · 已迁移 A2 明文" } else { "" };
+            format!("AES-256-GCM 加解密往返通过 ({len}B) · 无明文残留 ({storage_mode}){mig}")
+        }
+        Ok(_) => format!("Keystore 可用，但 settings.json 仍存在明文字段（{storage_note}）"),
+        Err(e) => format!("Android Keystore 校验失败: {e}"),
+    };
     checks.push(CheckItem {
         id: "keystore",
         label: "密钥安全存储 (Android Keystore)",
-        status: "stub",
-        detail: match seal_res {
-            Err(e) => format!("A3 待实现（当前 Key 明文存应用私有目录）: {e}"),
-            Ok(_) => "已实现".into(),
+        status: ks_status,
+        detail: ks_detail,
+    });
+
+    // 15. A3 ChatGPT OAuth status (reuses crate::chatgpt)
+    let acct = crate::android::account::status();
+    checks.push(CheckItem {
+        id: "oauth",
+        label: "ChatGPT 订阅 OAuth 登录",
+        status: if !acct.error.is_empty() && acct.state == "error" {
+            "fail"
+        } else if acct.signed_in {
+            "pass"
+        } else {
+            "pending"
         },
+        detail: if acct.signed_in {
+            format!("已登录 {}（剩余 {}s）", if acct.email.is_empty() { "ChatGPT" } else { &acct.email }, acct.expires_in_s)
+        } else if !acct.error.is_empty() {
+            format!("异常: {}", acct.error)
+        } else {
+            "A3 已接入核心 PKCE + 本地回调 + RS256 校验，等待用户在设置页登录".into()
+        },
+    });
+
+    // 16. A3 Quota module reuse
+    let q = crate::android::quota_bridge::sync_local();
+    checks.push(CheckItem {
+        id: "quota",
+        label: "额度查询与预算统计 (quota)",
+        status: "pass",
+        detail: format!("{} · 真实余额: {}", q.source_label, q.real_balance_text),
     });
 
     let pass_count = checks.iter().filter(|c| c.status == "pass").count();
@@ -347,7 +399,7 @@ pub fn run_all() -> String {
         "ok": fail_count == 0,
         "core_version": env!("CARGO_PKG_VERSION"),
         "crate_name": env!("CARGO_PKG_NAME"),
-        "milestone": "A2",
+        "milestone": "A3",
         "target_os": std::env::consts::OS,
         "target_arch": std::env::consts::ARCH,
         "files_dir": files_dir(),
@@ -361,6 +413,8 @@ pub fn run_all() -> String {
         "permissions": perms,
         "capture": cap_stats,
         "voice": voice_stats,
+        "account": acct,
+        "quota": q,
         "settings": serde_json::from_str::<Value>(&crate::android::settings::redacted_json()).unwrap_or(Value::Null),
         "display": {
             "w": crate::android::displays::get_primary().w,

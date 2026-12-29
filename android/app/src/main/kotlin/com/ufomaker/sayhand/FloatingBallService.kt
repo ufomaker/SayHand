@@ -48,6 +48,7 @@ class FloatingBallService : Service() {
     private lateinit var statusCapture: TextView
     private lateinit var statusFrames: TextView
     private lateinit var statusVoice: TextView
+    private lateinit var statusQuota: TextView
     private lateinit var openMicBtn: Button
 
     private val handler = Handler(Looper.getMainLooper())
@@ -218,7 +219,7 @@ class FloatingBallService : Service() {
             setPadding(0, 0, 0, dp(8))
         }
         val title = TextView(this).apply {
-            text = "SayHand · A2"
+            text = "SayHand · A3"
             setTextColor(COLOR_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -240,10 +241,12 @@ class FloatingBallService : Service() {
         statusCapture = statusLine("截图：-")
         statusFrames = statusLine("帧缓存：-")
         statusVoice = statusLine("语音：-")
+        statusQuota = statusLine("额度：-")
         panel.addView(statusA11y)
         panel.addView(statusCapture)
         panel.addView(statusFrames)
         panel.addView(statusVoice)
+        panel.addView(statusQuota)
 
         val voiceTip = TextView(this).apply {
             text = "提示：收起后长按小球可按住说话"
@@ -465,7 +468,7 @@ class FloatingBallService : Service() {
 
         val (screenW, screenH, _) = SayHandCore.getScreenMetrics(this)
         val expectedW = if (expanded) dp(PANEL_WIDTH_DP) else dp(BALL_SIZE_DP)
-        val expectedH = if (expanded) dp(236) else dp(BALL_SIZE_DP)
+        val expectedH = if (expanded) dp(258) else dp(BALL_SIZE_DP)
         params.x = params.x.coerceIn(0, (screenW - expectedW).coerceAtLeast(0))
         params.y = params.y.coerceIn(0, (screenH - expectedH).coerceAtLeast(0))
         safeUpdateLayout()
@@ -522,6 +525,28 @@ class FloatingBallService : Service() {
             "$baseVoiceText · ${errNote.take(40)}"
         } else {
             baseVoiceText
+        }
+
+        if (SayHandCore.isLoaded) {
+            try {
+                val q = JSONObject(SayHandCore.nativeQuotaStatus())
+                val showOnBall = q.optBoolean("show_on_ball", true)
+                if (showOnBall) {
+                    val ballObj = q.optJSONObject("ball")
+                    val text = ballObj?.optString("text", "").orEmpty()
+                        .ifEmpty { q.optString("real_balance_text", "无法获取") }
+                    val warn = ballObj?.optBoolean("warn", false) == true
+                    statusQuota.text = "额度：$text"
+                    statusQuota.setTextColor(if (warn) COLOR_FAIL else COLOR_TEXT_PRIMARY)
+                    statusQuota.visibility = View.VISIBLE
+                } else {
+                    statusQuota.visibility = View.GONE
+                }
+            } catch (_: Throwable) {
+                statusQuota.visibility = View.GONE
+            }
+        } else {
+            statusQuota.visibility = View.GONE
         }
 
         val isOpenMic = voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC

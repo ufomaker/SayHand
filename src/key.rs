@@ -60,8 +60,16 @@ pub struct Safe(PathBuf);
 
 impl Safe {
     pub fn usual() -> Option<Self> {
-        let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
-        Some(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME")))))
+        #[cfg(target_os = "android")]
+        {
+            let dir = crate::android::self_check::files_dir();
+            return (!dir.is_empty()).then(|| Self(PathBuf::from(dir).join("secrets")));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
+            Some(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME")))))
+        }
     }
 
     #[cfg(test)]

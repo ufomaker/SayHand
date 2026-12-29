@@ -1,7 +1,7 @@
 //! JNI entrypoints for `com.ufomaker.sayhand.SayHandCore`.
 
-use crate::android::{displays, permissions, self_check, settings, voice};
-use crate::capture;
+use crate::android::{account, displays, permissions, quota_bridge, self_check, settings, voice};
+use crate::{capture, wincrypt};
 use jni::EnvUnowned;
 use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
@@ -27,8 +27,10 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeInit<'caller>
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let dir = files_dir.to_string();
         self_check::set_files_dir(dir);
+        let _ = wincrypt::init_keystore(env);
         voice::ensure_tls_provider();
         let _ = settings::load_from_disk();
+        let _ = quota_bridge::sync_local();
         let json = self_check::core_info_json();
         JString::from_str(env, json)
     });
@@ -271,10 +273,13 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSaveSettings<
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let txt = raw_json.to_string();
         let resp = match settings::save_json(&txt) {
-            Ok(_) => serde_json::json!({
-                "ok": true,
-                "settings": serde_json::from_str::<serde_json::Value>(&settings::redacted_json()).unwrap_or(serde_json::Value::Null),
-            }),
+            Ok(_) => {
+                let _ = quota_bridge::sync_local();
+                serde_json::json!({
+                    "ok": true,
+                    "settings": serde_json::from_str::<serde_json::Value>(&settings::redacted_json()).unwrap_or(serde_json::Value::Null),
+                })
+            }
             Err(e) => serde_json::json!({
                 "ok": false,
                 "error": settings::redact_text(&format!("{e:#}")),
@@ -292,10 +297,110 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeClearKeys<'ca
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let resp = match settings::clear_keys() {
-            Ok(_) => serde_json::json!({"ok": true}),
+            Ok(_) => {
+                let _ = quota_bridge::sync_local();
+                serde_json::json!({"ok": true})
+            }
             Err(e) => serde_json::json!({"ok": false, "error": settings::redact_text(&format!("{e:#}"))}),
         };
         JString::from_str(env, resp.to_string())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeClearKey<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    name: JString<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let key_name = name.to_string();
+        let resp = match settings::clear_key(&key_name) {
+            Ok(_) => {
+                let _ = quota_bridge::sync_local();
+                serde_json::json!({"ok": true})
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": settings::redact_text(&format!("{e:#}"))}),
+        };
+        JString::from_str(env, resp.to_string())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartChatGptLogin<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    fresh: jboolean,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let resp = match account::start_login(fresh) {
+            Ok(url) => serde_json::json!({"ok": true, "url": url}),
+            Err(e) => serde_json::json!({"ok": false, "error": settings::redact_text(&e)}),
+        };
+        JString::from_str(env, resp.to_string())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelChatGptLogin<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let st = account::cancel_login();
+        JString::from_str(env, serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeChatGptLogout<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let resp = match account::logout() {
+            Ok(st) => serde_json::json!({"ok": true, "account": st}),
+            Err(e) => serde_json::json!({"ok": false, "error": settings::redact_text(&e)}),
+        };
+        JString::from_str(env, resp.to_string())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeChatGptStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        JString::from_str(env, account::status_json())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeQuotaStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        JString::from_str(env, quota_bridge::status_json())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeRefreshQuota<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let snap = quota_bridge::refresh_async();
+        JString::from_str(env, serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

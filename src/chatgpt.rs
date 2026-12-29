@@ -98,10 +98,19 @@ struct Store(PathBuf);
 
 impl Store {
     fn usual() -> Result<Self> {
+        #[cfg(target_os = "android")]
+        {
+            let dir = crate::android::self_check::files_dir();
+            if dir.is_empty() {
+                bail!("files_dir 未初始化");
+            }
+            return Ok(Self(PathBuf::from(dir).join("chatgpt.dat")));
+        }
         #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         let home = std::env::var_os("HOME").context("缺少 HOME")?;
+        #[cfg(not(target_os = "android"))]
         Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
     }
 
@@ -589,6 +598,85 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
+/// Sign in using a caller-supplied browser launcher and cancellation channel.
+/// Reuses the exact PKCE / loopback / RS256 JWKS / encrypted store flow as `login()`.
+pub async fn login_with_callback<F>(
+    fresh: bool,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    on_url: F,
+) -> Result<Arc<Plan>>
+where
+    F: FnOnce(String) + Send,
+{
+    let store = Store::usual()?;
+    login_with_store_and_endpoints(store, fresh, AUTHORIZE, TOKEN, KEYS, &mut cancel, on_url).await
+}
+
+async fn login_with_store_and_endpoints<F>(
+    store: Store,
+    fresh: bool,
+    authorize_base: &str,
+    token_url: &str,
+    keys_url: &str,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+    on_url: F,
+) -> Result<Arc<Plan>>
+where
+    F: FnOnce(String) + Send,
+{
+    let mut s = store.for_login(fresh).await?;
+    let (http, attempt) = (http()?, Attempt::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.context("无法监听本地端口")?;
+    let redirect = format!("http://127.0.0.1:{}{BACK}", listener.local_addr()?.port());
+    let mut url = attempt.url(&s, &redirect)?;
+    if authorize_base != AUTHORIZE {
+        let base = Url::parse(authorize_base)?;
+        let q = url.query().map(str::to_string);
+        url = base;
+        url.set_query(q.as_deref());
+    }
+    on_url(url.to_string());
+
+    let wait = wait_for_browser(listener, attempt.state.clone(), s.client.clone());
+    let (code, client) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(900), wait) => res.context("等待登录超时")??,
+        _ = cancel => bail!("已取消登录"),
+    };
+
+    let _alone = store.lock().await?;
+    if s.client.is_empty() {
+        s.client = client;
+        if !fresh {
+            store.save(&s)?;
+        }
+    }
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", &s.client),
+        ("code", &code),
+        ("code_verifier", &attempt.verifier),
+        ("redirect_uri", &redirect),
+        ("resource", RESOURCE),
+    ];
+    let (st, v) = post(&http, token_url, &form).await?;
+    if !st.is_success() {
+        bail!("换取凭据失败：HTTP {st} {}", trouble(&v).code);
+    }
+    let keys: Value = serde_json::from_str(&http.get(keys_url).send().await.context("无法获取登录服务的公钥")?.text().await?).context("公钥格式未知")?;
+    let who = identity(v["id_token"].as_str().unwrap_or(""), &keys, &s.client, &attempt.nonce, now()).context("登录结果校验失败")?;
+    let subject = who["sub"].as_str().unwrap_or("");
+    if !s.subject.is_empty() && s.subject != subject {
+        bail!("登录的是另一个账号，原登录保持不变。更换账号请运行 {APP} login --new");
+    }
+    (s.subject, s.email) = (subject.into(), who["email"].as_str().unwrap_or("").into());
+    store.finish_login(&mut s, &v)?;
+    let mut plan = Plan::with(store, s)?;
+    if token_url != TOKEN {
+        Arc::get_mut(&mut plan).unwrap().renew_at = token_url.into();
+    }
+    Ok(plan)
+}
+
 /// Sign in with the user's browser. `fresh`: another account, registered anew.
 pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     let store = Store::usual()?;
@@ -665,6 +753,50 @@ pub fn registered() -> bool {
 /// Somebody is signed in and has agreed to the use of the plan. Does not go online.
 pub fn signed_in() -> bool {
     Plan::open().is_ok()
+}
+
+/// Non-secret account summary for UI display.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AccountInfo {
+    pub signed_in: bool,
+    pub email: String,
+    pub client_id: String,
+    pub expires_in_s: i64,
+    pub has_direct_scope: bool,
+    pub error: String,
+}
+
+/// Read-only account summary without going online or exposing any token.
+pub fn account_info() -> AccountInfo {
+    let store = match Store::usual() {
+        Ok(s) => s,
+        Err(e) => {
+            return AccountInfo {
+                error: format!("{e:#}"),
+                ..Default::default()
+            };
+        }
+    };
+    match store.load() {
+        Ok(Some(s)) => {
+            let has_direct = s.scopes.iter().any(|x| x == DIRECT);
+            let active = !s.refresh.is_empty() && has_direct;
+            let expires_in_s = if active { s.left().max(0) } else { 0 };
+            AccountInfo {
+                signed_in: active,
+                email: if active { s.email } else { String::new() },
+                client_id: s.client,
+                expires_in_s,
+                has_direct_scope: has_direct,
+                error: String::new(),
+            }
+        }
+        Ok(None) => AccountInfo::default(),
+        Err(e) => AccountInfo {
+            error: format!("{e:#}"),
+            ..Default::default()
+        },
+    }
 }
 
 /// One line for `check`; does not go online.
@@ -1098,5 +1230,34 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         println!("[M4] Part E ChatGPT OAuth/PKCE/RS256/Vision/401-rotation/flock-refresh/revoke OK");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn login_with_callback_emits_pkce_url_and_honors_cancel() {
+        let dir = std::env::temp_dir().join(format!("sayhand-cb-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store(dir.join("chatgpt.dat"));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            login_with_store_and_endpoints(store, true, AUTHORIZE, TOKEN, KEYS, &mut cancel_rx, move |u| {
+                let _ = url_tx.send(u);
+            })
+            .await
+        });
+
+        let url = tokio::time::timeout(Duration::from_secs(3), url_rx).await.unwrap().unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(q["redirect_uri"].starts_with("http://127.0.0.1:"));
+        assert!(q["redirect_uri"].ends_with(BACK));
+        assert!(q["scope"].contains(DIRECT));
+
+        let _ = cancel_tx.send(());
+        let err = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().err().unwrap();
+        assert!(err.to_string().contains("已取消登录"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

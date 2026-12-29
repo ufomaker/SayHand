@@ -233,7 +233,7 @@ class MainActivity : Activity() {
             ).apply { marginEnd = dp(8) }
             setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
         }
-        val milestoneBadge = pill("A2 语音", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
+        val milestoneBadge = pill("A3 设置账号", COLOR_ACCENT_BG, COLOR_ACCENT_TEXT)
         headerRow.addView(title)
         headerRow.addView(settingsTopBtn)
         headerRow.addView(milestoneBadge)
@@ -271,6 +271,16 @@ class MainActivity : Activity() {
 
         // Card 1: A2 Voice status & live level meter
         contentColumn.addView(buildVoiceCard(selfCheckJson?.optJSONObject("settings")))
+        contentColumn.addView(spacer(14))
+
+        // Card 1.5: A3 Account, Keystore & Quota summary
+        contentColumn.addView(
+            buildAccountQuotaCard(
+                selfCheckJson?.optJSONObject("settings"),
+                selfCheckJson?.optJSONObject("account"),
+                selfCheckJson?.optJSONObject("quota"),
+            )
+        )
         contentColumn.addView(spacer(14))
 
         // Card 2: A1/A2 Permissions & Services status
@@ -574,7 +584,7 @@ class MainActivity : Activity() {
         )
 
         val footnote = TextView(this).apply {
-            text = "里程碑说明：A2 已实现 microphone 前台保活、AudioRecord 16k/48k、JNI 音频帧直传 Rust 核心、按键说话/常开实时语音与 A2 明文设置页；A3 将迁移 Android Keystore。"
+            text = "里程碑说明：A3 已实现 Android Keystore（AES-256-GCM）密钥加密与 A2 明文自动迁移、ChatGPT 订阅 OAuth 浏览器回调登录、twice 双发开关、代理与额度显示。"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(4), dp(12), dp(4), dp(8))
@@ -771,6 +781,88 @@ class MainActivity : Activity() {
         row.addView(cfgBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f))
         voiceCard.addView(row)
         return voiceCard
+    }
+
+    private fun buildAccountQuotaCard(
+        settingsJson: JSONObject?,
+        accountJson: JSONObject?,
+        quotaJson: JSONObject?,
+    ): View {
+        val acctCard = card()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(sectionTitle("A3 账号与额度").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val storageMode = settingsJson?.optString("storage", "unknown").orEmpty()
+        val hasPlain = settingsJson?.optBoolean("plaintext_keys_on_disk", false) == true
+        val ksOk = storageMode == "android_keystore_aes_gcm" && !hasPlain
+        header.addView(
+            pill(
+                if (ksOk) "Keystore 已加密" else "存储待检查",
+                if (ksOk) COLOR_PASS_BG else COLOR_FAIL_BG,
+                if (ksOk) COLOR_PASS_TEXT else COLOR_FAIL_TEXT,
+            )
+        )
+        acctCard.addView(header)
+        acctCard.addView(spacer(8))
+
+        val signedIn = accountJson?.optBoolean("signed_in", false) == true
+        val email = accountJson?.optString("email", "").orEmpty()
+        val authMode = settingsJson?.optString("auth_mode", "api_key").orEmpty()
+        val twice = settingsJson?.optBoolean("twice", false) == true
+        val proxy = settingsJson?.optString("proxy", "").orEmpty()
+        acctCard.addView(kvRow("认证方式", if (authMode == "chatgpt") "ChatGPT 订阅" else "API Key"))
+        acctCard.addView(kvRow("ChatGPT 账号", if (signedIn) (if (email.isEmpty()) "已登录" else email) else "未登录"))
+        acctCard.addView(kvRow("双发 / 代理", "twice=${if (twice) "开" else "关"} · ${if (proxy.isEmpty()) "直连/系统" else proxy}"))
+
+        val sourceLabel = quotaJson?.optString("source_label", "未连接账号").orEmpty()
+        val realBal = quotaJson?.optString("real_balance_text", "无法获取").orEmpty()
+        val ballText = quotaJson?.optJSONObject("ball")?.optString("text", "").orEmpty()
+        acctCard.addView(kvRow("官方真实余额", realBal))
+        acctCard.addView(kvRow("额度来源", if (ballText.isNotEmpty()) "$sourceLabel ($ballText)" else sourceLabel))
+
+        acctCard.addView(spacer(10))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val refreshQuotaBtn = Button(this).apply {
+            text = "刷新额度"
+            isAllCaps = false
+            setTextColor(COLOR_ACCENT_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(COLOR_ACCENT_BG)
+                setStroke(dp(1), COLOR_ACCENT_TEXT)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener {
+                if (SayHandCore.isLoaded) {
+                    SayHandCore.nativeRefreshQuota()
+                    uiHandler.postDelayed({ if (!isFinishing && !isDestroyed) renderDiagnostics() }, 1200L)
+                }
+            }
+        }
+        val manageBtn = Button(this).apply {
+            text = "账号与设置"
+            isAllCaps = false
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+        row.addView(refreshQuotaBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        row.addView(manageBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        acctCard.addView(row)
+        return acctCard
     }
 
     private fun updateVoiceViewsOnly() {
