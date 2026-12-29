@@ -6,7 +6,8 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 API=26
 PROFILE="${PROFILE:-release}"
-APP_VERSION="0.1.0"
+APP_VERSION="0.1.1"
+MILESTONE="a1"
 
 if [[ ! -d "$NDK" ]]; then
     echo "ERROR: Android NDK not found at $NDK" >&2
@@ -75,7 +76,7 @@ fi
 
 echo "==> [3/3] Copying APK to dist/"
 mkdir -p "$ROOT/dist"
-OUT_APK="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-a0.apk"
+OUT_APK="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}.apk"
 cp "$APK_SRC" "$OUT_APK"
 ls -lh "$OUT_APK"
 shasum -a 256 "$OUT_APK"

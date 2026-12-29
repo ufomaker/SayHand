@@ -1,6 +1,6 @@
-//! Real Rust core self-checks for SayHand Android A0 skeleton.
+//! Real Rust core self-checks for SayHand Android (A1).
 //! Exercises actual SayHand core modules (`config`, `key`, `keys`, `action`, `frame`, `quota`,
-//! `wincrypt`, `displays`, `android::permissions`) without mocking or faking unimplemented parts.
+//! `wincrypt`, `android::capture`, `android::displays`, `android::permissions`) without mocking.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ pub struct CoreInfo {
 pub struct CheckItem {
     pub id: &'static str,
     pub label: &'static str,
-    /// "pass" | "stub" | "fail"
+    /// "pass" | "pending" | "stub" | "fail"
     pub status: &'static str,
     pub detail: String,
 }
@@ -52,7 +52,7 @@ pub fn core_info_json() -> String {
         core_version: env!("CARGO_PKG_VERSION"),
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
-        milestone: "A0",
+        milestone: "A1",
         tls_backend: "rustls",
         initialized: !dir.is_empty(),
         files_dir: dir,
@@ -62,6 +62,8 @@ pub fn core_info_json() -> String {
 
 pub fn run_all() -> String {
     let mut checks: Vec<CheckItem> = Vec::new();
+    let perms = crate::android::permissions::status();
+    let cap_stats = crate::capture::stats();
 
     // 1. Core target / ABI sanity
     checks.push(CheckItem {
@@ -72,7 +74,12 @@ pub fn run_all() -> String {
         } else {
             "fail"
         },
-        detail: format!("{} / {} (core v{})", std::env::consts::OS, std::env::consts::ARCH, env!("CARGO_PKG_VERSION")),
+        detail: format!(
+            "{} / {} (core v{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            env!("CARGO_PKG_VERSION")
+        ),
     });
 
     // 2. Real config parser against embedded defaults/settings.toml
@@ -175,7 +182,113 @@ pub fn run_all() -> String {
         },
     });
 
-    // 9. Honest A0 platform stubs (not yet implemented)
+    // 9. A1 real RGBA (padded row_stride) -> BGRA tight -> FrameStore round-trip
+    let sample_rgba: [u8; 20] = [
+        // row 0: 2 pixels + 4 bytes padding
+        255, 10, 20, 255, 30, 40, 200, 128, 99, 99, 99, 99,
+        // row 1: 2 pixels (no trailing row padding required)
+        0, 128, 255, 255, 12, 34, 56, 78,
+    ];
+    let conv_res = crate::capture::rgba_to_bgra_tight(&sample_rgba, 2, 2, 12, 4).and_then(|bgra| {
+        let local_store = crate::frame::FrameStore::default();
+        local_store.push(crate::frame::Frame::new(2, 2, bgra));
+        let latest = local_store
+            .latest()
+            .ok_or_else(|| anyhow::anyhow!("FrameStore latest() empty after push"))?;
+        let ok = latest.w == 2
+            && latest.h == 2
+            && latest.bgra
+                == [
+                    20, 10, 255, 255, 200, 40, 30, 128,
+                    255, 128, 0, 255, 56, 34, 12, 78,
+                ];
+        if ok {
+            Ok(latest.bgra.len())
+        } else {
+            anyhow::bail!("BGRA channel swap mismatch")
+        }
+    });
+    checks.push(CheckItem {
+        id: "capture_convert",
+        label: "帧格式转换 (RGBA → FrameStore BGRA)",
+        status: if conv_res.is_ok() { "pass" } else { "fail" },
+        detail: match conv_res {
+            Ok(len) => format!("2×2 带行填充 RGBA→BGRA 写入 FrameStore 成功 ({len}B)"),
+            Err(e) => format!("转换失败: {e}"),
+        },
+    });
+
+    // 10. A1 Accessibility service (implemented; pass only when live & bound)
+    let a11y_status = if perms.accessibility == "enabled" {
+        "pass"
+    } else {
+        "pending"
+    };
+    let a11y_detail = match perms.accessibility.as_str() {
+        "enabled" => "已连接并就绪（点击/滑动/长按/ACTION_SET_TEXT）".into(),
+        "enabled_not_bound" => "已在系统设置开启，等待系统绑定服务".into(),
+        "disabled" => "A1 已实现，等待用户在系统设置开启无障碍服务".into(),
+        _ => "A1 已实现，待运行时上报状态".into(),
+    };
+    checks.push(CheckItem {
+        id: "accessibility",
+        label: "无障碍操控 (AccessibilityService)",
+        status: a11y_status,
+        detail: a11y_detail,
+    });
+
+    // 11. A1 MediaProjection screenshot capture (pass only when real frame pushed)
+    let mp_status = if cap_stats.frames_pushed > 0 {
+        "pass"
+    } else {
+        "pending"
+    };
+    let mp_detail = if cap_stats.frames_pushed > 0 {
+        format!(
+            "已写入 {} 帧 · 最近 {}×{} ({}B){}",
+            cap_stats.frames_pushed,
+            cap_stats.last_w,
+            cap_stats.last_h,
+            cap_stats.last_bytes,
+            if cap_stats.capturing { " · 采集中" } else { " · 已停止" }
+        )
+    } else if !cap_stats.last_error.is_empty() {
+        format!("等待授权/重试，最近错误: {}", cap_stats.last_error)
+    } else if perms.capturing {
+        "MediaProjection 已启动，等待首帧到达".into()
+    } else {
+        "A1 已实现，等待用户授权录屏并启动采集".into()
+    };
+    checks.push(CheckItem {
+        id: "media_projection",
+        label: "屏幕采集 (MediaProjection → FrameStore)",
+        status: mp_status,
+        detail: mp_detail,
+    });
+
+    // 12. A1 Floating ball overlay (pass only when running)
+    let ball_status = if perms.ball_running { "pass" } else { "pending" };
+    let ball_detail = if perms.ball_running {
+        "悬浮小球运行中（可拖动 / 点击展开收起）".into()
+    } else if perms.overlay == "granted" {
+        "悬浮窗权限已授予，可在主界面开启悬浮球".into()
+    } else {
+        "A1 已实现，等待授予悬浮窗权限 (SYSTEM_ALERT_WINDOW)".into()
+    };
+    checks.push(CheckItem {
+        id: "overlay_ball",
+        label: "悬浮小球 (TYPE_APPLICATION_OVERLAY)",
+        status: ball_status,
+        detail: ball_detail,
+    });
+
+    // 13. Honest future-milestone stubs (not yet implemented)
+    checks.push(CheckItem {
+        id: "voice",
+        label: "麦克风前台保活与语音链路",
+        status: "stub",
+        detail: "A2 待实现（ForegroundService + AudioRecord / live）".into(),
+    });
     let seal_res = crate::wincrypt::seal(b"probe");
     checks.push(CheckItem {
         id: "keystore",
@@ -186,20 +299,9 @@ pub fn run_all() -> String {
             Ok(_) => "已实现".into(),
         },
     });
-    checks.push(CheckItem {
-        id: "hands_and_eyes",
-        label: "屏幕采集 / 无障碍操控 / 悬浮球",
-        status: "stub",
-        detail: "A1 待实现（MediaProjection + AccessibilityService）".into(),
-    });
-    checks.push(CheckItem {
-        id: "voice",
-        label: "麦克风前台保活与语音链路",
-        status: "stub",
-        detail: "A2 待实现（ForegroundService + AudioRecord / live）".into(),
-    });
 
     let pass_count = checks.iter().filter(|c| c.status == "pass").count();
+    let pending_count = checks.iter().filter(|c| c.status == "pending").count();
     let fail_count = checks.iter().filter(|c| c.status == "fail").count();
     let stub_count = checks.iter().filter(|c| c.status == "stub").count();
 
@@ -207,17 +309,24 @@ pub fn run_all() -> String {
         "ok": fail_count == 0,
         "core_version": env!("CARGO_PKG_VERSION"),
         "crate_name": env!("CARGO_PKG_NAME"),
-        "milestone": "A0",
+        "milestone": "A1",
         "target_os": std::env::consts::OS,
         "target_arch": std::env::consts::ARCH,
         "files_dir": files_dir(),
         "summary": {
             "pass": pass_count,
+            "pending": pending_count,
             "fail": fail_count,
             "stub": stub_count,
             "total": checks.len(),
         },
-        "permissions": crate::android::permissions::status(),
+        "permissions": perms,
+        "capture": cap_stats,
+        "display": {
+            "w": crate::android::displays::get_primary().w,
+            "h": crate::android::displays::get_primary().h,
+            "dpi": crate::android::displays::get_primary().dpi,
+        },
         "checks": checks,
     });
     report.to_string()

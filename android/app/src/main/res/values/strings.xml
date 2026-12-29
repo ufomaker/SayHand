@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SayHand</string>
+    <string name="accessibility_service_label">SayHand 无障碍操控</string>
+    <string name="accessibility_service_description">用于执行点击、长按、滑动手势与输入框文本输入（ACTION_SET_TEXT），仅在用户授权并主动发起指令时运行。</string>
+    <string name="capture_notif_channel">屏幕采集服务</string>
+    <string name="capture_notif_title">SayHand 正在采集屏幕</string>
+    <string name="capture_notif_text">屏幕画面仅在本地写入 FrameStore，点击返回应用可停止。</string>
 </resources>
