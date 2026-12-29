@@ -1,7 +1,7 @@
 # TASK_STATE
 
 ## 当前状态
-- **M0–M5 与 `fix-permission-prompt` 已完成并合并至 `mac-port`**；当前在分支 **`feat-quota-display`** 完成额度与预算展示优化（诚实区分官方真实余额与预算估算、OpenAI 官方 Costs 接口、自动刷新与退避重试、悬浮窗同步展示与密钥脱敏），**仅本地提交，未推送 `origin`**，待用户确认是否合并回 `mac-port`、重打 `dist/` 包并推送。
+- **M0–M5、`fix-permission-prompt` 及 `feat-quota-display` 全部已完成，合并至 `mac-port`，重打 `dist/` 包并推送至 `origin`**（`upstream` 保持 `no_push` 未触碰）。
 
 ## 本次功能（`feat-quota-display`）
 1. **OpenAI 官方接口核实结论**：
@@ -23,12 +23,16 @@
    - **视觉目检**（已用 `read_file` 实看 5 张最终渲染 PNG）：
      - `quota-settings-page.png`：WKWebView 实拍，顶部「官方真实余额（含赠送额度）→ 无法获取」与「官方账单 ↗」清晰醒目，提示文案单行无孤字，全部表单项对齐无滚动遮挡。
      - `quota-ball-{idle,active,warn,unavail}.png`：闲置、聆听中（不遮挡 Stop 按钮）、超支红字、未设预算「余额无法获取 · 官用 $4.50 · 19:05」四态均清晰无裁切。
-4. **修改文件列表（`feat-quota-display`）**：
+4. **最新打包产物（`dist/`）**：
+   - `dist/SayHand.app`：release 构建，ad-hoc 签名，`codesign --verify --deep --strict` 通过。
+   - `dist/SayHand-0.2.0-macos-arm64.zip`（**10M**）：SHA-256 `4ce4b3c877370366c3e1ea21d328c6b86a821c575499911b0a593be46acccb23`
+   - `dist/SayHand-0.2.0-macos-arm64.dmg`（**11M**）：SHA-256 `2ff6750b74eff0fd10c59e3b5bb799db52fa9f3d253cb5341af1e31b1dc01c6c`
+5. **修改文件列表（`feat-quota-display`）**：
    - `assets/settings.html`, `defaults/settings.toml`, `TASK_STATE.md`
    - `src/{accounts,agent_tests,app,ball,config,key,ledger,listener,main,quota,settings_window}.rs`
    - `src/macos/settings_window.rs`
-5. **待办 / 下一步**：
-   - 等待用户确认是否将 `feat-quota-display` 合并回 `mac-port`、重新打包 `dist/`（`.app`/`.dmg`/`.zip`）并推送至 `origin`。
+6. **后续说明**：
+   - 旧版运行中的 `SayHand.app` 进程已在打包前停止，可通过 `open /Users/aplier/SayHand/dist/SayHand.app` 重启并在 **设置 → 额度与预算** 中填入总预算并点击「今日起」保存（方案二：本地实时估算，Admin Key 留空即可）。
 
 ## 历史记录（`fix-permission-prompt`）
 1. **根因**：此前 `app::start` 启动 `SayHand.app` 与点击「重试」时均未调用 `permissions::prompt_missing`，仅在 `input_hook::start` 之后调用只读的 `check_and_warn`，且 `prompt_missing` 中 `need_execute && !status.accessibility` 在非执行模式下跳过无障碍弹窗；`sh_request_microphone_access` 存在 5s 同步信号量阻塞。
