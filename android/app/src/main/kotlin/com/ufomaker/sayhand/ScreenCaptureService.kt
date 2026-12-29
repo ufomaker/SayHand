@@ -92,7 +92,7 @@ class ScreenCaptureService : Service() {
                     lastError = "缺少 MediaProjection 授权凭证"
                     isCapturing = false
                     notifyStateChanged()
-                    stopCaptureInternal()
+                    stopCaptureInternal(removeForeground = true, notify = false)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -104,7 +104,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startCaptureInternal(resultCode: Int, dataIntent: Intent) {
-        stopCaptureInternal()
+        // Keep the foreground service active with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        // calling stopForeground() before getMediaProjection() throws SecurityException on API 34+.
+        stopCaptureInternal(removeForeground = false, notify = false)
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = mpm.getMediaProjection(resultCode, dataIntent)
@@ -217,13 +219,16 @@ class ScreenCaptureService : Service() {
         } catch (t: Throwable) {
             lastError = "启动录屏失败: ${t.javaClass.simpleName}: ${t.message}"
             isCapturing = false
-            stopCaptureInternal()
+            stopCaptureInternal(removeForeground = true, notify = false)
             notifyStateChanged()
             stopSelf()
         }
     }
 
-    private fun stopCaptureInternal() {
+    private fun stopCaptureInternal(
+        removeForeground: Boolean = true,
+        notify: Boolean = true,
+    ) {
         val wasCapturing = isCapturing
         isCapturing = false
         try {
@@ -252,21 +257,26 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        captureThread?.quitSafely()
+        val thread = captureThread
         captureThread = null
         captureHandler = null
         reusableDirectBuf = null
+        thread?.quitSafely()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        if (removeForeground) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
         }
 
-        SayHandCore.syncRuntimeState(this)
-        if (wasCapturing) {
-            notifyStateChanged()
+        if (notify) {
+            SayHandCore.syncRuntimeState(this)
+            if (wasCapturing) {
+                notifyStateChanged()
+            }
         }
     }
 
