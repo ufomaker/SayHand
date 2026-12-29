@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,17 +27,18 @@ import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * SayHand A3 Settings & Account Activity:
- * - Secret keys (`provider_key`, `voice_key`, `admin_key`) are encrypted via Android Keystore (AES-256-GCM).
- * - Legacy A2 plaintext keys inside `settings.json` are migrated automatically on core init.
- * - Integrates ChatGPT subscription OAuth (reusing core PKCE + loopback + RS256 JWKS flow).
- * - Integrates honest quota & budget display (reusing core `crate::quota`).
+ * SayHand Settings Page matching Mac's model & voice picker (`c137339`):
+ * - Clean radio-card selection for Main Model (Xiaoma GPT / Xiaoma DeepSeek / Official GPT / Official DeepSeek / Custom)
+ * - Clean radio-card selection for Voice Pipeline (GPT Live / DeepSeek Always-on / Xiaoma PTT / Custom)
+ * - All keys encrypted via Android Keystore (AES-256-GCM) with show/hide & clear controls
+ * - Collapsible advanced sections for ChatGPT OAuth Account, Quota & Budget, and Rust Self-Check Diagnostics.
  */
 class SettingsActivity : Activity() {
 
@@ -44,29 +46,28 @@ class SettingsActivity : Activity() {
     private var isResumed = false
     private var lastAuthUrl = ""
 
-    // Banners
-    private lateinit var storageBanner: TextView
+    // Top summary & status
+    private lateinit var summaryPill: TextView
     private lateinit var statusBanner: TextView
+    private lateinit var storageHint: TextView
 
-    // Auth / Account views
-    private lateinit var authApiKeyBtn: Button
-    private lateinit var authChatGptBtn: Button
-    private lateinit var acctStatusPill: TextView
-    private lateinit var acctDetailText: TextView
-    private lateinit var acctLoginBtn: Button
-    private lateinit var acctSwitchBtn: Button
-    private lateinit var acctCancelBtn: Button
-    private lateinit var acctLogoutBtn: Button
-    private lateinit var acctCopyUrlBtn: Button
-    private lateinit var acctUsageBtn: Button
-
-    // Main model & voice inputs
+    // Model preset cards
+    private val modelCardMap = mutableMapOf<String, LinearLayout>()
+    private val modelRadioMap = mutableMapOf<String, View>()
+    private val modelBadgeMap = mutableMapOf<String, TextView>()
+    private lateinit var modelCustomBox: LinearLayout
+    private lateinit var modelUrlBox: LinearLayout
     private lateinit var providerUrlInput: EditText
     private lateinit var providerModelInput: EditText
     private lateinit var providerKeyInput: EditText
     private lateinit var providerKeyHint: TextView
-    private lateinit var twiceSwitch: Switch
 
+    // Voice preset cards
+    private val voiceCardMap = mutableMapOf<String, LinearLayout>()
+    private val voiceRadioMap = mutableMapOf<String, View>()
+    private val voiceBadgeMap = mutableMapOf<String, TextView>()
+    private lateinit var voiceNoticeText: TextView
+    private lateinit var voiceCustomBox: LinearLayout
     private lateinit var liveUrlInput: EditText
     private lateinit var liveModelInput: EditText
     private lateinit var transcribeUrlInput: EditText
@@ -79,16 +80,34 @@ class SettingsActivity : Activity() {
     private lateinit var rate48kBtn: Button
     private lateinit var modePttBtn: Button
     private lateinit var modeOpenBtn: Button
+    private lateinit var twiceSwitch: Switch
     private lateinit var proxyInput: EditText
 
-    // Quota & budget
+    // Collapsible sections
+    private lateinit var acctBody: LinearLayout
+    private lateinit var acctToggleArrow: TextView
+    private lateinit var quotaBody: LinearLayout
+    private lateinit var quotaToggleArrow: TextView
+    private lateinit var diagBody: LinearLayout
+    private lateinit var diagToggleArrow: TextView
+    private lateinit var diagContent: LinearLayout
+
+    // Account views
+    private lateinit var authApiKeyBtn: Button
+    private lateinit var authChatGptBtn: Button
+    private lateinit var acctStatusPill: TextView
+    private lateinit var acctDetailText: TextView
+    private lateinit var acctCancelBtn: Button
+    private lateinit var acctCopyUrlBtn: Button
+    private lateinit var acctLogoutBtn: Button
+
+    // Quota views
     private lateinit var quotaSourcePill: TextView
     private lateinit var quotaRealBalText: TextView
     private lateinit var quotaReasonText: TextView
     private lateinit var quotaBreakdownText: TextView
     private lateinit var quotaNoticeText: TextView
     private lateinit var quotaRefreshBtn: Button
-    private lateinit var quotaBillingBtn: Button
     private lateinit var budgetTotalInput: EditText
     private lateinit var budgetSinceInput: EditText
     private lateinit var budgetRefreshInput: EditText
@@ -96,9 +115,16 @@ class SettingsActivity : Activity() {
     private lateinit var adminKeyInput: EditText
     private lateinit var adminKeyHint: TextView
 
+    // Selected state
+    private var selectedModelPreset = "xiaoma_gpt"
+    private var selectedVoicePreset = "gpt_live"
+    private var savedXiaomaUrl = ""
     private var selectedAuthMode = "api_key"
     private var selectedRate = 16000
     private var selectedMode = "ptt"
+    private var hasProviderKeyStored = false
+    private var hasVoiceKeyStored = false
+    private var hasAdminKeyStored = false
     private var showProviderKey = false
     private var showVoiceKey = false
     private var showAdminKey = false
@@ -125,14 +151,14 @@ class SettingsActivity : Activity() {
         }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(20), dp(18), dp(32))
+            setPadding(dp(18), dp(16), dp(18), dp(36))
         }
         root.addView(column)
         setContentView(root)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            v.setPadding(bars.left + dp(18), bars.top + dp(16), bars.right + dp(18), bars.bottom + dp(28))
             insets
         }
 
@@ -142,23 +168,30 @@ class SettingsActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "设置与账号 · v${BuildConfig.VERSION_NAME}"
+            text = "设置"
             setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         header.addView(pillBtn("返回", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { finish() })
         column.addView(header)
-        column.addView(spacer(10))
+        column.addView(spacer(8))
 
-        // Keystore security banner (updated dynamically from core storage_info)
-        storageBanner = noteBox(
-            "正在检查 Android Keystore 存储状态...",
-            COLOR_ACCENT,
-            COLOR_PASS_BG,
-        )
-        column.addView(storageBanner)
+        // Live active combo pill
+        summaryPill = TextView(this).apply {
+            text = "当前：加载中…"
+            setTextColor(COLOR_ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(COLOR_PASS_BG)
+                setStroke(dp(1), Color.parseColor("#1D4E3D"))
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        column.addView(summaryPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(spacer(8))
 
         statusBanner = TextView(this).apply {
@@ -169,95 +202,63 @@ class SettingsActivity : Activity() {
                 setColor(COLOR_PASS_BG)
                 cornerRadius = dp(8).toFloat()
             }
+            setOnClickListener { visibility = View.GONE }
         }
         column.addView(statusBanner)
         column.addView(spacer(10))
 
-        // Card 1: Account & Auth Mode (ChatGPT OAuth + API Key)
-        val acctCard = card()
-        val acctHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        acctHeader.addView(sectionTitle("账号与认证").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        acctStatusPill = statusPill("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
-        acctHeader.addView(acctStatusPill)
-        acctCard.addView(acctHeader)
-        acctCard.addView(spacer(8))
-
-        acctCard.addView(fieldLabel("主模型认证方式"))
-        val authRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        authApiKeyBtn = choiceBtn("API Key") {
-            selectedAuthMode = "api_key"
-            updateChoiceStyles()
-        }
-        authChatGptBtn = choiceBtn("ChatGPT 订阅") {
-            selectedAuthMode = "chatgpt"
-            updateChoiceStyles()
-        }
-        authRow.addView(authApiKeyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        authRow.addView(authChatGptBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        acctCard.addView(authRow)
-        acctCard.addView(spacer(8))
-
-        acctDetailText = TextView(this).apply {
-            text = "复用核心 OAuth PKCE + 本地回调（127.0.0.1）+ RS256 校验，令牌加密存入 Keystore。"
-            setTextColor(COLOR_TEXT_MUTED)
+        // ===== Section 1: Main Model Picker (same presets as Mac c137339) =====
+        val modelCard = card()
+        modelCard.addView(sectionTitle("主模型"))
+        modelCard.addView(TextView(this).apply {
+            text = "自由切换网关 / 官方 / 自定义模型，与 Mac 版一致"
+            setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setLineSpacing(dp(2).toFloat(), 1f)
-        }
-        acctCard.addView(acctDetailText)
-        acctCard.addView(spacer(8))
+            setPadding(0, dp(2), 0, dp(10))
+        })
 
-        val acctBtnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        acctLoginBtn = pillBtn("ChatGPT 登录", COLOR_ACCENT_BG, COLOR_ACCENT) { startChatGptLogin(false) }
-        acctSwitchBtn = pillBtn("换号登录", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { startChatGptLogin(true) }
-        acctBtnRow1.addView(acctLoginBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) })
-        acctBtnRow1.addView(acctSwitchBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        acctCard.addView(acctBtnRow1)
-        acctCard.addView(spacer(6))
+        for (preset in ModelPresets.MODELS) {
+            val rowCard = buildRadioCard(
+                title = preset.label,
+                subtitle = preset.subtitle,
+                onClick = { selectModelPreset(preset.id) },
+                onCreated = { cardView, dotView, badgeView ->
+                    modelCardMap[preset.id] = cardView
+                    modelRadioMap[preset.id] = dotView
+                    modelBadgeMap[preset.id] = badgeView
+                },
+            )
+            modelCard.addView(rowCard)
+            modelCard.addView(spacer(7))
+        }
 
-        val acctBtnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        acctCancelBtn = pillBtn("取消登录", COLOR_WARN_BG, COLOR_WARN) { cancelChatGptLogin() }.apply {
-            visibility = View.GONE
-        }
-        acctCopyUrlBtn = pillBtn("复制登录链接", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { copyLastAuthUrl() }.apply {
-            visibility = View.GONE
-        }
-        acctLogoutBtn = pillBtn("退出登录", COLOR_FAIL_BG, COLOR_FAIL) { logoutChatGpt() }.apply {
-            visibility = View.GONE
-        }
-        acctUsageBtn = pillBtn("订阅用量 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(URL_CHATGPT_USAGE) }
-        acctBtnRow2.addView(acctCancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(acctCopyUrlBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(acctLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(acctUsageBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        acctCard.addView(acctBtnRow2)
-        column.addView(acctCard)
-        column.addView(spacer(12))
-
-        // Card 2: Main model provider
-        val providerCard = card()
-        providerCard.addView(sectionTitle("主模型（小马网关，可改）"))
-        providerCard.addView(spacer(8))
+        // Editable gateway URL (shown for Xiaoma & Custom)
+        modelUrlBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         providerUrlInput = labeledInput(
-            providerCard,
-            "Provider 地址",
-            "例如 https://your-gateway.example/v1（留空待填）",
+            modelUrlBox,
+            "网关 / 接口地址 (URL)",
+            "例如 ${ModelPresets.XIAOMA_DEFAULT_HINT}（Mac 小马局域网/Tailnet 地址）",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
+        modelCard.addView(modelUrlBox)
+
+        // Custom model name (shown only for Custom)
+        modelCustomBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         providerModelInput = labeledInput(
-            providerCard,
-            "主模型名称",
-            "gpt-6.1-terra",
+            modelCustomBox,
+            "自定义模型名",
+            "例如 gpt-6.1-terra / deepseek-flash",
             InputType.TYPE_CLASS_TEXT,
         )
+        modelCard.addView(modelCustomBox)
+
         val (pKeyEdit, pKeyHintView) = secretInputWithClear(
-            providerCard,
-            "主模型 API Key（Android Keystore 加密存储）",
-            "输入新 Key 覆盖，留空保持原值",
+            modelCard,
+            "主模型 API Key（Keystore 加密）",
+            "输入新 Key 覆盖，留空保留原值",
             isVisible = { showProviderKey },
             onToggle = {
                 showProviderKey = !showProviderKey
@@ -267,49 +268,84 @@ class SettingsActivity : Activity() {
         )
         providerKeyInput = pKeyEdit
         providerKeyHint = pKeyHintView
-
-        providerCard.addView(spacer(8))
-        twiceSwitch = switchRow(
-            providerCard,
-            "双发竞速 (twice)",
-            "带截图请求同时发两次，取先返回的结果（花费约 2 倍，适合慢节点/DeepSeek）",
-            false,
-        )
-        column.addView(providerCard)
+        column.addView(modelCard)
         column.addView(spacer(12))
 
-        // Card 3: Voice endpoints
+        // ===== Section 2: Voice Pipeline Picker (same presets as Mac c137339) =====
         val voiceCard = card()
-        voiceCard.addView(sectionTitle("语音链路（默认走官方 OpenAI）"))
-        voiceCard.addView(spacer(8))
+        voiceCard.addView(sectionTitle("语音链路"))
+        voiceCard.addView(TextView(this).apply {
+            text = "独立配置实时语音 / 转写通道，防误发网关 Key 到官方"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(2), 0, dp(10))
+        })
+
+        for (preset in ModelPresets.VOICES) {
+            val rowCard = buildRadioCard(
+                title = preset.label,
+                subtitle = preset.subtitle,
+                onClick = { selectVoicePreset(preset.id) },
+                onCreated = { cardView, dotView, badgeView ->
+                    voiceCardMap[preset.id] = cardView
+                    voiceRadioMap[preset.id] = dotView
+                    voiceBadgeMap[preset.id] = badgeView
+                },
+            )
+            voiceCard.addView(rowCard)
+            voiceCard.addView(spacer(7))
+        }
+
+        voiceNoticeText = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(COLOR_WARN)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(COLOR_WARN_BG)
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        voiceCard.addView(voiceNoticeText)
+
+        voiceCustomBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         liveUrlInput = labeledInput(
-            voiceCard,
-            "实时语音 Live 地址 (live_url)",
-            "https://api.openai.com/v1",
+            voiceCustomBox,
+            "实时语音地址 (live_url)",
+            ModelPresets.OPENAI_URL,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
         liveModelInput = labeledInput(
-            voiceCard,
-            "实时语音模型（留空则走 Gate + 转写）",
+            voiceCustomBox,
+            "实时语音模型（留空走按住转写）",
             "gpt-live-1.2",
             InputType.TYPE_CLASS_TEXT,
         )
         transcribeUrlInput = labeledInput(
-            voiceCard,
-            "整段转写地址 (transcribe_url)",
-            "https://api.openai.com/v1",
+            voiceCustomBox,
+            "转写地址 (transcribe_url)",
+            ModelPresets.OPENAI_URL,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
         transcribeModelInput = labeledInput(
-            voiceCard,
+            voiceCustomBox,
             "转写模型",
             "gpt-transcribe",
             InputType.TYPE_CLASS_TEXT,
         )
+        voiceCard.addView(voiceCustomBox)
+
         val (vKeyEdit, vKeyHintView) = secretInputWithClear(
             voiceCard,
-            "语音官方 API Key（独立于网关 Key，防误发）",
-            "输入新 Key 覆盖，留空保持原值",
+            "语音 API Key（Keystore 加密，可选；同源小马自动复用）",
+            "输入新 Key 覆盖，留空保留原值",
             isVisible = { showVoiceKey },
             onToggle = {
                 showVoiceKey = !showVoiceKey
@@ -322,18 +358,18 @@ class SettingsActivity : Activity() {
         column.addView(voiceCard)
         column.addView(spacer(12))
 
-        // Card 4: Audio & Proxy
+        // ===== Section 3: Audio & Preferences =====
         val audioCard = card()
-        audioCard.addView(sectionTitle("音频采集与网络代理"))
+        audioCard.addView(sectionTitle("音频与偏好"))
         audioCard.addView(spacer(8))
 
-        audioCard.addView(fieldLabel("AudioRecord 采样率（核心自动重采样至 24kHz）"))
+        audioCard.addView(fieldLabel("采样率"))
         val rateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        rate16kBtn = choiceBtn("16000 Hz（省流量）") {
+        rate16kBtn = choiceBtn("16 kHz（省流量）") {
             selectedRate = 16000
             updateChoiceStyles()
         }
-        rate48kBtn = choiceBtn("48000 Hz（高保真）") {
+        rate48kBtn = choiceBtn("48 kHz（高保真）") {
             selectedRate = 48000
             updateChoiceStyles()
         }
@@ -357,100 +393,189 @@ class SettingsActivity : Activity() {
         audioCard.addView(modeRow)
         audioCard.addView(spacer(10))
 
+        twiceSwitch = switchRow(
+            audioCard,
+            "双发竞速 (twice)",
+            "同时发两次取先返回（花费约 2 倍）",
+            false,
+        )
+        audioCard.addView(spacer(10))
+
         proxyInput = labeledInput(
             audioCard,
-            "HTTP 代理地址（留空直连，或填 none 强制直连）",
+            "HTTP 代理（留空直连，或填 none 强制直连）",
             "例如 http://127.0.0.1:7890",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
         column.addView(audioCard)
-        column.addView(spacer(12))
+        column.addView(spacer(14))
 
-        // Card 5: Quota & Budget
-        val quotaCard = card()
-        val quotaHeader = LinearLayout(this).apply {
+        // Primary Save Action
+        val saveBtn = pillBtn("保存并应用", COLOR_ACCENT, Color.parseColor("#0B0F14")) { saveSettings() }.apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        }
+        column.addView(saveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        column.addView(spacer(8))
+
+        val subRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        subRow.addView(
+            pillBtn("恢复默认", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { resetDefaults() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        )
+        subRow.addView(
+            pillBtn("清空全部 Key", COLOR_FAIL_BG, COLOR_FAIL) { clearAllKeys() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        column.addView(subRow)
+        column.addView(spacer(14))
+
+        // ===== Shortcut Row: Permission Guide =====
+        val permShortcut = card().apply {
+            setOnClickListener { startActivity(Intent(this@SettingsActivity, PermissionGuideActivity::class.java)) }
+        }
+        val permRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        quotaHeader.addView(sectionTitle("额度与预算").apply {
+        permRow.addView(TextView(this).apply {
+            text = "权限与后台保活引导"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        quotaSourcePill = statusPill("未连接账号", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
-        quotaHeader.addView(quotaSourcePill)
-        quotaCard.addView(quotaHeader)
-        quotaCard.addView(spacer(8))
-
-        val balBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(COLOR_INPUT_BG)
-                setStroke(dp(1), COLOR_BORDER)
-                cornerRadius = dp(10).toFloat()
-            }
-        }
-        balBox.addView(TextView(this).apply {
-            text = "官方真实余额（含赠送额度）"
-            setTextColor(COLOR_TEXT_MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        permRow.addView(TextView(this).apply {
+            text = "前往 →"
+            setTextColor(COLOR_ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         })
+        permShortcut.addView(permRow)
+        column.addView(permShortcut)
+        column.addView(spacer(10))
+
+        // ===== Collapsible Advanced 1: ChatGPT OAuth Account =====
+        val (acctCard, aBody, aArrow) = collapsibleCard("账号与认证（ChatGPT 订阅）", false)
+        acctBody = aBody
+        acctToggleArrow = aArrow
+        val acctTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        acctTop.addView(fieldLabel("认证方式").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        acctStatusPill = statusPill("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        acctTop.addView(acctStatusPill)
+        acctBody.addView(acctTop)
+        acctBody.addView(spacer(6))
+
+        val authRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        authApiKeyBtn = choiceBtn("API Key") {
+            selectedAuthMode = "api_key"
+            updateChoiceStyles()
+            updateSummaryPill()
+        }
+        authChatGptBtn = choiceBtn("ChatGPT 订阅") {
+            selectedAuthMode = "chatgpt"
+            updateChoiceStyles()
+            updateSummaryPill()
+        }
+        authRow.addView(authApiKeyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        authRow.addView(authChatGptBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        acctBody.addView(authRow)
+        acctBody.addView(spacer(8))
+
+        acctDetailText = TextView(this).apply {
+            text = "OAuth PKCE + 本地回调 + RS256 校验，令牌加密存入 Keystore。"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        acctBody.addView(acctDetailText)
+        acctBody.addView(spacer(8))
+
+        val acctBtnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        acctBtnRow1.addView(
+            pillBtn("ChatGPT 登录", COLOR_ACCENT_BG, COLOR_ACCENT) { startChatGptLogin(false) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) },
+        )
+        acctBtnRow1.addView(
+            pillBtn("换号登录", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { startChatGptLogin(true) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        acctBody.addView(acctBtnRow1)
+        acctBody.addView(spacer(6))
+
+        val acctBtnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        acctCancelBtn = pillBtn("取消", COLOR_WARN_BG, COLOR_WARN) { cancelChatGptLogin() }.apply { visibility = View.GONE }
+        acctCopyUrlBtn = pillBtn("复制链接", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { copyLastAuthUrl() }.apply { visibility = View.GONE }
+        acctLogoutBtn = pillBtn("退出", COLOR_FAIL_BG, COLOR_FAIL) { logoutChatGpt() }.apply { visibility = View.GONE }
+        val usageBtn = pillBtn("用量 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(URL_CHATGPT_USAGE) }
+        acctBtnRow2.addView(acctCancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        acctBtnRow2.addView(acctCopyUrlBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        acctBtnRow2.addView(acctLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        acctBtnRow2.addView(usageBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        acctBody.addView(acctBtnRow2)
+        column.addView(acctCard)
+        column.addView(spacer(10))
+
+        // ===== Collapsible Advanced 2: Quota & Budget =====
+        val (quotaCard, qBody, qArrow) = collapsibleCard("额度与预算", false)
+        quotaBody = qBody
+        quotaToggleArrow = qArrow
+        val qHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        qHeader.addView(fieldLabel("官方真实余额").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        quotaSourcePill = statusPill("未连接", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        qHeader.addView(quotaSourcePill)
+        quotaBody.addView(qHeader)
         quotaRealBalText = TextView(this).apply {
-            text = "读取中..."
+            text = "读取中…"
             setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setPadding(0, dp(2), 0, dp(2))
         }
-        balBox.addView(quotaRealBalText)
+        quotaBody.addView(quotaRealBalText)
         quotaReasonText = TextView(this).apply {
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setLineSpacing(dp(2).toFloat(), 1f)
         }
-        balBox.addView(quotaReasonText)
-        quotaCard.addView(balBox)
-        quotaCard.addView(spacer(8))
-
+        quotaBody.addView(quotaReasonText)
+        quotaBody.addView(spacer(6))
         quotaBreakdownText = TextView(this).apply {
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
-            setLineSpacing(dp(3).toFloat(), 1f)
         }
-        quotaCard.addView(quotaBreakdownText)
-        quotaCard.addView(spacer(6))
-
+        quotaBody.addView(quotaBreakdownText)
         quotaNoticeText = TextView(this).apply {
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(4), 0, dp(8))
         }
-        quotaCard.addView(quotaNoticeText)
-        quotaCard.addView(spacer(8))
+        quotaBody.addView(quotaNoticeText)
 
-        val quotaBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        quotaRefreshBtn = pillBtn("立即刷新额度", COLOR_ACCENT_BG, COLOR_ACCENT) { triggerQuotaRefresh() }
-        quotaBillingBtn = pillBtn("官方账单 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(currentBillingUrl) }
-        quotaBtnRow.addView(quotaRefreshBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) })
-        quotaBtnRow.addView(quotaBillingBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        quotaCard.addView(quotaBtnRow)
-        quotaCard.addView(spacer(12))
+        val qBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        quotaRefreshBtn = pillBtn("立即刷新", COLOR_ACCENT_BG, COLOR_ACCENT) { triggerQuotaRefresh() }
+        val qBillBtn = pillBtn("官方账单 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(currentBillingUrl) }
+        qBtnRow.addView(quotaRefreshBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        qBtnRow.addView(qBillBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        quotaBody.addView(qBtnRow)
+        quotaBody.addView(spacer(10))
 
-        budgetTotalInput = labeledInput(
-            quotaCard,
-            "总预算金额 (USD，0=未设置；用于估算剩余)",
-            "例如 20.00",
-            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
-        )
-
-        quotaCard.addView(fieldLabel("预算统计起始日期 (YYYY-MM-DD，留空为全部/当月)"))
+        budgetTotalInput = labeledInput(quotaBody, "总预算 (USD，0=不限)", "例如 20.00", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        quotaBody.addView(fieldLabel("起始日期 (YYYY-MM-DD)"))
         val sinceRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         budgetSinceInput = EditText(this).apply {
             hint = "留空或 2026-12-29"
-            inputType = InputType.TYPE_CLASS_TEXT
             isSingleLine = true
             setTextColor(COLOR_TEXT_PRIMARY)
             setHintTextColor(COLOR_TEXT_DIM)
@@ -463,63 +588,52 @@ class SettingsActivity : Activity() {
                 cornerRadius = dp(8).toFloat()
             }
         }
-        val todayBtn = pillBtn("今日起", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
-            budgetSinceInput.setText(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
-        }
         sinceRow.addView(budgetSinceInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        sinceRow.addView(todayBtn)
-        quotaCard.addView(sinceRow)
-        quotaCard.addView(spacer(10))
-
-        budgetRefreshInput = labeledInput(
-            quotaCard,
-            "自动刷新间隔 (秒，0=关闭，范围 30~3600)",
-            "300",
-            InputType.TYPE_CLASS_NUMBER,
-        )
-        showOnBallSwitch = switchRow(
-            quotaCard,
-            "悬浮球显示额度摘要",
-            "展开悬浮球面板时同步展示预算估算/真实余额",
-            true,
-        )
-        quotaCard.addView(spacer(8))
-
+        sinceRow.addView(pillBtn("今日起", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            budgetSinceInput.setText(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
+        })
+        quotaBody.addView(sinceRow)
+        quotaBody.addView(spacer(10))
+        budgetRefreshInput = labeledInput(quotaBody, "自动刷新间隔 (秒，0=关闭)", "300", InputType.TYPE_CLASS_NUMBER)
+        showOnBallSwitch = switchRow(quotaBody, "悬浮球显示额度", "展开悬浮球面板时展示", true)
+        quotaBody.addView(spacer(8))
         val (aKeyEdit, aKeyHintView) = secretInputWithClear(
-            quotaCard,
-            "OpenAI Admin Key（选填，sk-admin-... 用于同步官方 Costs）",
-            "输入新 Admin Key 覆盖，留空保持原值",
+            quotaBody,
+            "OpenAI Admin Key（选填，同步官方 Costs）",
+            "sk-admin-...",
             isVisible = { showAdminKey },
             onToggle = {
                 showAdminKey = !showAdminKey
                 applyPasswordToggle(adminKeyInput, showAdminKey)
             },
-            onClear = { clearSingleKey("admin_key", "OpenAI Admin Key") },
+            onClear = { clearSingleKey("admin_key", "Admin Key") },
         )
         adminKeyInput = aKeyEdit
         adminKeyHint = aKeyHintView
-
         column.addView(quotaCard)
-        column.addView(spacer(16))
-
-        // Action buttons
-        val saveBtn = pillBtn("保存设置", COLOR_ACCENT, Color.parseColor("#0B0F14")) { saveSettings() }.apply {
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        }
-        column.addView(saveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(spacer(10))
 
-        val subRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        subRow.addView(
-            pillBtn("恢复默认地址", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { resetDefaults() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+        // ===== Collapsible Advanced 3: Rust Core Diagnostics =====
+        val (diagCard, dBody, dArrow) = collapsibleCard(
+            title = "核心自检与版本诊断",
+            initiallyOpen = false,
+            onExpand = { renderDiagnostics() },
         )
-        subRow.addView(
-            pillBtn("清空全部 Key", COLOR_FAIL_BG, COLOR_FAIL) { clearAllKeys() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        column.addView(subRow)
+        diagBody = dBody
+        diagToggleArrow = dArrow
+        diagContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        diagBody.addView(diagContent)
+        column.addView(diagCard)
+        column.addView(spacer(10))
+
+        storageHint = TextView(this).apply {
+            text = "Keystore AES-256-GCM 加密存储 · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(6), dp(4), dp(4))
+        }
+        column.addView(storageHint)
 
         loadSettings()
     }
@@ -544,7 +658,6 @@ class SettingsActivity : Activity() {
     private fun loadSettings() {
         if (!SayHandCore.isLoaded) {
             showStatus("Rust 核心未加载，无法读取设置", isError = true)
-            updateStorageBanner("core_not_loaded", false, "Rust 核心未加载", true)
             return
         }
         try {
@@ -559,14 +672,27 @@ class SettingsActivity : Activity() {
     }
 
     private fun applyLoadedSettings(obj: JSONObject) {
-        providerUrlInput.setText(obj.optString("provider_url", ""))
-        providerModelInput.setText(obj.optString("provider_model", "gpt-6.1-terra"))
+        val pUrl = obj.optString("provider_url", "")
+        val pModel = obj.optString("provider_model", "gpt-6.1-terra")
+        val lUrl = obj.optString("live_url", ModelPresets.OPENAI_URL)
+        val lModel = obj.optString("live_model", "gpt-live-1.2")
+        val tUrl = obj.optString("transcribe_url", ModelPresets.OPENAI_URL)
+        val tModel = obj.optString("transcribe_model", "gpt-transcribe")
+
+        if (pUrl.isNotBlank() && !ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(pUrl, ModelPresets.DEEPSEEK_URL)) {
+            savedXiaomaUrl = pUrl
+        }
+        providerUrlInput.setText(pUrl)
+        providerModelInput.setText(pModel)
+        liveUrlInput.setText(lUrl)
+        liveModelInput.setText(lModel)
+        transcribeUrlInput.setText(tUrl)
+        transcribeModelInput.setText(tModel)
+
+        selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel)
+        selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
         selectedAuthMode = if (obj.optString("auth_mode", "api_key") == "chatgpt") "chatgpt" else "api_key"
         twiceSwitch.isChecked = obj.optBoolean("twice", false)
-        liveUrlInput.setText(obj.optString("live_url", "https://api.openai.com/v1"))
-        liveModelInput.setText(obj.optString("live_model", "gpt-live-1.2"))
-        transcribeUrlInput.setText(obj.optString("transcribe_url", "https://api.openai.com/v1"))
-        transcribeModelInput.setText(obj.optString("transcribe_model", "gpt-transcribe"))
         proxyInput.setText(obj.optString("proxy", ""))
         selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
         selectedMode = if (obj.optString("voice_mode", "ptt") == "open_mic") "open_mic" else "ptt"
@@ -577,52 +703,161 @@ class SettingsActivity : Activity() {
         budgetRefreshInput.setText(obj.optLong("budget_refresh_s", 300L).toString())
         showOnBallSwitch.isChecked = obj.optBoolean("show_on_ball", true)
 
-        updateKeyHint(providerKeyHint, obj.optBoolean("has_provider_key", false), obj.optString("provider_key_mask", ""))
-        updateKeyHint(voiceKeyHint, obj.optBoolean("has_voice_key", false), obj.optString("voice_key_mask", ""))
-        updateKeyHint(adminKeyHint, obj.optBoolean("has_admin_key", false), obj.optString("admin_key_mask", ""))
+        hasProviderKeyStored = obj.optBoolean("has_provider_key", false)
+        hasVoiceKeyStored = obj.optBoolean("has_voice_key", false)
+        hasAdminKeyStored = obj.optBoolean("has_admin_key", false)
 
-        // Clear password input boxes so raw keys never sit exposed in view state.
+        updateKeyHint(providerKeyHint, hasProviderKeyStored, obj.optString("provider_key_mask", ""))
+        updateKeyHint(voiceKeyHint, hasVoiceKeyStored, obj.optString("voice_key_mask", ""))
+        updateKeyHint(adminKeyHint, hasAdminKeyStored, obj.optString("admin_key_mask", ""))
+
         providerKeyInput.setText("")
         voiceKeyInput.setText("")
         adminKeyInput.setText("")
 
-        updateStorageBanner(
-            obj.optString("storage", "unknown"),
-            obj.optBoolean("migrated_from_a2", false),
-            obj.optString("migration_note", ""),
-            obj.optBoolean("plaintext_keys_on_disk", false),
-        )
-        updateChoiceStyles()
-    }
-
-    private fun updateKeyHint(view: TextView, hasKey: Boolean, mask: String) {
-        if (hasKey) {
-            view.text = "当前状态：已用 Keystore 加密保存（$mask），留空保存将保留原 Key"
-            view.setTextColor(COLOR_ACCENT)
+        val storage = obj.optString("storage", "unknown")
+        val hasPlain = obj.optBoolean("plaintext_keys_on_disk", false)
+        storageHint.text = if (hasPlain || storage.contains("error")) {
+            "存储异常 ($storage) · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         } else {
-            view.text = "当前状态：未保存"
-            view.setTextColor(COLOR_TEXT_DIM)
+            "Keystore AES-256-GCM 加密 · settings.json 无明文 · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         }
+        storageHint.setTextColor(if (hasPlain || storage.contains("error")) COLOR_FAIL else COLOR_TEXT_DIM)
+
+        updatePresetViews()
+        updateChoiceStyles()
+        updateSummaryPill()
     }
 
-    private fun updateStorageBanner(mode: String, migrated: Boolean, note: String, hasPlaintext: Boolean) {
-        when {
-            hasPlaintext || mode.contains("error") || mode == "keystore_not_initialized" -> {
-                storageBanner.text = "存储状态异常（$mode）：${note.ifEmpty { "请检查 Android Keystore 可用性" }}"
-                storageBanner.setTextColor(COLOR_FAIL)
-                (storageBanner.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
+    private fun selectModelPreset(id: String) {
+        // Remember user's custom Xiaoma URL while switching presets
+        val curUrl = providerUrlInput.text.toString().trim()
+        if (curUrl.isNotBlank() && !ModelPresets.sameUrl(curUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(curUrl, ModelPresets.DEEPSEEK_URL)) {
+            savedXiaomaUrl = curUrl
+        }
+        selectedModelPreset = id
+        val preset = ModelPresets.modelById(id)
+        when (id) {
+            "xiaoma_gpt", "xiaoma_ds" -> {
+                providerUrlInput.setText(savedXiaomaUrl)
+                providerModelInput.setText(preset.defaultModel)
             }
-            migrated -> {
-                storageBanner.text = "已迁移至 Android Keystore（AES-256-GCM）：$note"
-                storageBanner.setTextColor(COLOR_ACCENT)
-                (storageBanner.background as? GradientDrawable)?.setColor(COLOR_PASS_BG)
+            "official_gpt", "official_ds" -> {
+                providerUrlInput.setText(preset.fixedUrl.orEmpty())
+                providerModelInput.setText(preset.defaultModel)
             }
-            else -> {
-                storageBanner.text = "安全存储：全部 API Key 与 OAuth 令牌均通过 Android Keystore（AES-256-GCM）加密存储，settings.json 不含明文 Key。"
-                storageBanner.setTextColor(COLOR_ACCENT)
-                (storageBanner.background as? GradientDrawable)?.setColor(COLOR_PASS_BG)
+            "custom" -> {
+                if (providerModelInput.text.toString().trim().isEmpty()) {
+                    providerModelInput.setText("")
+                }
             }
         }
+        // Keep Xiaoma PTT synced with Xiaoma gateway URL automatically
+        if (selectedVoicePreset == "ptt_xiaoma" && (id == "xiaoma_gpt" || id == "xiaoma_ds")) {
+            liveUrlInput.setText(savedXiaomaUrl)
+            transcribeUrlInput.setText(savedXiaomaUrl)
+        }
+        updatePresetViews()
+        updateSummaryPill()
+    }
+
+    private fun selectVoicePreset(id: String) {
+        selectedVoicePreset = id
+        val voice = ModelPresets.voiceById(id)
+        voiceNoticeText.visibility = View.GONE
+        when (id) {
+            "gpt_live" -> {
+                liveUrlInput.setText(ModelPresets.OPENAI_URL)
+                liveModelInput.setText(voice.defaultLiveModel)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText(voice.defaultTranscribeModel)
+            }
+            "deepseek_open" -> {
+                liveUrlInput.setText(ModelPresets.DEEPSEEK_URL)
+                liveModelInput.setText(voice.defaultLiveModel)
+                transcribeUrlInput.setText(ModelPresets.DEEPSEEK_URL)
+                transcribeModelInput.setText(voice.defaultTranscribeModel)
+                selectedMode = "open_mic"
+                if (selectedModelPreset != "official_ds" && selectedModelPreset != "xiaoma_ds") {
+                    voiceNoticeText.text = "提示：DeepSeek 常开建议使用官方 DeepSeek Key，保存时将按官方接口校验。"
+                    voiceNoticeText.visibility = View.VISIBLE
+                }
+            }
+            "ptt_xiaoma" -> {
+                val gwUrl = if (selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds" || selectedModelPreset == "custom") {
+                    providerUrlInput.text.toString().trim().ifEmpty { savedXiaomaUrl }
+                } else {
+                    savedXiaomaUrl
+                }
+                liveUrlInput.setText(gwUrl.ifEmpty { ModelPresets.OPENAI_URL })
+                liveModelInput.setText("")
+                transcribeUrlInput.setText(gwUrl.ifEmpty { ModelPresets.OPENAI_URL })
+                transcribeModelInput.setText(voice.defaultTranscribeModel)
+                selectedMode = "ptt"
+                if (gwUrl.isEmpty()) {
+                    voiceNoticeText.text = "提示：请在上方「网关地址」填写 Mac 小马地址，按键转写将自动复用同源 Key。"
+                    voiceNoticeText.visibility = View.VISIBLE
+                }
+            }
+            "custom_voice" -> {
+                // Keep current editable fields
+            }
+        }
+        updatePresetViews()
+        updateChoiceStyles()
+        updateSummaryPill()
+    }
+
+    private fun updatePresetViews() {
+        for (preset in ModelPresets.MODELS) {
+            val active = preset.id == selectedModelPreset
+            styleRadioCard(modelCardMap[preset.id], modelRadioMap[preset.id], active)
+            val badge = modelBadgeMap[preset.id] ?: continue
+            val (bText, bBg, bFg) = when {
+                preset.id == "custom" -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
+                active && hasProviderKeyStored -> Triple("已存 Key", COLOR_PASS_BG, COLOR_ACCENT)
+                active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                else -> Triple("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+            }
+            badge.text = bText
+            badge.setTextColor(bFg)
+            (badge.background as? GradientDrawable)?.setColor(bBg)
+        }
+        modelUrlBox.visibility = when (selectedModelPreset) {
+            "xiaoma_gpt", "xiaoma_ds", "custom" -> View.VISIBLE
+            else -> View.GONE
+        }
+        modelCustomBox.visibility = if (selectedModelPreset == "custom") View.VISIBLE else View.GONE
+
+        for (preset in ModelPresets.VOICES) {
+            val active = preset.id == selectedVoicePreset
+            styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
+            val badge = voiceBadgeMap[preset.id] ?: continue
+            val hasEffectiveKey = when (preset.id) {
+                "ptt_xiaoma" -> hasVoiceKeyStored || hasProviderKeyStored
+                else -> hasVoiceKeyStored
+            }
+            val (bText, bBg, bFg) = when {
+                preset.id == "custom_voice" -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
+                active && hasEffectiveKey -> Triple(if (preset.id == "ptt_xiaoma" && !hasVoiceKeyStored) "复用 Key" else "已存 Key", COLOR_PASS_BG, COLOR_ACCENT)
+                active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                else -> Triple("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+            }
+            badge.text = bText
+            badge.setTextColor(bFg)
+            (badge.background as? GradientDrawable)?.setColor(bBg)
+        }
+        voiceCustomBox.visibility = if (selectedVoicePreset == "custom_voice") View.VISIBLE else View.GONE
+    }
+
+    private fun updateSummaryPill() {
+        val mLabel = if (selectedAuthMode == "chatgpt") {
+            "ChatGPT 订阅"
+        } else {
+            ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
+        }
+        val vLabel = ModelPresets.voiceShortLabel(selectedVoicePreset)
+        summaryPill.text = "当前：$mLabel · $vLabel"
     }
 
     private fun saveSettings() {
@@ -631,36 +866,64 @@ class SettingsActivity : Activity() {
             return
         }
         val totalStr = budgetTotalInput.text.toString().trim()
-        val totalVal = if (totalStr.isEmpty()) {
-            0.0
-        } else {
+        val totalVal = if (totalStr.isEmpty()) 0.0 else {
             val parsed = totalStr.toDoubleOrNull()
             if (parsed == null || !parsed.isFinite() || parsed < 0.0) {
-                showStatus("总预算金额无效，请输入非负数字（例如 20.00）或留空", isError = true)
+                showStatus("总预算金额无效，请输入非负数字或留空", isError = true)
                 return
             }
             parsed
         }
         val refreshStr = budgetRefreshInput.text.toString().trim()
-        val refreshVal = if (refreshStr.isEmpty()) {
-            300L
-        } else {
+        val refreshVal = if (refreshStr.isEmpty()) 300L else {
             val parsed = refreshStr.toLongOrNull()
             if (parsed == null || (parsed != 0L && parsed !in 30L..3600L)) {
-                showStatus("自动刷新间隔无效，请输入 0（关闭）或 30~3600 之间的整数秒", isError = true)
+                showStatus("自动刷新间隔须为 0 或 30~3600 秒", isError = true)
                 return
             }
             parsed
         }
+
+        // Sync Xiaoma PTT endpoints with the entered provider_url on save
+        val resolvedProviderUrl = when (selectedModelPreset) {
+            "official_gpt" -> ModelPresets.OPENAI_URL
+            "official_ds" -> ModelPresets.DEEPSEEK_URL
+            else -> providerUrlInput.text.toString().trim()
+        }
+        val resolvedProviderModel = when (selectedModelPreset) {
+            "custom" -> providerModelInput.text.toString().trim()
+            else -> ModelPresets.modelById(selectedModelPreset).defaultModel
+        }
+        val resolvedLiveUrl = when (selectedVoicePreset) {
+            "gpt_live" -> ModelPresets.OPENAI_URL
+            "deepseek_open" -> ModelPresets.DEEPSEEK_URL
+            "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
+            else -> liveUrlInput.text.toString().trim()
+        }
+        val resolvedTranscribeUrl = when (selectedVoicePreset) {
+            "gpt_live" -> ModelPresets.OPENAI_URL
+            "deepseek_open" -> ModelPresets.DEEPSEEK_URL
+            "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
+            else -> transcribeUrlInput.text.toString().trim()
+        }
+        val resolvedLiveModel = when (selectedVoicePreset) {
+            "custom_voice" -> liveModelInput.text.toString().trim()
+            else -> ModelPresets.voiceById(selectedVoicePreset).defaultLiveModel
+        }
+        val resolvedTranscribeModel = when (selectedVoicePreset) {
+            "custom_voice" -> transcribeModelInput.text.toString().trim()
+            else -> ModelPresets.voiceById(selectedVoicePreset).defaultTranscribeModel
+        }
+
         val payload = JSONObject().apply {
-            put("provider_url", providerUrlInput.text.toString().trim())
-            put("provider_model", providerModelInput.text.toString().trim())
+            put("provider_url", resolvedProviderUrl)
+            put("provider_model", resolvedProviderModel)
             put("auth_mode", selectedAuthMode)
             put("twice", twiceSwitch.isChecked)
-            put("live_url", liveUrlInput.text.toString().trim())
-            put("live_model", liveModelInput.text.toString().trim())
-            put("transcribe_url", transcribeUrlInput.text.toString().trim())
-            put("transcribe_model", transcribeModelInput.text.toString().trim())
+            put("live_url", resolvedLiveUrl)
+            put("live_model", resolvedLiveModel)
+            put("transcribe_url", resolvedTranscribeUrl)
+            put("transcribe_model", resolvedTranscribeModel)
             put("sample_rate", selectedRate)
             put("voice_mode", selectedMode)
             put("proxy", proxyInput.text.toString().trim())
@@ -669,7 +932,6 @@ class SettingsActivity : Activity() {
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
 
-            // Only include key fields when user typed a new value (blank preserves stored secret).
             val pKey = providerKeyInput.text.toString().trim()
             if (pKey.isNotEmpty()) put("provider_key", pKey)
             val vKey = voiceKeyInput.text.toString().trim()
@@ -681,11 +943,9 @@ class SettingsActivity : Activity() {
             val res = JSONObject(SayHandCore.nativeSaveSettings(payload.toString()))
             if (res.optBoolean("ok", false)) {
                 val updated = res.optJSONObject("settings")
-                if (updated != null) {
-                    applyLoadedSettings(updated)
-                }
+                if (updated != null) applyLoadedSettings(updated)
                 refreshQuotaViews()
-                showStatus("已保存设置（Keystore 加密，twice=${if (twiceSwitch.isChecked) "开" else "关"}，采样率 ${selectedRate}Hz）", isError = false)
+                showStatus("已保存并应用（Keystore 加密）", isError = false)
             } else {
                 showStatus("保存失败：${res.optString("error", "未知错误")}", isError = true)
             }
@@ -694,15 +954,79 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun startChatGptLogin(fresh: Boolean) {
+    private fun renderDiagnostics() {
+        diagContent.removeAllViews()
         if (!SayHandCore.isLoaded) {
-            showStatus("Rust 核心未加载，无法启动登录", isError = true)
+            diagContent.addView(TextView(this).apply {
+                text = "libsayhand.so 未加载：${SayHandCore.loadError?.message}"
+                setTextColor(COLOR_FAIL)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+            })
             return
         }
         try {
+            val info = JSONObject(SayHandCore.nativeCoreInfo())
+            val check = JSONObject(SayHandCore.nativeSelfCheck())
+            val summary = check.optJSONObject("summary")
+            diagContent.addView(TextView(this).apply {
+                text = "App v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · Rust v${info.optString("core_version")}\n" +
+                    "${info.optString("target_os")} / ${info.optString("target_arch")} · ${info.optString("tls_backend")}\n" +
+                    "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+                setTextColor(COLOR_TEXT_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setPadding(0, 0, 0, dp(8))
+            })
+            if (summary != null) {
+                diagContent.addView(TextView(this).apply {
+                    text = "自检汇总：PASS ${summary.optInt("pass")} · WAIT ${summary.optInt("pending")} · STUB ${summary.optInt("stub")} · FAIL ${summary.optInt("fail")}"
+                    setTextColor(if (check.optBoolean("ok", false)) COLOR_ACCENT else COLOR_FAIL)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
+            val checks: JSONArray? = check.optJSONArray("checks")
+            if (checks != null) {
+                for (i in 0 until checks.length()) {
+                    val item = checks.getJSONObject(i)
+                    val st = item.optString("status")
+                    val c = when (st) {
+                        "pass" -> COLOR_ACCENT
+                        "pending" -> COLOR_PENDING
+                        "stub" -> COLOR_WARN
+                        else -> COLOR_FAIL
+                    }
+                    diagContent.addView(TextView(this).apply {
+                        text = "[${st.uppercase(Locale.US)}] ${item.optString("label")} — ${item.optString("detail")}"
+                        setTextColor(c)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.MONOSPACE
+                        setPadding(0, dp(3), 0, dp(3))
+                    })
+                }
+            }
+            diagContent.addView(spacer(8))
+            diagContent.addView(pillBtn("重新自检", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                SayHandCore.syncRuntimeState(this)
+                renderDiagnostics()
+            })
+        } catch (t: Throwable) {
+            diagContent.addView(TextView(this).apply {
+                text = "自检异常：${t.javaClass.simpleName}: ${t.message}"
+                setTextColor(COLOR_FAIL)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+        }
+    }
+
+    private fun startChatGptLogin(fresh: Boolean) {
+        if (!SayHandCore.isLoaded) return
+        try {
             val res = JSONObject(SayHandCore.nativeStartChatGptLogin(fresh))
             if (!res.optBoolean("ok", false)) {
-                showStatus("启动 ChatGPT 登录失败：${res.optString("error", "未知错误")}", isError = true)
+                showStatus("启动 ChatGPT 登录失败：${res.optString("error")}", isError = true)
                 refreshAccountViews()
                 return
             }
@@ -713,11 +1037,7 @@ class SettingsActivity : Activity() {
             uiHandler.postDelayed(pollTicker, 600L)
             if (url.isNotEmpty()) {
                 val opened = openExternalUrl(url)
-                if (opened) {
-                    showStatus("已打开系统浏览器，请在网页完成授权后返回本页（回调 127.0.0.1）", isError = false)
-                } else {
-                    showStatus("未找到系统浏览器，请点击「复制登录链接」手动打开", isError = true)
-                }
+                showStatus(if (opened) "已打开浏览器完成授权" else "请点「复制链接」手动打开", isError = !opened)
             }
         } catch (t: Throwable) {
             showStatus("启动登录异常：${t.message}", isError = true)
@@ -730,9 +1050,9 @@ class SettingsActivity : Activity() {
             SayHandCore.nativeCancelChatGptLogin()
             lastAuthUrl = ""
             refreshAccountViews()
-            showStatus("已取消 ChatGPT 登录", isError = false)
+            showStatus("已取消登录", isError = false)
         } catch (t: Throwable) {
-            showStatus("取消登录异常：${t.message}", isError = true)
+            showStatus("取消异常：${t.message}", isError = true)
         }
     }
 
@@ -740,15 +1060,11 @@ class SettingsActivity : Activity() {
         if (!SayHandCore.isLoaded) return
         try {
             val res = JSONObject(SayHandCore.nativeChatGptLogout())
-            if (res.optBoolean("ok", false)) {
-                showStatus("已退出 ChatGPT 登录并清除本地令牌", isError = false)
-            } else {
-                showStatus("退出登录失败：${res.optString("error")}", isError = true)
-            }
+            showStatus(if (res.optBoolean("ok", false)) "已退出 ChatGPT 登录" else "退出失败：${res.optString("error")}", isError = !res.optBoolean("ok", false))
             refreshAccountViews()
             refreshQuotaViews()
         } catch (t: Throwable) {
-            showStatus("退出登录异常：${t.message}", isError = true)
+            showStatus("退出异常：${t.message}", isError = true)
         }
     }
 
@@ -756,7 +1072,7 @@ class SettingsActivity : Activity() {
         if (lastAuthUrl.isEmpty()) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("SayHand ChatGPT Login", lastAuthUrl))
-        showStatus("已复制登录链接到剪贴板", isError = false)
+        showStatus("已复制登录链接", isError = false)
     }
 
     private fun refreshAccountViews(): Boolean {
@@ -775,40 +1091,30 @@ class SettingsActivity : Activity() {
                 "waiting_browser" -> Triple("等待授权", COLOR_WARN_BG, COLOR_WARN)
                 "signed_in" -> Triple("已登录", COLOR_PASS_BG, COLOR_ACCENT)
                 "error" -> Triple("异常", COLOR_FAIL_BG, COLOR_FAIL)
-                "cancelled" -> Triple("已取消", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
                 else -> Triple("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
             }
             acctStatusPill.text = pillText
             acctStatusPill.setTextColor(fg)
             (acctStatusPill.background as? GradientDrawable)?.setColor(bg)
-
             acctDetailText.text = when (state) {
-                "waiting_browser" -> "已在浏览器发起 OAuth PKCE 登录，等待本地回调 http://127.0.0.1/auth/callback ..."
-                "signed_in" -> "当前账号：${if (email.isEmpty()) "ChatGPT" else email} · 令牌剩余 ${expiresIn / 60} 分钟（到期自动续期）"
-                "error" -> "登录异常：$err"
-                else -> "复用核心 OAuth PKCE + 本地回调（127.0.0.1）+ RS256 校验，令牌加密存入 Keystore。"
+                "waiting_browser" -> "等待浏览器回调 http://127.0.0.1/auth/callback ..."
+                "signed_in" -> "账号：${email.ifEmpty { "ChatGPT" }} · 剩余 ${expiresIn / 60} 分钟"
+                "error" -> "异常：$err"
+                else -> "OAuth PKCE + 本地回调 + RS256 校验，令牌加密存入 Keystore。"
             }
             acctCancelBtn.visibility = if (state == "waiting_browser") View.VISIBLE else View.GONE
             acctCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
             acctLogoutBtn.visibility = if (signedIn) View.VISIBLE else View.GONE
             state == "waiting_browser"
-        } catch (t: Throwable) {
-            acctStatusPill.text = "读取异常"
-            acctStatusPill.setTextColor(COLOR_FAIL)
-            (acctStatusPill.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
-            acctDetailText.text = "读取账号状态失败：${t.javaClass.simpleName}: ${t.message}"
+        } catch (_: Throwable) {
             false
         }
     }
 
     private fun triggerQuotaRefresh() {
-        if (!SayHandCore.isLoaded) {
-            showStatus("Rust 核心未加载，无法刷新额度", isError = true)
-            return
-        }
+        if (!SayHandCore.isLoaded) return
         try {
             SayHandCore.nativeRefreshQuota()
-            showStatus("已发起额度刷新...", isError = false)
             refreshQuotaViews()
             uiHandler.removeCallbacks(pollTicker)
             uiHandler.postDelayed(pollTicker, 350L)
@@ -822,22 +1128,19 @@ class SettingsActivity : Activity() {
         return try {
             val q = JSONObject(SayHandCore.nativeQuotaStatus())
             val provider = q.optString("provider", "none")
-            val sourceLabel = q.optString("source_label", "未连接账号")
+            val sourceLabel = q.optString("source_label", "未连接")
             val realAvail = q.optBoolean("real_balance_available", false)
             val realText = q.optString("real_balance_text", "无法获取")
             val realReason = if (q.isNull("real_balance_reason")) "" else q.optString("real_balance_reason", "")
             val refreshing = q.optBoolean("refreshing", false)
             val hasTotal = !q.isNull("total")
             val total = q.optDouble("total", 0.0)
-            val hasOfficial = !q.isNull("official_used")
-            val officialUsed = q.optDouble("official_used", 0.0)
             val localUsed = q.optDouble("local_used", 0.0)
             val todayUsed = q.optDouble("today_used", 0.0)
             val overBudget = q.optBoolean("over_budget", false)
             val overAmount = q.optDouble("over_amount", 0.0)
             val hasRem = !q.isNull("remaining")
             val remaining = q.optDouble("remaining", 0.0)
-            val updatedAt = if (q.isNull("updated_at")) "" else q.optString("updated_at", "")
             val notice = if (q.isNull("notice")) "" else q.optString("notice", "")
             val lastErr = if (q.isNull("last_error")) "" else q.optString("last_error", "")
 
@@ -846,47 +1149,22 @@ class SettingsActivity : Activity() {
                 "chatgpt_plan" -> URL_CHATGPT_USAGE
                 else -> URL_OPENAI_BILLING
             }
-
-            quotaSourcePill.text = if (refreshing) "刷新中..." else sourceLabel
-            val (sbg, sfg) = when {
-                overBudget -> COLOR_FAIL_BG to COLOR_FAIL
-                realAvail -> COLOR_PASS_BG to COLOR_ACCENT
-                provider == "chatgpt_plan" -> COLOR_PENDING_BG to COLOR_PENDING
-                else -> COLOR_CHIP_BG to COLOR_TEXT_MUTED
-            }
-            quotaSourcePill.setTextColor(sfg)
-            (quotaSourcePill.background as? GradientDrawable)?.setColor(sbg)
-
+            quotaSourcePill.text = if (refreshing) "刷新中…" else sourceLabel
             quotaRealBalText.text = realText
             quotaRealBalText.setTextColor(if (realAvail) COLOR_ACCENT else if (provider == "none") COLOR_TEXT_MUTED else COLOR_WARN)
-            quotaReasonText.text = if (lastErr.isNotEmpty()) "$realReason\n最近网络错误：$lastErr" else realReason
-
+            quotaReasonText.text = if (lastErr.isNotEmpty()) "$realReason\n$lastErr" else realReason
             val lines = mutableListOf<String>()
             if (hasTotal) lines.add("总预算：$${String.format(Locale.US, "%.2f", total)}")
-            if (hasOfficial) lines.add("官方已用 (Costs，延迟)：$${String.format(Locale.US, "%.2f", officialUsed)}")
             lines.add("本地已用：$${String.format(Locale.US, "%.4f", localUsed)}（今日 $${String.format(Locale.US, "%.4f", todayUsed)}）")
             if (hasTotal && !realAvail) {
-                if (overBudget) {
-                    lines.add("剩余（预算估算）：超支 $${String.format(Locale.US, "%.2f", overAmount)}")
-                } else if (hasRem) {
-                    lines.add("剩余（预算估算）：$${String.format(Locale.US, "%.2f", remaining)}")
-                }
+                if (overBudget) lines.add("估算超支：$${String.format(Locale.US, "%.2f", overAmount)}")
+                else if (hasRem) lines.add("估算剩余：$${String.format(Locale.US, "%.2f", remaining)}")
             }
-            if (updatedAt.isNotEmpty()) lines.add("最近刷新：$updatedAt")
             quotaBreakdownText.text = lines.joinToString("\n")
             quotaNoticeText.text = notice
             quotaRefreshBtn.isEnabled = !refreshing
-            quotaRefreshBtn.text = if (refreshing) "刷新中..." else "立即刷新额度"
             refreshing
-        } catch (t: Throwable) {
-            quotaSourcePill.text = "读取异常"
-            quotaSourcePill.setTextColor(COLOR_FAIL)
-            (quotaSourcePill.background as? GradientDrawable)?.setColor(COLOR_FAIL_BG)
-            quotaRealBalText.text = "无法读取"
-            quotaRealBalText.setTextColor(COLOR_FAIL)
-            quotaReasonText.text = "读取额度状态失败：${t.javaClass.simpleName}: ${t.message}"
-            quotaRefreshBtn.isEnabled = true
-            quotaRefreshBtn.text = "立即刷新额度"
+        } catch (_: Throwable) {
             false
         }
     }
@@ -896,42 +1174,44 @@ class SettingsActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             true
         } catch (_: ActivityNotFoundException) {
-            showStatus("未找到可打开网页的浏览器应用：$url", isError = true)
+            showStatus("未找到浏览器：$url", isError = true)
             false
         } catch (t: Throwable) {
-            showStatus("打开链接失败：${t.javaClass.simpleName}: ${t.message}", isError = true)
+            showStatus("打开失败：${t.message}", isError = true)
             false
         }
     }
 
     private fun resetDefaults() {
+        savedXiaomaUrl = ""
         providerUrlInput.setText("")
-        providerModelInput.setText("gpt-6.1-terra")
+        providerModelInput.setText("codex/gpt-6.1-terra")
+        selectedModelPreset = "xiaoma_gpt"
+        selectedVoicePreset = "gpt_live"
         selectedAuthMode = "api_key"
-        twiceSwitch.isChecked = false
-        liveUrlInput.setText("https://api.openai.com/v1")
+        liveUrlInput.setText(ModelPresets.OPENAI_URL)
         liveModelInput.setText("gpt-live-1.2")
-        transcribeUrlInput.setText("https://api.openai.com/v1")
+        transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
         transcribeModelInput.setText("gpt-transcribe")
+        twiceSwitch.isChecked = false
         proxyInput.setText("")
         selectedRate = 16000
         selectedMode = "ptt"
+        voiceNoticeText.visibility = View.GONE
+        updatePresetViews()
         updateChoiceStyles()
-        showStatus("已填入默认值（语音走官方 OpenAI，主模型留空待填小马网关，twice 关闭）；点击「保存设置」生效", isError = false)
+        updateSummaryPill()
+        showStatus("已填入默认值，点击「保存并应用」生效", isError = false)
     }
 
     private fun clearSingleKey(name: String, label: String) {
-        if (!SayHandCore.isLoaded) {
-            showStatus("Rust 核心未加载，无法清除 $label", isError = true)
-            return
-        }
+        if (!SayHandCore.isLoaded) return
         try {
             val res = JSONObject(SayHandCore.nativeClearKey(name))
             if (res.optBoolean("ok", false)) {
-                val latest = JSONObject(SayHandCore.nativeLoadSettingsForEdit())
-                applyLoadedSettings(latest)
+                applyLoadedSettings(JSONObject(SayHandCore.nativeLoadSettingsForEdit()))
                 refreshQuotaViews()
-                showStatus("已清除 $label（Keystore 密文文件已删除）", isError = false)
+                showStatus("已清除 $label", isError = false)
             } else {
                 showStatus("清除失败：${res.optString("error")}", isError = true)
             }
@@ -941,22 +1221,28 @@ class SettingsActivity : Activity() {
     }
 
     private fun clearAllKeys() {
-        if (!SayHandCore.isLoaded) {
-            showStatus("Rust 核心未加载，无法清空 Key", isError = true)
-            return
-        }
+        if (!SayHandCore.isLoaded) return
         try {
             val res = JSONObject(SayHandCore.nativeClearKeys())
             if (res.optBoolean("ok", false)) {
-                val latest = JSONObject(SayHandCore.nativeLoadSettingsForEdit())
-                applyLoadedSettings(latest)
+                applyLoadedSettings(JSONObject(SayHandCore.nativeLoadSettingsForEdit()))
                 refreshQuotaViews()
-                showStatus("已清空全部已存 Key（Keystore 密文文件已删除）", isError = false)
+                showStatus("已清空全部 Key", isError = false)
             } else {
                 showStatus("清空失败：${res.optString("error")}", isError = true)
             }
         } catch (t: Throwable) {
             showStatus("清空异常：${t.message}", isError = true)
+        }
+    }
+
+    private fun updateKeyHint(view: TextView, hasKey: Boolean, mask: String) {
+        if (hasKey) {
+            view.text = "已加密保存（$mask），留空保留"
+            view.setTextColor(COLOR_ACCENT)
+        } else {
+            view.text = "未保存"
+            view.setTextColor(COLOR_TEXT_DIM)
         }
     }
 
@@ -985,16 +1271,114 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun switchRow(
-        parent: LinearLayout,
+    private fun buildRadioCard(
         title: String,
         subtitle: String,
-        initial: Boolean,
-    ): Switch {
+        onClick: () -> Unit,
+        onCreated: (cardView: LinearLayout, dotView: View, badgeView: TextView) -> Unit,
+    ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = GradientDrawable().apply {
+                setColor(COLOR_INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { onClick() }
+        }
+        val radioDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(11) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), COLOR_TEXT_DIM)
+            }
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        col.addView(TextView(this).apply {
+            text = title
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        })
+        col.addView(TextView(this).apply {
+            text = subtitle
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            setPadding(0, dp(2), 0, 0)
+        })
+        val badge = statusPill("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+        row.addView(radioDot)
+        row.addView(col)
+        row.addView(badge)
+        onCreated(row, radioDot, badge)
+        return row
+    }
+
+    private fun styleRadioCard(cardView: LinearLayout?, dotView: View?, active: Boolean) {
+        (cardView?.background as? GradientDrawable)?.apply {
+            setColor(if (active) COLOR_ACTIVE_CARD else COLOR_INPUT_BG)
+            setStroke(dp(if (active) 2 else 1), if (active) COLOR_ACCENT else COLOR_BORDER)
+        }
+        (dotView?.background as? GradientDrawable)?.apply {
+            setColor(if (active) COLOR_ACCENT else Color.TRANSPARENT)
+            setStroke(dp(2), if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
+        }
+    }
+
+    private fun collapsibleCard(
+        title: String,
+        initiallyOpen: Boolean,
+        onExpand: (() -> Unit)? = null,
+    ): Triple<LinearLayout, LinearLayout, TextView> {
+        val wrapper = card()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = title
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val arrow = TextView(this).apply {
+            text = if (initiallyOpen) "收起 ▲" else "展开 ▼"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        header.addView(arrow)
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (initiallyOpen) View.VISIBLE else View.GONE
+            setPadding(0, dp(12), 0, 0)
+        }
+        header.setOnClickListener {
+            val open = body.visibility != View.VISIBLE
+            body.visibility = if (open) View.VISIBLE else View.GONE
+            arrow.text = if (open) "收起 ▲" else "展开 ▼"
+            if (open) onExpand?.invoke()
+        }
+        wrapper.addView(header)
+        wrapper.addView(body)
+        return Triple(wrapper, body, arrow)
+    }
+
+    private fun switchRow(parent: LinearLayout, title: String, subtitle: String, initial: Boolean): Switch {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
                 setColor(COLOR_INPUT_BG)
                 setStroke(dp(1), COLOR_BORDER)
@@ -1017,23 +1401,15 @@ class SettingsActivity : Activity() {
             text = subtitle
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, dp(2), 0, 0)
         })
-        val sw = Switch(this).apply {
-            isChecked = initial
-        }
+        val sw = Switch(this).apply { isChecked = initial }
         row.addView(textCol)
         row.addView(sw)
         parent.addView(row)
         return sw
     }
 
-    private fun labeledInput(
-        parent: LinearLayout,
-        label: String,
-        hintText: String,
-        type: Int,
-    ): EditText {
+    private fun labeledInput(parent: LinearLayout, label: String, hintText: String, type: Int): EditText {
         parent.addView(fieldLabel(label))
         val edit = EditText(this).apply {
             hint = hintText
@@ -1102,10 +1478,10 @@ class SettingsActivity : Activity() {
         row.addView(clearBtn)
         parent.addView(row)
         val hintView = TextView(this).apply {
-            text = "当前状态：未保存"
+            text = "未保存"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(dp(2), dp(4), 0, dp(4))
+            setPadding(dp(2), dp(4), 0, dp(2))
         }
         parent.addView(hintView)
         return edit to hintView
@@ -1129,7 +1505,7 @@ class SettingsActivity : Activity() {
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(16), dp(16), dp(16))
+        setPadding(dp(16), dp(15), dp(16), dp(15))
         background = GradientDrawable().apply {
             setColor(COLOR_CARD)
             setStroke(dp(1), COLOR_BORDER)
@@ -1140,7 +1516,7 @@ class SettingsActivity : Activity() {
     private fun sectionTitle(text: String): TextView = TextView(this).apply {
         this.text = text
         setTextColor(COLOR_TEXT_PRIMARY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
@@ -1149,22 +1525,10 @@ class SettingsActivity : Activity() {
         setTextColor(fg)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        setPadding(dp(10), dp(4), dp(10), dp(4))
+        setPadding(dp(9), dp(4), dp(9), dp(4))
         background = GradientDrawable().apply {
             setColor(bg)
             cornerRadius = dp(99).toFloat()
-        }
-    }
-
-    private fun noteBox(text: String, fg: Int, bg: Int): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(fg)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        setLineSpacing(dp(2).toFloat(), 1f)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = GradientDrawable().apply {
-            setColor(bg)
-            cornerRadius = dp(10).toFloat()
         }
     }
 
@@ -1212,6 +1576,7 @@ class SettingsActivity : Activity() {
 
         private val COLOR_BG = Color.parseColor("#0B0F14")
         private val COLOR_CARD = Color.parseColor("#131A24")
+        private val COLOR_ACTIVE_CARD = Color.parseColor("#102122")
         private val COLOR_INPUT_BG = Color.parseColor("#0D131C")
         private val COLOR_BORDER = Color.parseColor("#243041")
         private val COLOR_CHIP_BG = Color.parseColor("#1E293B")
@@ -1222,7 +1587,6 @@ class SettingsActivity : Activity() {
         private val COLOR_ACCENT_BG = Color.parseColor("#0D2B22")
         private val COLOR_PASS_BG = Color.parseColor("#0D2B22")
         private val COLOR_PENDING = Color.parseColor("#60A5FA")
-        private val COLOR_PENDING_BG = Color.parseColor("#14263C")
         private val COLOR_WARN = Color.parseColor("#FBBF24")
         private val COLOR_WARN_BG = Color.parseColor("#2E2411")
         private val COLOR_FAIL = Color.parseColor("#FB7185")
