@@ -90,11 +90,13 @@ object SayHandCore {
     external fun nativeQuotaStatus(): String
     external fun nativeRefreshQuota(): String
 
-    // MiniCPM-o 5.5 full-duplex audio output, barge-in interrupt & FC tool bridge
+    // MiniCPM-o 5.5 full-duplex audio output, barge-in interrupt, omni frames & FC tool bridge
     external fun nativeDrainMiniCpmAudio(maxSamples: Int): FloatArray
     external fun nativeTakeMiniCpmInterruptFlag(): Boolean
     external fun nativePollMiniCpmToolCall(): String
     external fun nativeSubmitMiniCpmToolResult(toolCallId: String, content: String): Boolean
+    external fun nativePushMiniCpmOmniFrameFromStore(): Int
+    external fun nativePushMiniCpmVideoFrame(jpegB64: String): Boolean
 
     fun getScreenMetrics(context: Context): Triple<Int, Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager

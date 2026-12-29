@@ -125,7 +125,20 @@ section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output
 pub const OPENAI: &str = "openai";
 /// What listens all the time when OpenAI does it.
 pub const GPT_LIVE: &str = "gpt-live-1.2";
+pub const MINICPM_AUDIO: &str = "minicpm-o-5.5";
+pub const MINICPM_OMNI: &str = "minicpm-o-5.5-omni";
+pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
+pub const MINICPM_KEY_ENV: &str = "MINICPM_API_KEY";
 pub const DEEPSEEK: &str = "deepseek";
+
+pub fn is_minicpm(live_model: &str) -> bool {
+    let m = live_model.trim();
+    m.eq_ignore_ascii_case(MINICPM_AUDIO) || m.eq_ignore_ascii_case(MINICPM_OMNI)
+}
+
+pub fn is_minicpm_omni(live_model: &str) -> bool {
+    live_model.trim().eq_ignore_ascii_case(MINICPM_OMNI)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -373,7 +386,11 @@ impl Config {
 
     /// The key in this variable.
     pub fn key(&self, name: &str) -> Result<Key> {
-        Key::load(name, &self.env_file)
+        match Key::load(name, &self.env_file) {
+            Ok(k) => Ok(k),
+            Err(e) if name == MINICPM_KEY_ENV => crate::minicpm_duplex::load_local_key().or(Err(e)),
+            Err(e) => Err(e),
+        }
     }
 
     /// As the program is delivered.
@@ -471,15 +488,42 @@ impl Config {
         self.provider.live.is_empty()
     }
 
-    /// The always-on speech model, if there is to be one. It is OpenAI's, whoever the provider is.
+    /// The always-on speech model, if there is to be one.
     pub fn duplex(&self) -> Option<Live> {
         if self.hears_all() {
             return None;
         }
         let l = &self.live;
+        let model = self.provider.live.trim();
+        if model.is_empty() {
+            return None;
+        }
+        if is_minicpm(model) {
+            let url = l
+                .url
+                .clone()
+                .filter(|u| {
+                    let lo = u.trim().to_ascii_lowercase();
+                    lo.starts_with("wss://") || lo.starts_with("ws://")
+                })
+                .unwrap_or_else(|| MINICPM_URL.to_string());
+            let key_env = l
+                .key_env
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or_else(|| MINICPM_KEY_ENV.to_string());
+            return Some(Live {
+                model: model.to_string(),
+                watch: is_minicpm_omni(model),
+                decide: l.decide.clone(),
+                url,
+                key_env,
+                apps: Default::default(),
+            });
+        }
         let home = if self.provider.api == Api::OpenAi { self.provider.clone() } else { self.named(OPENAI).unwrap_or_default() };
-        (!self.provider.live.is_empty()).then(|| Live {
-            model: self.provider.live.clone(),
+        Some(Live {
+            model: model.to_string(),
             watch: l.watch,
             decide: l.decide.clone(),
             url: l.url.clone().unwrap_or(home.url),
@@ -521,7 +565,8 @@ impl Config {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
         for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            let allow_ws = place == "[live]" && live.as_ref().is_some_and(|l| is_minicpm(&l.model));
+            if !(url.starts_with("https://") || url.starts_with("http://") || (allow_ws && (url.starts_with("wss://") || url.starts_with("ws://")))) {
                 return Err(format!("{place} url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
             }
         }

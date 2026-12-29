@@ -81,6 +81,7 @@ class SettingsActivity : Activity() {
     private val voiceRadioMap = mutableMapOf<String, View>()
     private val voiceBadgeMap = mutableMapOf<String, TextView>()
     private lateinit var voiceNoticeText: TextView
+    private lateinit var minicpmOmniSwitch: Switch
     private lateinit var voiceCustomBox: LinearLayout
     private lateinit var liveUrlInput: EditText
     private lateinit var liveModelInput: EditText
@@ -537,6 +538,21 @@ class SettingsActivity : Activity() {
         }
         voiceCard.addView(voiceNoticeText)
 
+        minicpmOmniSwitch = switchRow(
+            voiceCard,
+            "MiniCPM omni 实时看屏（可选）",
+            "关=纯音频 0.30/分（默认）· 开=看屏直执 0.45/分（闲置15s自动降频至5s抓帧并复用缓存）",
+            false,
+        )
+        minicpmOmniSwitch.setOnCheckedChangeListener { _, checked ->
+            if (selectedVoicePreset == "minicpm" && checked) {
+                selectVoicePreset("minicpm_omni")
+            } else if (selectedVoicePreset == "minicpm_omni" && !checked) {
+                selectVoicePreset("minicpm")
+            }
+        }
+        voiceCard.addView(spacer(6))
+
         voiceCustomBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -939,6 +955,9 @@ class SettingsActivity : Activity() {
         selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel, selectedAuthMode)
         selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
         twiceSwitch.isChecked = obj.optBoolean("twice", false)
+        if (::minicpmOmniSwitch.isInitialized) {
+            minicpmOmniSwitch.isChecked = obj.optBoolean("minicpm_omni_enabled", false) || selectedVoicePreset == "minicpm_omni"
+        }
         proxyInput.setText(obj.optString("proxy", ""))
         selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
         selectedMode = if (obj.optString("voice_mode", "ptt") == "open_mic") "open_mic" else "ptt"
@@ -1037,6 +1056,28 @@ class SettingsActivity : Activity() {
         val voice = ModelPresets.voiceById(id)
         voiceNoticeText.visibility = View.GONE
         when (id) {
+            "minicpm" -> {
+                liveUrlInput.setText(ModelPresets.MINICPM_URL)
+                liveModelInput.setText(ModelPresets.MINICPM_MODEL)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText("gpt-transcribe")
+                selectedMode = "open_mic"
+                if (::minicpmOmniSwitch.isInitialized && minicpmOmniSwitch.isChecked) {
+                    minicpmOmniSwitch.isChecked = false
+                }
+            }
+            "minicpm_omni" -> {
+                liveUrlInput.setText(ModelPresets.MINICPM_URL)
+                liveModelInput.setText(ModelPresets.MINICPM_OMNI_MODEL)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText("gpt-transcribe")
+                selectedMode = "open_mic"
+                if (::minicpmOmniSwitch.isInitialized && !minicpmOmniSwitch.isChecked) {
+                    minicpmOmniSwitch.isChecked = true
+                }
+                voiceNoticeText.text = "提示：omni 模式直接看屏执行（不经 GPT），费率 0.45 积分/分钟；需开启无障碍权限以截图和点击。"
+                voiceNoticeText.visibility = View.VISIBLE
+            }
             "gpt_live" -> {
                 liveUrlInput.setText(ModelPresets.OPENAI_URL)
                 liveModelInput.setText(voice.defaultLiveModel)
@@ -1126,7 +1167,7 @@ class SettingsActivity : Activity() {
             styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
             val badge = voiceBadgeMap[preset.id] ?: continue
             val (bText, bBg, bFg) = when (preset.id) {
-                "minicpm" -> {
+                "minicpm", "minicpm_omni" -> {
                     val dedicated = keySlotMap["minicpm_key"]
                     when {
                         dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
@@ -1327,14 +1368,14 @@ class SettingsActivity : Activity() {
             else -> ModelPresets.modelById(selectedModelPreset).defaultModel
         }
         val resolvedLiveUrl = when (selectedVoicePreset) {
-            "minicpm" -> ModelPresets.MINICPM_URL
+            "minicpm", "minicpm_omni" -> ModelPresets.MINICPM_URL
             "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> liveUrlInput.text.toString().trim()
         }
         val resolvedTranscribeUrl = when (selectedVoicePreset) {
-            "minicpm", "gpt_live" -> ModelPresets.OPENAI_URL
+            "minicpm", "minicpm_omni", "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> transcribeUrlInput.text.toString().trim()
@@ -1368,6 +1409,7 @@ class SettingsActivity : Activity() {
             put("budget_since", budgetSinceInput.text.toString().trim())
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
+            put("minicpm_omni_enabled", selectedVoicePreset == "minicpm_omni")
 
             // Route any entered key strictly to its own isolated Keystore slot.
             if (!isSub) {
@@ -1723,7 +1765,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
-        "minicpm" -> "minicpm_key"
+        "minicpm", "minicpm_omni" -> "minicpm_key"
         "gpt_live" -> "voice_openai_key"
         "deepseek_open" -> "voice_deepseek_key"
         else -> null

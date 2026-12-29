@@ -35,6 +35,7 @@ class VoiceForegroundService : Service() {
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private var miniCpmPumpThread: Thread? = null
+    private var miniCpmFrameThread: Thread? = null
     private var loopActiveFlag: AtomicBoolean? = null
     private val activeCaptureId = AtomicLong(0L)
     private var activePttServiceToken: Long = 0L
@@ -451,11 +452,23 @@ class VoiceForegroundService : Service() {
         currentLevel = 0f
         miniCpmPumpThread?.interrupt()
         miniCpmPumpThread = null
+        miniCpmFrameThread?.interrupt()
+        miniCpmFrameThread = null
         MiniCpmAudioPlayer.release()
     }
 
     private fun startMiniCpmPump(loopId: Long, loopActive: AtomicBoolean) {
         miniCpmPumpThread?.interrupt()
+        miniCpmFrameThread?.interrupt()
+        val isOmniSession = try {
+            val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
+            st.optBoolean("minicpm_omni", false)
+        } catch (_: Throwable) {
+            false
+        }
+        if (isOmniSession) {
+            startMiniCpmOmniFramePump(loopId, loopActive)
+        }
         miniCpmPumpThread = thread(name = "MiniCpmPump-$loopId", isDaemon = true) {
             var lastReplySeq = 0L
             while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
@@ -491,39 +504,244 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private fun startMiniCpmOmniFramePump(loopId: Long, loopActive: AtomicBoolean) {
+        miniCpmFrameThread = thread(name = "MiniCpmOmniFrame-$loopId", isDaemon = true) {
+            var hasSentFirst = false
+            while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
+                try {
+                    val vs = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
+                    val lastActMs = vs.optLong("minicpm_last_activity_unix_ms", 0L)
+                    val idleMs = if (lastActMs > 0L) System.currentTimeMillis() - lastActMs else 0L
+                    val intervalMs = if (!hasSentFirst) 0L else if (idleMs >= 15_000L) 5_000L else 1_000L
+                    if (intervalMs > 0L) {
+                        Thread.sleep(intervalMs)
+                    }
+                    if (!loopActive.get() || activeCaptureId.get() != loopId) break
+
+                    // Prefer AccessibilityService.takeScreenshot (API 30+, no MediaProjection prompt);
+                    // fallback to existing MediaProjection FrameStore if unavailable.
+                    val a11y = SayHandAccessibilityService.instance
+                    if (a11y != null) {
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        var shotOk = false
+                        mainHandler.post {
+                            a11y.captureScreenshotToCore { ok, _ ->
+                                shotOk = ok
+                                latch.countDown()
+                            }
+                        }
+                        latch.await(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (shotOk || ScreenCaptureService.hasFrames) {
+                            val bytes = SayHandCore.nativePushMiniCpmOmniFrameFromStore()
+                            if (bytes > 0) hasSentFirst = true
+                        }
+                    } else if (ScreenCaptureService.hasFrames) {
+                        val bytes = SayHandCore.nativePushMiniCpmOmniFrameFromStore()
+                        if (bytes > 0) hasSentFirst = true
+                    } else if (!hasSentFirst) {
+                        Thread.sleep(500L)
+                    }
+                } catch (_: InterruptedException) {
+                    break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "MiniCpm omni frame pump error: ${t.javaClass.simpleName}: ${t.message}")
+                    try { Thread.sleep(1_000L) } catch (_: InterruptedException) { break }
+                }
+            }
+        }
+    }
+
     private fun handleMiniCpmToolCall(rawJson: String) {
         try {
             val obj = org.json.JSONObject(rawJson)
             val id = obj.optString("tool_call_id", "").trim()
-            val name = obj.optString("name", "").trim()
+            val name = obj.optString("name", "").trim().lowercase()
+            val isOmni = obj.optBoolean("omni", false)
             val args = obj.optJSONObject("arguments") ?: org.json.JSONObject()
             if (id.isEmpty()) return
-            val result = when (name) {
-                "run_desktop_task" -> {
-                    val task = args.optString("task", "").trim()
-                    if (task.isEmpty()) {
-                        org.json.JSONObject().put("status", "error").put("message", "缺少 task 参数")
-                    } else {
-                        val started = AgentRunner.start(applicationContext, task)
-                        org.json.JSONObject().put("status", if (started) "started" else "failed").put("task", task)
+            val result = if (isOmni) {
+                executeOmniDirectTool(name, obj, args)
+            } else {
+                when (name) {
+                    "run_desktop_task" -> {
+                        val task = args.optString("task", "").trim()
+                        if (task.isEmpty()) {
+                            org.json.JSONObject().put("status", "error").put("message", "缺少 task 参数")
+                        } else {
+                            val started = AgentRunner.start(applicationContext, task)
+                            org.json.JSONObject().put("status", if (started) "started" else "failed").put("task", task)
+                        }
                     }
+                    "open_app" -> {
+                        val appName = args.optString("name", "").trim()
+                        val started = if (appName.isNotEmpty()) {
+                            AgentRunner.start(applicationContext, "打开 $appName")
+                        } else false
+                        org.json.JSONObject().put("status", if (started) "started" else "failed").put("app", appName)
+                    }
+                    "stop_current_task", "stop" -> {
+                        AgentRunner.stop()
+                        org.json.JSONObject().put("status", "stopped")
+                    }
+                    else -> org.json.JSONObject().put("status", "error").put("message", "未支持的工具: $name")
                 }
-                "open_app" -> {
-                    val appName = args.optString("name", "").trim()
-                    val started = if (appName.isNotEmpty()) {
-                        AgentRunner.start(applicationContext, "打开 $appName")
-                    } else false
-                    org.json.JSONObject().put("status", if (started) "started" else "failed").put("app", appName)
-                }
-                "stop_current_task" -> {
-                    AgentRunner.stop()
-                    org.json.JSONObject().put("status", "stopped")
-                }
-                else -> org.json.JSONObject().put("status", "error").put("message", "未支持的工具: $name")
             }
             SayHandCore.nativeSubmitMiniCpmToolResult(id, result.toString())
         } catch (t: Throwable) {
             Log.w(TAG, "handleMiniCpmToolCall failed: ${t.message}")
+        }
+    }
+
+    private fun executeOmniDirectTool(
+        name: String,
+        envelope: org.json.JSONObject,
+        args: org.json.JSONObject,
+    ): org.json.JSONObject {
+        val a11y = SayHandAccessibilityService.instance
+        return when (name) {
+            "stop", "stop_current_task" -> {
+                AgentRunner.stop()
+                PointerOverlay.active?.hideLater(250L)
+                org.json.JSONObject().put("ok", true).put("action", "stop")
+            }
+            "click", "tap" -> {
+                if (a11y == null) {
+                    return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
+                }
+                if (!envelope.has("px") || !envelope.has("py")) {
+                    return org.json.JSONObject().put("ok", false).put("error", "click 缺少坐标 x/y (0-1000)")
+                }
+                val px = envelope.optInt("px", 0).toFloat()
+                val py = envelope.optInt("py", 0).toFloat()
+                mainHandler.post { PointerOverlay.active?.tapAt(px, py) {} }
+                val ok = execGestureOnA11y { cb -> a11y.tap(px, py, cb) }
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "click")
+                    .put("screen", org.json.JSONArray().put(px.toInt()).put(py.toInt()))
+                    .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "点击失败" }) }
+            }
+            "long_press" -> {
+                if (a11y == null) {
+                    return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
+                }
+                val px = envelope.optInt("px", 0).toFloat()
+                val py = envelope.optInt("py", 0).toFloat()
+                val dur = args.optLong("duration_ms", 600L).coerceIn(400L, 3000L)
+                mainHandler.post { PointerOverlay.active?.longPressAt(px, py, dur) {} }
+                val ok = execGestureOnA11y { cb -> a11y.longPress(px, py, dur, cb) }
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "long_press")
+                    .put("screen", org.json.JSONArray().put(px.toInt()).put(py.toInt()))
+                    .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "长按失败" }) }
+            }
+            "swipe", "drag" -> {
+                if (a11y == null) {
+                    return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
+                }
+                val px1 = envelope.optInt("px1", 0).toFloat()
+                val py1 = envelope.optInt("py1", 0).toFloat()
+                val px2 = envelope.optInt("px2", 0).toFloat()
+                val py2 = envelope.optInt("py2", 0).toFloat()
+                val dur = args.optLong("duration_ms", 350L).coerceIn(120L, 2000L)
+                mainHandler.post { PointerOverlay.active?.swipe(px1, py1, px2, py2, dur) {} }
+                val ok = execGestureOnA11y { cb -> a11y.swipe(px1, py1, px2, py2, dur, cb) }
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "swipe")
+                    .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "滑动失败" }) }
+            }
+            "input_text", "type_text" -> {
+                if (a11y == null) {
+                    return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
+                }
+                val text = args.optString("text", "")
+                if (text.isEmpty()) {
+                    return org.json.JSONObject().put("ok", false).put("error", "缺少 text 参数")
+                }
+                val hasCoords = envelope.has("px") && envelope.has("py")
+                val x = if (hasCoords) envelope.optInt("px").toFloat() else null
+                val y = if (hasCoords) envelope.optInt("py").toFloat() else null
+                val ok = a11y.inputText(text, x, y)
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "input_text")
+                    .put("len", text.length)
+                    .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "输入失败" }) }
+            }
+            "press_key" -> {
+                if (a11y == null) {
+                    return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
+                }
+                val key = args.optString("key", "").trim().lowercase()
+                val ok = a11y.pressGlobalKey(key)
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "press_key")
+                    .put("key", key)
+                    .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "按键不支持或失败" }) }
+            }
+            "open_app" -> {
+                val appName = args.optString("name", "").trim()
+                if (appName.isEmpty()) {
+                    return org.json.JSONObject().put("ok", false).put("error", "缺少 name 参数")
+                }
+                val (ok, detail) = launchAppDirectly(appName)
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "open_app")
+                    .put("name", appName)
+                    .put(if (ok) "package" else "error", detail)
+            }
+            else -> org.json.JSONObject().put("ok", false).put("error", "未支持的 omni 工具: $name")
+        }
+    }
+
+    private fun execGestureOnA11y(dispatch: ((Boolean) -> Unit) -> Boolean): Boolean {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val okRef = AtomicBoolean(false)
+        mainHandler.post {
+            val accepted = dispatch { completed ->
+                okRef.set(completed)
+                latch.countDown()
+            }
+            if (!accepted) {
+                okRef.set(false)
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS) && okRef.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
+    private fun launchAppDirectly(appName: String): Pair<Boolean, String> {
+        return try {
+            val pm = packageManager
+            val q = appName.trim().lowercase()
+            val apps = pm.getInstalledApplications(0)
+            var matchedPkg: String? = null
+            for (ai in apps) {
+                val launch = pm.getLaunchIntentForPackage(ai.packageName) ?: continue
+                val label = pm.getApplicationLabel(ai).toString().trim().lowercase()
+                if (label == q || ai.packageName.lowercase() == q) {
+                    matchedPkg = ai.packageName
+                    break
+                }
+                if (matchedPkg == null && label.contains(q)) {
+                    matchedPkg = ai.packageName
+                }
+            }
+            val pkg = matchedPkg ?: return false to "未找到已安装应用：$appName"
+            val intent = pm.getLaunchIntentForPackage(pkg) ?: return false to "应用无法启动：$pkg"
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true to pkg
+        } catch (t: Throwable) {
+            false to "启动应用失败: ${t.javaClass.simpleName}: ${t.message}"
         }
     }
 

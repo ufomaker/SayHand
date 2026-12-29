@@ -1268,18 +1268,49 @@ impl Agent {
             s._screen = Some(capture::start(self.store.clone(), self.cfg.screen.fps, self.view.clone()));
         }
         if let Some((live, key, http)) = self.always() {
-            let listener = Listener {
-                key: key.clone(),
-                line_url: at(&live.url, "live/sessions"),
-                screen: live.watch.then(|| self.store.clone()),
-                model: live.clone(),
-                ledger: self.ledger.clone(),
-                log: self.log.clone(),
-                http: http.clone(),
-                prompts: self.vision.prompts.clone(),
-            };
             let tx = self.tx.clone();
-            tokio::spawn(listener.run(audio_rx, notes_rx, stop_rx, move |e| drop(tx.send(Ev::Listen(id, e)))));
+            #[cfg(target_os = "macos")]
+            if crate::config::is_minicpm(&live.model) {
+                let live_clone = live.clone();
+                let key_clone = key.clone();
+                let store_clone = self.store.clone();
+                let execute = self.opts.execute;
+                tokio::spawn(crate::macos::omni::run_session(
+                    live_clone,
+                    key_clone,
+                    store_clone,
+                    audio_rx,
+                    stop_rx,
+                    execute,
+                    move |e| drop(tx.send(Ev::Listen(id, e))),
+                ));
+            } else {
+                let listener = Listener {
+                    key: key.clone(),
+                    line_url: at(&live.url, "live/sessions"),
+                    screen: live.watch.then(|| self.store.clone()),
+                    model: live.clone(),
+                    ledger: self.ledger.clone(),
+                    log: self.log.clone(),
+                    http: http.clone(),
+                    prompts: self.vision.prompts.clone(),
+                };
+                tokio::spawn(listener.run(audio_rx, notes_rx, stop_rx, move |e| drop(tx.send(Ev::Listen(id, e)))));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let listener = Listener {
+                    key: key.clone(),
+                    line_url: at(&live.url, "live/sessions"),
+                    screen: live.watch.then(|| self.store.clone()),
+                    model: live.clone(),
+                    ledger: self.ledger.clone(),
+                    log: self.log.clone(),
+                    http: http.clone(),
+                    prompts: self.vision.prompts.clone(),
+                };
+                tokio::spawn(listener.run(audio_rx, notes_rx, stop_rx, move |e| drop(tx.send(Ev::Listen(id, e)))));
+            }
         } else {
             s.stop = None;
             if self.open_mic() {

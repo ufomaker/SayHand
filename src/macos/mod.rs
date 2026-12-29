@@ -11,6 +11,7 @@ pub mod input;
 pub mod input_hook;
 pub mod keys;
 pub mod m3_accept;
+pub mod omni;
 pub mod permissions;
 pub mod start_menu;
 pub mod ui_bridge;

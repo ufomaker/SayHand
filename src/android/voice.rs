@@ -56,6 +56,11 @@ pub struct VoiceStats {
     pub minicpm_connect_ms: u64,
     pub minicpm_first_audio_ms: u64,
     pub minicpm_unit_rtt_ms: u64,
+    pub minicpm_omni: bool,
+    pub minicpm_frame_w: u32,
+    pub minicpm_frame_h: u32,
+    pub minicpm_last_frame_bytes: usize,
+    pub minicpm_last_activity_unix_ms: u64,
     pub last_error: String,
     pub transcribe_elapsed_s: f32,
     pub transcribe_timeout_s: u64,
@@ -90,6 +95,11 @@ impl Default for VoiceStats {
             minicpm_connect_ms: 0,
             minicpm_first_audio_ms: 0,
             minicpm_unit_rtt_ms: 0,
+            minicpm_omni: false,
+            minicpm_frame_w: 0,
+            minicpm_frame_h: 0,
+            minicpm_last_frame_bytes: 0,
+            minicpm_last_activity_unix_ms: 0,
             last_error: String::new(),
             transcribe_elapsed_s: 0.0,
             transcribe_timeout_s: TRANSCRIBE_HARD_TIMEOUT.as_secs(),
@@ -114,6 +124,7 @@ struct EngineInner {
     minicpm_audio_out: std::collections::VecDeque<f32>,
     minicpm_interrupt: bool,
     minicpm_pending_tools: std::collections::VecDeque<crate::minicpm_duplex::ToolCallRequest>,
+    minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder,
     gate: Gate,
     generation: u64,
     session_start: Option<Instant>,
@@ -136,6 +147,7 @@ impl EngineInner {
             minicpm_audio_out: std::collections::VecDeque::new(),
             minicpm_interrupt: false,
             minicpm_pending_tools: std::collections::VecDeque::new(),
+            minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder::default(),
             gate: Gate::default(),
             generation: 0,
             session_start: None,
@@ -317,10 +329,16 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.stats.minicpm_connect_ms = 0;
         g.stats.minicpm_first_audio_ms = 0;
         g.stats.minicpm_unit_rtt_ms = 0;
+        g.stats.minicpm_omni = false;
+        g.stats.minicpm_frame_w = 0;
+        g.stats.minicpm_frame_h = 0;
+        g.stats.minicpm_last_frame_bytes = 0;
+        g.stats.minicpm_last_activity_unix_ms = 0;
         g.minicpm_cmd_tx = None;
         g.minicpm_audio_out.clear();
         g.minicpm_interrupt = false;
         g.minicpm_pending_tools.clear();
+        g.minicpm_encoder = crate::minicpm_duplex::OmniFrameEncoder::default();
         g.stats.service_running = true;
 
         if is_open_mic {
@@ -361,7 +379,7 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
     if should_spawn_live
         && let Some(audio_rx) = audio_rx_opt
     {
-        if cfg.live_model.eq_ignore_ascii_case(settings::MINICPM_MODEL) {
+        if settings::is_minicpm_model(&cfg.live_model) {
             spawn_minicpm_listener(session_id, cfg, audio_rx);
         } else {
             spawn_open_mic_listener(session_id, cfg, audio_rx);
@@ -398,11 +416,36 @@ fn spawn_minicpm_listener(
         g.open_mic_stop = Some(stop_tx);
         g.minicpm_cmd_tx = Some(cmd_tx.clone());
     }
+    let omni = settings::is_minicpm_omni_model(&cfg.live_model) || cfg.minicpm_omni_enabled;
     let endpoint = crate::minicpm_duplex::resolve_endpoint(&cfg.live_url);
-    let duplex_cfg = crate::minicpm_duplex::DuplexConfig {
-        endpoint,
-        fc_duplex: true,
-        ..Default::default()
+    let duplex_cfg = if omni {
+        let primary = crate::android::displays::get_primary();
+        let (src_w, src_h) = if primary.w > 0 && primary.h > 0 {
+            (primary.w, primary.h)
+        } else {
+            (1080, 2400)
+        };
+        let mut enc = crate::minicpm_duplex::OmniFrameEncoder::default();
+        let ((fw, fh), slices) = enc.lock_for_source(src_w, src_h);
+        if let Ok(mut g) = engine().lock()
+            && g.generation == session_id
+        {
+            g.minicpm_encoder = enc;
+            g.stats.minicpm_omni = true;
+            g.stats.minicpm_frame_w = fw;
+            g.stats.minicpm_frame_h = fh;
+            g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+        }
+        crate::minicpm_duplex::DuplexConfig::omni(endpoint, fw, fh, Some(slices))
+    } else {
+        crate::minicpm_duplex::DuplexConfig {
+            endpoint,
+            fc_duplex: true,
+            ..Default::default()
+        }
     };
     let runner = crate::minicpm_duplex::MiniCpmRunner {
         cfg: duplex_cfg,
@@ -434,6 +477,10 @@ fn spawn_minicpm_listener(
                         g.stats.network_active = true;
                         g.stats.minicpm_session_id = sid;
                         g.stats.minicpm_connect_ms = connect_ms;
+                        g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         g.stats.last_error.clear();
                     }
                     DuplexEvent::UnitCommitted { rtt_ms, .. } => {
@@ -447,6 +494,10 @@ fn spawn_minicpm_listener(
                         first_audio_ms,
                         ..
                     } => {
+                        g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         if let Some(ms) = first_audio_ms {
                             g.stats.minicpm_first_audio_ms = ms;
                         }
@@ -495,6 +546,10 @@ fn spawn_minicpm_listener(
                         g.minicpm_interrupt = true;
                     }
                     DuplexEvent::ToolCall(req) => {
+                        g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         g.minicpm_pending_tools.push_back(req);
                     }
                     DuplexEvent::Reconnecting {
@@ -548,14 +603,88 @@ pub fn take_minicpm_interrupt() -> bool {
 pub fn poll_minicpm_tool_call() -> Option<String> {
     let mut g = engine().lock().ok()?;
     let req = g.minicpm_pending_tools.pop_front()?;
-    Some(
-        serde_json::json!({
-            "tool_call_id": req.tool_call_id,
-            "name": req.name,
-            "arguments": req.arguments,
-        })
-        .to_string(),
-    )
+    let is_omni = g.stats.minicpm_omni;
+    let d = crate::android::displays::get_primary();
+    let (sw, sh) = (d.w.max(1), d.h.max(1));
+    let mut obj = serde_json::json!({
+        "tool_call_id": req.tool_call_id,
+        "name": req.name,
+        "arguments": req.arguments,
+        "omni": is_omni,
+        "screen_w": sw,
+        "screen_h": sh,
+    });
+    if is_omni {
+        let fnum = |k: &str| {
+            req.arguments
+                .get(k)
+                .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok()))
+        };
+        if let (Some(nx), Some(ny)) = (fnum("x"), fnum("y")) {
+            let (px, py) = crate::minicpm_duplex::norm_to_screen(nx, ny, 0, 0, sw, sh);
+            obj["px"] = serde_json::json!(px);
+            obj["py"] = serde_json::json!(py);
+        }
+        if let (Some(nx1), Some(ny1)) = (fnum("x1"), fnum("y1")) {
+            let (px1, py1) = crate::minicpm_duplex::norm_to_screen(nx1, ny1, 0, 0, sw, sh);
+            obj["px1"] = serde_json::json!(px1);
+            obj["py1"] = serde_json::json!(py1);
+        }
+        if let (Some(nx2), Some(ny2)) = (fnum("x2"), fnum("y2")) {
+            let (px2, py2) = crate::minicpm_duplex::norm_to_screen(nx2, ny2, 0, 0, sw, sh);
+            obj["px2"] = serde_json::json!(px2);
+            obj["py2"] = serde_json::json!(py2);
+        }
+    }
+    Some(obj.to_string())
+}
+
+pub fn submit_minicpm_video_frame(jpeg_b64: &str) -> bool {
+    let clean = jpeg_b64.trim();
+    if clean.is_empty() || clean.starts_with("data:") {
+        return false;
+    }
+    let Ok(g) = engine().lock() else {
+        return false;
+    };
+    if let Some(tx) = &g.minicpm_cmd_tx {
+        tx.send(crate::minicpm_duplex::DuplexCmd::VideoFrame(clean.to_string()))
+            .is_ok()
+    } else {
+        false
+    }
+}
+
+/// Encodes the latest frame in `crate::capture::frame_store()` using the session-locked
+/// `OmniFrameEncoder` and pushes it into the active MiniCPM omni session.
+/// Returns encoded JPEG byte count, or 0 if no frame/session is available.
+pub fn push_minicpm_omni_frame_from_store() -> usize {
+    let Some(frame) = crate::capture::frame_store().latest() else {
+        return 0;
+    };
+    let Ok(mut g) = engine().lock() else {
+        return 0;
+    };
+    let Some(tx) = g.minicpm_cmd_tx.clone() else {
+        return 0;
+    };
+    if !g.stats.minicpm_omni {
+        return 0;
+    }
+    match g.minicpm_encoder.encode_frame(&frame) {
+        Ok((b64, bytes, (fw, fh))) => {
+            if tx.send(crate::minicpm_duplex::DuplexCmd::VideoFrame(b64)).is_ok() {
+                g.stats.minicpm_frame_w = fw;
+                g.stats.minicpm_frame_h = fh;
+                g.stats.minicpm_last_frame_bytes = bytes;
+                g.touch();
+                bytes
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    }
 }
 
 pub fn submit_minicpm_tool_result(tool_call_id: &str, content: &str) -> bool {

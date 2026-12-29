@@ -196,3 +196,15 @@
 - `TASK_STATE.md`, `docs/macOS.md`, `macos/Info.plist`
 - `src/{app,main}.rs`
 - `src/macos/{bridge.m,input_hook.rs,permissions.rs}`
+
+
+---
+
+## 2026-12-30 MiniCPM-o 5.5 Omni 直接看屏执行（Android `1.0.13` vc20 + macOS `0.2.1`）
+- **状态**：已完成代码实现、单测、真实 WebSocket audio vs omni 对比实测、两端整包构建与同签名核验，报告已写入 `~/Downloads/sayhand-omni-report.md`。
+- **关键改动**：
+  - `src/minicpm_duplex.rs`：新增 `OmniFrameEncoder`（会话固定分辨率：横屏 1280×720、竖屏 720×1280，`max_slice_nums` 自动推荐）、`omni_tools()`（8 个低级工具，不暴露 `run_desktop_task`）、`omni_system_prompt()`（归一化 `0–1000` 坐标系）、`norm_to_screen()`、以及 `#[ignore]` 实测基准 `live_audio_vs_omni_benchmark`。
+  - `src/macos/omni.rs` + `src/{agent,config,accounts,main}.rs` + `src/macos/mod.rs` + `assets/settings.html`：macOS 接入 MiniCPM 音频（0.30/分）与 omni 看屏直执（0.45/分），`cpal` 24kHz 播放+打断 `flush()`，活跃 1s/闲置 5s 抓帧降耗；版本升至 `0.2.1`（`Cargo.toml` + `macos/Info.plist`）。
+  - `src/android/{settings,voice,jni_bridge}.rs` + `ModelPresets.kt` / `SettingsActivity.kt` / `VoiceForegroundService.kt` / `SayHandCore.kt`：Android 拆分「MiniCPM-o 5.5 音频」与「MiniCPM-o 5.5 omni 看屏」选项并加开关（默认保留音频）；无障碍截图优先+MediaProjection 回退；直接执行低级工具（不经 GPT `AgentRunner`）；保持 `SubtitleStore` 无 `HEARD` 与 `SubtitleOverlay` 穿透不回退；版本升至 `1.0.13` (`versionCode 20`)。
+- **实测结论**：Audio `connect=537ms / first_audio=442ms / rtt_avg=180ms`；Omni（1280×720, 37.7KB JPEG, slices=4）`connect=840ms / first_audio=649ms / rtt_avg=304ms`，4 个工具调用闭环成功；坐标 X 轴误差平均 10.3px（0.8%），Y 轴系统偏上 26–53px（1/3 命中，2/3 顶边上方 8px）。
+- **待办**：Android 无真机连接（`adb devices -l` 为空），待连接后安装 `1.0.13` 复测真实截图/点击/字幕穿透；真实桌面与手机 UI 多样本验证 Y 轴偏上现象。

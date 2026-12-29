@@ -1,6 +1,6 @@
 //! What the settings window shows and changes: the accounts, which of them is used, and how the user is heard. Everything else is in the
 //! settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, MINICPM_AUDIO, MINICPM_KEY_ENV, MINICPM_OMNI, OPENAI, Provider, STANDARD, Speed, is_minicpm, is_minicpm_omni, with_line};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
 use crate::prompts::{Home, read_text, write_text};
@@ -156,6 +156,21 @@ fn talk(always: bool, cfg: &Config) -> Lines {
     [OPENAI, DEEPSEEK].into_iter().chain(own).filter_map(one).collect()
 }
 
+/// Switches voice engine between default/OpenAI/DeepSeek, MiniCPM-o 5.5 audio (0.30 credits/min),
+/// and MiniCPM-o 5.5 omni direct-control (0.45 credits/min).
+fn voice_engine(value: &str, cfg: &Config) -> Option<Lines> {
+    let section = format!("provider.{}", cfg.provider.name);
+    match value {
+        "default" => {
+            let next_live = if is_minicpm(&cfg.provider.live) { "" } else { cfg.provider.live.as_str() };
+            Some(vec![(section, "live", text(next_live))])
+        }
+        "minicpm-audio" => Some(vec![(section, "live", text(MINICPM_AUDIO))]),
+        "minicpm-omni" => Some(vec![(section, "live", text(MINICPM_OMNI))]),
+        _ => None,
+    }
+}
+
 /// What was pressed, as lines of the settings. None: there is no such thing.
 fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
     let line = |section: &str, key: &'static str, value: &str| vec![(section.to_string(), key, text(value))];
@@ -163,6 +178,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("use", "gpt") => line("model", "provider", OPENAI),
         ("use", "deepseek") => line("model", "provider", DEEPSEEK),
         ("voice", _) => hear_with(Who::named(value).filter(|w| *w != Who::Plan)?),
+        ("voice_engine", v) => voice_engine(v, cfg)?,
         // only OpenAI has two speeds
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
@@ -243,9 +259,11 @@ impl Accounts {
             "talk": {
                 "mode": if now.live.is_empty() { "key" } else { "open" },
                 // a ChatGPT plan does not pay for something that listens all the time
-                "needs": if needs(&cfg.provider) == Who::Plan && !has.api { "api" } else { "" },
+                "needs": if needs(&cfg.provider) == Who::Plan && !has.api && !is_minicpm(&now.live) { "api" } else { "" },
                 "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk),
                 "mic": mic, "mics": mics,
+                "engine": if is_minicpm_omni(&now.live) { "minicpm-omni" } else if is_minicpm(&now.live) { "minicpm-audio" } else { "default" },
+                "minicpm_key": cfg.key(MINICPM_KEY_ENV).is_ok(),
             },
             "prefs": {"lines": memory::lines(&self.preferences()).collect::<Vec<_>>(), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })

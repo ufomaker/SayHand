@@ -527,3 +527,24 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSubmitMiniCpm
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmOmniFrameFromStore<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jint {
+    voice::push_minicpm_omni_frame_from_store() as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmVideoFrame<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    jpeg_b64: JString<'caller>,
+) -> jboolean {
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let b64 = jpeg_b64.to_string();
+        Ok(voice::submit_minicpm_video_frame(&b64))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}

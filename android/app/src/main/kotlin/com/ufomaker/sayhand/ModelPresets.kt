@@ -11,6 +11,7 @@ object ModelPresets {
     const val DEEPSEEK_URL = "https://api.deepseek.com"
     const val MINICPM_URL = "wss://api.modelbest.cn/v1/realtime"
     const val MINICPM_MODEL = "minicpm-o-5.5"
+    const val MINICPM_OMNI_MODEL = "minicpm-o-5.5-omni"
     const val XIAOMA_DEFAULT_HINT = "http://192.168.x.x:3425/v1"
 
     data class ModelPreset(
@@ -88,14 +89,25 @@ object ModelPresets {
     val VOICES = listOf(
         VoicePreset(
             id = "minicpm",
-            label = "MiniCPM-o 5.5 全双工",
-            shortLabel = "MiniCPM 5.5",
+            label = "MiniCPM-o 5.5 音频",
+            shortLabel = "MiniCPM 音频",
             defaultLiveUrl = MINICPM_URL,
             defaultLiveModel = MINICPM_MODEL,
             defaultTranscribeUrl = OPENAI_URL,
             defaultTranscribeModel = "gpt-transcribe",
             defaultVoiceMode = "open_mic",
-            subtitle = "0.30积分/分钟 · api.modelbest.cn · FC双工",
+            subtitle = "0.30 积分/分钟 · 纯音频默认 · api.modelbest.cn",
+        ),
+        VoicePreset(
+            id = "minicpm_omni",
+            label = "MiniCPM-o 5.5 omni 看屏",
+            shortLabel = "MiniCPM omni",
+            defaultLiveUrl = MINICPM_URL,
+            defaultLiveModel = MINICPM_OMNI_MODEL,
+            defaultTranscribeUrl = OPENAI_URL,
+            defaultTranscribeModel = "gpt-transcribe",
+            defaultVoiceMode = "open_mic",
+            subtitle = "0.45 积分/分钟 · 直接看屏执行（不经 GPT）· api.modelbest.cn",
         ),
         VoicePreset(
             id = "gpt_live",
@@ -171,6 +183,7 @@ object ModelPresets {
         val lm = liveModel.trim()
         val tm = transcribeModel.trim()
         return when {
+            lm.equals(MINICPM_OMNI_MODEL, ignoreCase = true) -> "minicpm_omni"
             lm.equals(MINICPM_MODEL, ignoreCase = true) || liveUrl.contains("modelbest", ignoreCase = true) -> "minicpm"
             sameUrl(liveUrl, DEEPSEEK_URL) || sameUrl(transcribeUrl, DEEPSEEK_URL) -> "deepseek_open"
             tm == "codex/codex-transcribe" || (lm.isEmpty() && !sameUrl(transcribeUrl, OPENAI_URL) && transcribeUrl.isNotBlank()) -> "ptt_xiaoma"

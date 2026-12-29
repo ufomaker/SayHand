@@ -25,6 +25,15 @@ use std::sync::{Mutex, OnceLock};
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
 pub const MINICPM_MODEL: &str = "minicpm-o-5.5";
+pub const MINICPM_OMNI_MODEL: &str = "minicpm-o-5.5-omni";
+
+pub fn is_minicpm_model(model: &str) -> bool {
+    crate::minicpm_duplex::is_minicpm_model(model)
+}
+
+pub fn is_minicpm_omni_model(model: &str) -> bool {
+    crate::minicpm_duplex::is_omni_model(model)
+}
 
 pub const DEFAULT_PROVIDER_URL: &str = ""; // Xiaoma gateway URL is user-configured (not hardcoded in repo)
 pub const DEFAULT_PROVIDER_MODEL: &str = "gpt-6.1-terra";
@@ -84,6 +93,8 @@ struct PersistedSettings {
     pub budget_since: String,
     pub budget_refresh_s: u64,
     pub show_on_ball: bool,
+    /// Opt-in MiniCPM omni direct-control mode (0.45 credits/min). Default false = audio-only (0.30/min).
+    pub minicpm_omni_enabled: bool,
 }
 
 impl Default for PersistedSettings {
@@ -105,6 +116,7 @@ impl Default for PersistedSettings {
             budget_since: String::new(),
             budget_refresh_s: DEFAULT_REFRESH_S,
             show_on_ball: true,
+            minicpm_omni_enabled: false,
         }
     }
 }
@@ -135,6 +147,7 @@ pub struct AndroidSettings {
     pub budget_since: String,
     pub budget_refresh_s: u64,
     pub show_on_ball: bool,
+    pub minicpm_omni_enabled: bool,
 }
 
 impl Default for AndroidSettings {
@@ -165,6 +178,7 @@ impl Default for AndroidSettings {
             budget_since: p.budget_since,
             budget_refresh_s: p.budget_refresh_s,
             show_on_ball: p.show_on_ball,
+            minicpm_omni_enabled: p.minicpm_omni_enabled,
         }
     }
 }
@@ -188,6 +202,7 @@ impl AndroidSettings {
             budget_since: self.budget_since.clone(),
             budget_refresh_s: self.budget_refresh_s,
             show_on_ball: self.show_on_ball,
+            minicpm_omni_enabled: self.minicpm_omni_enabled,
         }
     }
 
@@ -208,6 +223,7 @@ impl AndroidSettings {
         self.budget_since = p.budget_since;
         self.budget_refresh_s = p.budget_refresh_s;
         self.show_on_ball = p.show_on_ball;
+        self.minicpm_omni_enabled = p.minicpm_omni_enabled;
     }
 
     pub fn key_slot(&self, slot: &str) -> &str {
@@ -906,6 +922,14 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     if let Some(v) = obj.get("show_on_ball").and_then(Value::as_bool) {
         next.show_on_ball = v;
     }
+    if let Some(v) = obj.get("minicpm_omni_enabled").and_then(Value::as_bool) {
+        next.minicpm_omni_enabled = v;
+    }
+    if is_minicpm_omni_model(&next.live_model) {
+        next.minicpm_omni_enabled = true;
+    } else if next.live_model.eq_ignore_ascii_case(MINICPM_MODEL) && obj.get("minicpm_omni_enabled").is_none() && obj.get("live_model").is_some() {
+        next.minicpm_omni_enabled = false;
+    }
 
     let mut pending_updates: Vec<(&'static str, String)> = Vec::new();
     let mut explicitly_touched: Vec<&'static str> = Vec::new();
@@ -1094,6 +1118,7 @@ pub fn redacted_json() -> String {
         "budget_since": s.budget_since,
         "budget_refresh_s": s.budget_refresh_s,
         "show_on_ball": s.show_on_ball,
+        "minicpm_omni_enabled": s.minicpm_omni_enabled || is_minicpm_omni_model(&s.live_model),
         "storage": mode,
         "migrated_from_a2": migrated,
         "migration_note": note,

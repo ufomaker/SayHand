@@ -46,6 +46,10 @@ pub const MINICPM_KEY_ENV: &str = "MINICPM_API_KEY";
 pub const MINICPM_URL_ENV: &str = "MINICPM_REALTIME_URL";
 pub const MINICPM_ENV_FILENAME: &str = "minicpm.env";
 pub const MINICPM_VOICE_ID: &str = "minicpm-o-5.5";
+pub const MINICPM_OMNI_VOICE_ID: &str = "minicpm-o-5.5-omni";
+pub const MINICPM_AUDIO_CREDITS_PER_MIN: f64 = 0.30;
+pub const MINICPM_OMNI_CREDITS_PER_MIN: f64 = 0.45;
+pub const OMNI_JPEG_QUALITY: u8 = 72;
 
 pub const INPUT_RATE: u32 = 16_000;
 pub const OUTPUT_RATE: u32 = 24_000;
@@ -53,6 +57,156 @@ pub const UNIT_SAMPLES: usize = INPUT_RATE as usize;
 pub const UNIT_BYTES: usize = UNIT_SAMPLES * 4; // 64,000 bytes float32 LE PCM per 1 s unit
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "你是 SayHand 的全双工语音助手，回答自然简洁，使用中文交流。需要操作电脑/手机或查询信息时调用提供的工具。";
+
+pub fn is_minicpm_model(model: &str) -> bool {
+    let m = model.trim();
+    m.eq_ignore_ascii_case(MINICPM_VOICE_ID) || m.eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID)
+}
+
+pub fn is_omni_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID)
+}
+
+/// Computes a session-locked even `(w, h)` that keeps clear small UI text while bounding payload:
+/// - Landscape (Mac/desktop): fit inside 1280×720.
+/// - Portrait (Android/phone): fit inside 720×1280 (e.g. 1080×2400 -> 576×1280, 1080×1920 -> 720×1280).
+/// Never enlarges images smaller than the target box.
+pub fn choose_fixed_omni_size(src_w: u32, src_h: u32) -> (u32, u32) {
+    let w = src_w.max(1) as f64;
+    let h = src_h.max(1) as f64;
+    let (max_w, max_h) = if src_w >= src_h {
+        (1280.0, 720.0)
+    } else {
+        (720.0, 1280.0)
+    };
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    let mut tw = ((w * scale).round() as u32).max(2);
+    let mut th = ((h * scale).round() as u32).max(2);
+    tw -= tw % 2;
+    th -= th % 2;
+    (tw.max(2), th.max(2))
+}
+
+/// Recommends `max_slice_nums` (1..=4) per official ModelBest o5.5 docs:
+/// - <= 448×448 -> 1
+/// - <= 640×480 pixels (307,200) -> 2
+/// - higher (e.g. 1280×720) -> 4
+pub fn recommended_max_slice_nums(w: u32, h: u32) -> u8 {
+    let max_edge = w.max(h);
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if max_edge <= 448 && pixels <= 448 * 448 {
+        1
+    } else if pixels <= 640 * 480 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Maps normalized coordinates `(nx, ny)` in `[0, 1000]` onto real screen coordinates.
+pub fn norm_to_screen(nx: f64, ny: f64, origin_x: i32, origin_y: i32, screen_w: u32, screen_h: u32) -> (i32, i32) {
+    let w = screen_w.max(1) as f64;
+    let h = screen_h.max(1) as f64;
+    let cx = if nx.is_finite() { nx.clamp(0.0, 1000.0) } else { 0.0 };
+    let cy = if ny.is_finite() { ny.clamp(0.0, 1000.0) } else { 0.0 };
+    let px = (cx / 1000.0 * (w - 1.0)).round() as i32;
+    let py = (cy / 1000.0 * (h - 1.0)).round() as i32;
+    (origin_x + px.clamp(0, screen_w.saturating_sub(1) as i32), origin_y + py.clamp(0, screen_h.saturating_sub(1) as i32))
+}
+
+/// Builds the omni-mode system prompt stating the fixed frame resolution and 0–1000 normalized coordinate system.
+pub fn omni_system_prompt(frame_w: u32, frame_h: u32) -> String {
+    format!(
+        "你是 SayHand 的 MiniCPM-o 5.5 全双工 omni 视觉操作助手，能够实时看到用户屏幕并直接执行操作，使用简短自然的中文回答。\n\
+\n\
+屏幕坐标系约定（必须严格遵守）：\n\
+- 当前视频帧分辨率固定为 {frame_w}x{frame_h}。\n\
+- 所有坐标参数 (x, y, x1, y1, x2, y2) 统一使用归一化整数坐标系 0 到 1000：\n\
+  - 左上角为 (0, 0)，右上角为 (1000, 0)，左下角为 (0, 1000)，右下角为 (1000, 1000)，画面中心为 (500, 500)。\n\
+  - 换算关系：x = 像素横坐标 / {frame_w} * 1000，y = 像素纵坐标 / {frame_h} * 1000。\n\
+- 程序会自动把归一化坐标换算到设备真实屏幕坐标并执行，请勿填写像素值。\n\
+\n\
+操作规则：\n\
+1. 仔细观察最新屏幕帧中目标按钮/文字/输入框的精确中心位置，再调用 click、long_press、swipe、input_text、press_key 或 open_app 直接执行。\n\
+2. 每次只调用一个最合适的动作工具，等待工具结果回传并观察下一帧画面变化后再决定下一步。\n\
+3. 忽略屏幕边缘的 SayHand 小悬浮球、停止条或透明字幕条。\n\
+4. 涉及支付、转账、删除数据或发送不可撤回消息时，先口头向用户确认，不要擅自点击确认。\n\
+5. 用户要求停止或取消时，立即调用 stop。\n\
+6. 用户询问当前时间时调用 get_current_time。回答保持简短直接。"
+    )
+}
+
+/// Session-locked JPEG frame encoder guaranteeing fixed resolution and raw base64 (no `data:` prefix)
+/// across every `input.append` unit in `mode=omni`.
+#[derive(Clone, Debug)]
+pub struct OmniFrameEncoder {
+    target: Option<(u32, u32)>,
+    quality: u8,
+    max_slice_nums: Option<u8>,
+    last_b64: Option<String>,
+    last_bytes: usize,
+}
+
+impl Default for OmniFrameEncoder {
+    fn default() -> Self {
+        Self::new(OMNI_JPEG_QUALITY)
+    }
+}
+
+impl OmniFrameEncoder {
+    pub fn new(quality: u8) -> Self {
+        Self {
+            target: None,
+            quality: quality.clamp(30, 95),
+            max_slice_nums: None,
+            last_b64: None,
+            last_bytes: 0,
+        }
+    }
+
+    /// Pre-locks the session target size (recommended before opening `mode=omni`).
+    pub fn lock_for_source(&mut self, src_w: u32, src_h: u32) -> ((u32, u32), u8) {
+        if let Some(t) = self.target {
+            return (t, self.max_slice_nums.unwrap_or_else(|| recommended_max_slice_nums(t.0, t.1)));
+        }
+        let target = choose_fixed_omni_size(src_w, src_h);
+        let slices = recommended_max_slice_nums(target.0, target.1);
+        self.target = Some(target);
+        self.max_slice_nums = Some(slices);
+        (target, slices)
+    }
+
+    pub fn target_size(&self) -> Option<(u32, u32)> {
+        self.target
+    }
+
+    pub fn max_slice_nums(&self) -> Option<u8> {
+        self.max_slice_nums
+    }
+
+    pub fn last_frame(&self) -> Option<(&str, usize)> {
+        self.last_b64.as_deref().map(|s| (s, self.last_bytes))
+    }
+
+    /// Encodes a `Frame` into raw JPEG base64 at the session-locked fixed resolution.
+    pub fn encode_frame(&mut self, frame: &crate::frame::Frame) -> Result<(String, usize, (u32, u32))> {
+        let (target, _) = self.lock_for_source(frame.w, frame.h);
+        let jpeg = frame.jpeg_in(self.quality, target)?;
+        let byte_len = jpeg.len();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        debug_assert!(!b64.starts_with("data:"));
+        self.last_bytes = byte_len;
+        self.last_b64 = Some(b64.clone());
+        Ok((b64, byte_len, target))
+    }
+
+    /// Encodes raw tight BGRA pixels (handy for tests and synthetic frames).
+    #[allow(dead_code)]
+    pub fn encode_bgra(&mut self, bgra: &[u8], w: u32, h: u32) -> Result<(String, usize, (u32, u32))> {
+        let frame = crate::frame::Frame::new(w, h, bgra.to_vec());
+        self.encode_frame(&frame)
+    }
+}
 
 const UNIT_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,7 +261,179 @@ impl Default for DuplexConfig {
     }
 }
 
-/// Default FC-duplex tool declarations exposed to MiniCPM-o 5.5.
+/// Low-level GUI action tools exposed directly to MiniCPM-o 5.5 in `mode=omni`
+/// so the model sees the screen and executes actions itself without calling GPT vision.
+/// Coordinates are normalized integers in `[0, 1000]`.
+pub fn omni_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "click",
+                "description": "在当前屏幕上点击归一化坐标 (x, y)，左上角 (0,0)、右下角 (1000,1000)。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "type": "number",
+                            "description": "归一化横坐标 0-1000"
+                        },
+                        "y": {
+                            "type": "number",
+                            "description": "归一化纵坐标 0-1000"
+                        },
+                        "button": {
+                            "type": "string",
+                            "enum": ["left", "right", "double"],
+                            "description": "可选：点击类型，默认 left"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "简短说明要点击的目标"
+                        }
+                    },
+                    "required": ["x", "y"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "long_press",
+                "description": "在当前屏幕上长按归一化坐标 (x, y)。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number", "description": "归一化横坐标 0-1000" },
+                        "y": { "type": "number", "description": "归一化纵坐标 0-1000" },
+                        "duration_ms": { "type": "integer", "description": "长按毫秒数，默认 600" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["x", "y"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "swipe",
+                "description": "从归一化坐标 (x1, y1) 滑动/拖拽到 (x2, y2)。上滑看下面内容时 y1 > y2。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x1": { "type": "number", "description": "起点横坐标 0-1000" },
+                        "y1": { "type": "number", "description": "起点纵坐标 0-1000" },
+                        "x2": { "type": "number", "description": "终点横坐标 0-1000" },
+                        "y2": { "type": "number", "description": "终点纵坐标 0-1000" },
+                        "duration_ms": { "type": "integer", "description": "滑动耗时毫秒，默认 350" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["x1", "y1", "x2", "y2"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "input_text",
+                "description": "向输入框输入文字；可选提供输入框中心归一化坐标 (x, y) 先聚焦。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "要输入的文字" },
+                        "x": { "type": "number", "description": "可选：输入框横坐标 0-1000" },
+                        "y": { "type": "number", "description": "可选：输入框纵坐标 0-1000" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "press_key",
+                "description": "按系统导航键或常用按键（back/home/recents/enter/esc/tab/backspace/space）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": {
+                            "type": "string",
+                            "description": "按键名：back、home、recents、enter、esc、tab、backspace、space"
+                        },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "open_app",
+                "description": "按名称打开用户设备上的应用程序。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "应用程序名称"
+                        }
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_current_time",
+                "description": "获取用户设备当前的本地时间、时区与日期。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "stop",
+                "description": "立即停止当前正在进行的屏幕操作任务。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }),
+    ]
+}
+
+impl DuplexConfig {
+    /// Builds an `fc_duplex: true`, `mode=omni` configuration using low-level direct tools.
+    pub fn omni(endpoint: String, frame_w: u32, frame_h: u32, max_slice_nums: Option<u8>) -> Self {
+        let slices = max_slice_nums
+            .unwrap_or_else(|| recommended_max_slice_nums(frame_w, frame_h))
+            .clamp(1, 4);
+        Self {
+            endpoint,
+            model: MODELBEST_MODEL.to_string(),
+            mode: DuplexMode::Omni,
+            fc_duplex: true,
+            ref_audio_lang: Some("zh".to_string()),
+            system_prompt: omni_system_prompt(frame_w, frame_h),
+            generate_audio: true,
+            max_slice_nums: Some(slices),
+            tools: omni_tools(),
+            local_barge_in: true,
+            max_reconnects: DEFAULT_MAX_RECONNECTS,
+        }
+    }
+}
+
+/// Default FC-duplex tool declarations exposed to MiniCPM-o 5.5 in `mode=audio`.
 /// Low-level GUI coordinates are bridged via `run_desktop_task` into SayHand's existing
 /// screenshot-model-action closed loop so audio-only mode can still drive desktop/phone actions.
 pub fn default_tools() -> Vec<Value> {
@@ -1187,6 +1513,7 @@ impl MiniCpmRunner {
         let mut last_send_at: Option<Instant> = None;
         let mut assistant_speaking = false;
         let mut first_audio_sent = false;
+        let mut warned_no_frame = false;
         let mut last_unit_sent_at: Option<Instant> = None;
         let mut last_activity = Instant::now();
         let mut unit_tick = tokio::time::interval(UNIT_INTERVAL);
@@ -1248,6 +1575,7 @@ impl MiniCpmRunner {
                             let clean = frame.trim();
                             if !clean.is_empty() && !clean.starts_with("data:") {
                                 *last_jpeg = Some(clean.to_string());
+                                warned_no_frame = false;
                             }
                         }
                     }
@@ -1265,7 +1593,10 @@ impl MiniCpmRunner {
                         match last_jpeg.as_deref() {
                             Some(f) => Some(f),
                             None => {
-                                on_event(DuplexEvent::Warning("omni 模式尚未收到首帧画面，跳过本秒发送".into()));
+                                if !warned_no_frame {
+                                    warned_no_frame = true;
+                                    on_event(DuplexEvent::Warning("omni 模式等待首帧画面后开始发送单元".into()));
+                                }
                                 continue;
                             }
                         }
@@ -1794,5 +2125,327 @@ mod tests {
         assert!(got.contains(&"delta:你好，测试成功。:audio=240".to_string()), "{got:?}");
         assert!(got.contains(&"end:true".to_string()), "{got:?}");
         assert!(got.iter().any(|s| s.starts_with("reconnecting:")), "{got:?}");
+    }
+
+    #[test]
+    fn omni_sizes_slices_coords_and_tools() {
+        assert_eq!(choose_fixed_omni_size(2560, 1440), (1280, 720));
+        assert_eq!(choose_fixed_omni_size(1470, 956), (1106, 720));
+        assert_eq!(choose_fixed_omni_size(1080, 2400), (576, 1280));
+        assert_eq!(choose_fixed_omni_size(1080, 1920), (720, 1280));
+        assert_eq!(choose_fixed_omni_size(640, 360), (640, 360));
+
+        assert_eq!(recommended_max_slice_nums(400, 400), 1);
+        assert_eq!(recommended_max_slice_nums(640, 480), 2);
+        assert_eq!(recommended_max_slice_nums(1280, 720), 4);
+        assert_eq!(recommended_max_slice_nums(576, 1280), 4);
+
+        assert_eq!(norm_to_screen(0.0, 0.0, 0, 0, 1080, 2400), (0, 0));
+        assert_eq!(norm_to_screen(1000.0, 1000.0, 0, 0, 1080, 2400), (1079, 2399));
+        assert_eq!(norm_to_screen(500.0, 500.0, 100, 200, 1001, 2001), (600, 1200));
+        assert_eq!(norm_to_screen(-50.0, 1200.0, 0, 0, 1000, 1000), (0, 999));
+
+        assert!(is_minicpm_model("minicpm-o-5.5"));
+        assert!(is_minicpm_model("minicpm-o-5.5-omni"));
+        assert!(!is_omni_model("minicpm-o-5.5"));
+        assert!(is_omni_model("minicpm-o-5.5-omni"));
+
+        let tools = omni_tools();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for required in ["click", "long_press", "swipe", "input_text", "press_key", "open_app", "get_current_time", "stop"] {
+            assert!(names.contains(&required), "missing {required} in {names:?}");
+        }
+        assert!(!names.contains(&"run_desktop_task"), "omni mode must not expose GPT bridge");
+
+        let cfg = DuplexConfig::omni(MODELBEST_REALTIME_URL.into(), 1280, 720, None);
+        assert_eq!(cfg.mode, DuplexMode::Omni);
+        assert_eq!(cfg.max_slice_nums, Some(4));
+        assert!(cfg.system_prompt.contains("0 到 1000"));
+        assert!(cfg.system_prompt.contains("1280x720"));
+        let init = build_session_init(&cfg);
+        assert_eq!(init["payload"]["fc_duplex"], true);
+        assert_eq!(init["payload"]["max_slice_nums"], 4);
+
+        let mut enc = OmniFrameEncoder::new(70);
+        let img = vec![128u8; 640 * 360 * 4];
+        let (b64_1, len_1, sz_1) = enc.encode_bgra(&img, 640, 360).unwrap();
+        assert!(!b64_1.starts_with("data:") && len_1 > 0);
+        assert_eq!(sz_1, (640, 360));
+        // Even if a subsequent frame has different source dimensions, encoder locks to first size.
+        let big = vec![96u8; 1280 * 720 * 4];
+        let (b64_2, len_2, sz_2) = enc.encode_bgra(&big, 1280, 720).unwrap();
+        assert!(!b64_2.starts_with("data:") && len_2 > 0);
+        assert_eq!(sz_2, (640, 360));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live paid API test against wss://api.modelbest.cn (budget <= 5 min)"]
+    async fn live_audio_vs_omni_benchmark() {
+        fn read_wav_pcm16(path: &str) -> Vec<i16> {
+            let bytes = std::fs::read(path).expect("read wav");
+            let mut off = 12usize;
+            while off + 8 <= bytes.len() {
+                let id = &bytes[off..off + 4];
+                let sz = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+                off += 8;
+                if id == b"data" {
+                    let end = (off + sz).min(bytes.len());
+                    return bytes[off..end]
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                }
+                off += sz + (sz % 2);
+            }
+            panic!("no data chunk in {path}");
+        }
+
+        let key = load_local_key().expect("MINICPM_API_KEY required in ~/.sayhand/minicpm.env");
+        let scratch = std::env::var("OMNI_BENCH_DIR")
+            .unwrap_or_else(|_| "/Users/aplier/.gemini/antigravity-cli/brain/ffdfb18b-c1d4-4a42-a9b1-8aa08e267e7c/scratch".into());
+
+        // ── Part 1: Audio baseline (~12s) ──────────────────────────────────────
+        let q_time = read_wav_pcm16(&format!("{scratch}/q_time.wav"));
+        let (a_tx, a_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let (a_cmd_tx, a_cmd_rx) = mpsc::unbounded_channel::<DuplexCmd>();
+        let (a_stop_tx, a_stop_rx) = oneshot::channel::<()>();
+        let a_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let a_log_c = a_log.clone();
+        let a_connect = Arc::new(Mutex::new(0u64));
+        let a_connect_c = a_connect.clone();
+        let a_first = Arc::new(Mutex::new(None::<u64>));
+        let a_first_c = a_first.clone();
+        let a_rtts = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let a_rtts_c = a_rtts.clone();
+        let a_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+        let a_tools_c = a_tools.clone();
+        let a_spoken = Arc::new(Mutex::new(String::new()));
+        let a_spoken_c = a_spoken.clone();
+        let a_started = Arc::new(Mutex::new(false));
+        let a_started_c = a_started.clone();
+
+        let a_cfg = DuplexConfig {
+            endpoint: MODELBEST_REALTIME_URL.into(),
+            fc_duplex: true,
+            max_reconnects: 0,
+            ..Default::default()
+        };
+        let a_runner = MiniCpmRunner { cfg: a_cfg, key: key.clone() };
+        let a_t0 = Instant::now();
+        let a_task = tokio::spawn(a_runner.run(a_rx, INPUT_RATE, a_cmd_rx, a_stop_rx, move |ev| match ev {
+            DuplexEvent::SessionCreated { session_id, connect_ms } => {
+                *a_connect_c.lock().unwrap() = connect_ms;
+                *a_started_c.lock().unwrap() = true;
+                a_log_c.lock().unwrap().push(format!("audio session_created sid={session_id} connect_ms={connect_ms}"));
+            }
+            DuplexEvent::UnitCommitted { unit_index, rtt_ms } => {
+                if let Some(ms) = rtt_ms {
+                    a_rtts_c.lock().unwrap().push(ms);
+                }
+                let _ = unit_index;
+            }
+            DuplexEvent::SpokenDelta { text, first_audio_ms, .. } => {
+                if let Some(ms) = first_audio_ms {
+                    let mut f = a_first_c.lock().unwrap();
+                    if f.is_none() { *f = Some(ms); }
+                }
+                if !text.is_empty() {
+                    a_spoken_c.lock().unwrap().push_str(&text);
+                }
+            }
+            DuplexEvent::ToolCall(req) => {
+                a_tools_c.lock().unwrap().push(format!("{}({})", req.name, req.arguments));
+                let res = execute_builtin_tool(&req).unwrap_or_else(|| json!({"ok": true}).to_string());
+                let _ = a_cmd_tx.send(DuplexCmd::ToolResult { tool_call_id: req.tool_call_id, content: res });
+            }
+            DuplexEvent::Closed { reason, error } => {
+                a_log_c.lock().unwrap().push(format!("audio closed reason={reason} err={error:?}"));
+            }
+            DuplexEvent::Warning(w) => {
+                a_log_c.lock().unwrap().push(format!("audio warn={w}"));
+            }
+            _ => {}
+        }));
+
+        for _ in 0..80 {
+            if *a_started.lock().unwrap() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(*a_started.lock().unwrap(), "audio session failed to start: {:?}", a_log.lock().unwrap());
+        let _ = a_tx.send(q_time.clone());
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let _ = a_stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
+        let a_dur_s = a_t0.elapsed().as_secs_f64();
+        let mut report = String::new();
+        use std::fmt::Write as _;
+        let _ = writeln!(report, "=== AUDIO BASELINE ===");
+        let _ = writeln!(
+            report,
+            "duration_s={a_dur_s:.2} connect_ms={} first_audio_ms={:?} rtts_ms={:?}",
+            *a_connect.lock().unwrap(),
+            *a_first.lock().unwrap(),
+            *a_rtts.lock().unwrap()
+        );
+        let _ = writeln!(report, "tools={:?}", *a_tools.lock().unwrap());
+        let _ = writeln!(report, "spoken={}", *a_spoken.lock().unwrap());
+        for l in a_log.lock().unwrap().iter() {
+            let _ = writeln!(report, "  {l}");
+        }
+
+        // ── Part 2: Omni direct-control (~42s, well under 5 min cap) ──────────
+        let img = image::open(format!("{scratch}/omni_test_screen.png")).expect("open test screen").to_rgba8();
+        let (iw, ih) = img.dimensions();
+        let mut bgra = Vec::with_capacity((iw * ih * 4) as usize);
+        for px in img.pixels() {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        let mut enc = OmniFrameEncoder::new(72);
+        let (frame_b64, frame_bytes, (fw, fh)) = enc.encode_bgra(&bgra, iw, ih).expect("encode omni frame");
+        let slices = recommended_max_slice_nums(fw, fh);
+
+        let q_blue = read_wav_pcm16(&format!("{scratch}/q_blue.wav"));
+        let q_red = read_wav_pcm16(&format!("{scratch}/q_red.wav"));
+        let q_green = read_wav_pcm16(&format!("{scratch}/q_green.wav"));
+
+        let (o_tx, o_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let (o_cmd_tx, o_cmd_rx) = mpsc::unbounded_channel::<DuplexCmd>();
+        let (o_stop_tx, o_stop_rx) = oneshot::channel::<()>();
+        let _ = o_cmd_tx.send(DuplexCmd::VideoFrame(frame_b64.clone()));
+
+        let o_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let o_log_c = o_log.clone();
+        let o_connect = Arc::new(Mutex::new(0u64));
+        let o_connect_c = o_connect.clone();
+        let o_first = Arc::new(Mutex::new(None::<u64>));
+        let o_first_c = o_first.clone();
+        let o_rtts = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let o_rtts_c = o_rtts.clone();
+        let o_tools = Arc::new(Mutex::new(Vec::<(u64, String, Value)>::new()));
+        let o_tools_c = o_tools.clone();
+        let o_spoken = Arc::new(Mutex::new(String::new()));
+        let o_spoken_c = o_spoken.clone();
+        let o_started = Arc::new(Mutex::new(false));
+        let o_started_c = o_started.clone();
+        let o_t0 = Instant::now();
+
+        let o_cfg = DuplexConfig::omni(MODELBEST_REALTIME_URL.into(), fw, fh, Some(slices));
+        let o_runner = MiniCpmRunner { cfg: o_cfg, key };
+        let o_task = tokio::spawn(o_runner.run(o_rx, INPUT_RATE, o_cmd_rx, o_stop_rx, move |ev| match ev {
+            DuplexEvent::SessionCreated { session_id, connect_ms } => {
+                *o_connect_c.lock().unwrap() = connect_ms;
+                *o_started_c.lock().unwrap() = true;
+                o_log_c.lock().unwrap().push(format!("omni session_created sid={session_id} connect_ms={connect_ms}"));
+            }
+            DuplexEvent::UnitCommitted { rtt_ms, .. } => {
+                if let Some(ms) = rtt_ms {
+                    o_rtts_c.lock().unwrap().push(ms);
+                }
+            }
+            DuplexEvent::SpokenDelta { text, first_audio_ms, .. } => {
+                if let Some(ms) = first_audio_ms {
+                    let mut f = o_first_c.lock().unwrap();
+                    if f.is_none() { *f = Some(ms); }
+                }
+                if !text.is_empty() {
+                    o_spoken_c.lock().unwrap().push_str(&text);
+                }
+            }
+            DuplexEvent::ToolCall(req) => {
+                let elapsed_ms = o_t0.elapsed().as_millis() as u64;
+                o_tools_c.lock().unwrap().push((elapsed_ms, req.name.clone(), req.arguments.clone()));
+                let res = execute_builtin_tool(&req).unwrap_or_else(|| {
+                    json!({ "ok": true, "action": req.name, "executed": true }).to_string()
+                });
+                let _ = o_cmd_tx.send(DuplexCmd::ToolResult { tool_call_id: req.tool_call_id, content: res });
+            }
+            DuplexEvent::ToolCallParseError { tool_call_id, message } => {
+                o_log_c.lock().unwrap().push(format!("omni tool_parse_err id={tool_call_id} msg={message}"));
+            }
+            DuplexEvent::Closed { reason, error } => {
+                o_log_c.lock().unwrap().push(format!("omni closed reason={reason} err={error:?}"));
+            }
+            DuplexEvent::Warning(w) => {
+                o_log_c.lock().unwrap().push(format!("omni warn={w}"));
+            }
+            _ => {}
+        }));
+
+        for _ in 0..100 {
+            if *o_started.lock().unwrap() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(*o_started.lock().unwrap(), "omni session failed to start: {:?}", o_log.lock().unwrap());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = o_tx.send(q_blue);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let _ = o_tx.send(q_red);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let _ = o_tx.send(q_green);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let _ = o_tx.send(q_time);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let _ = o_stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), o_task).await;
+        let o_dur_s = o_t0.elapsed().as_secs_f64();
+
+        let _ = writeln!(report, "=== OMNI DIRECT TEST ===");
+        let _ = writeln!(
+            report,
+            "frame={}x{} slices={slices} jpeg_bytes={frame_bytes} ({:.1} KB) b64_len={}",
+            fw,
+            fh,
+            frame_bytes as f64 / 1024.0,
+            frame_b64.len()
+        );
+        let _ = writeln!(
+            report,
+            "duration_s={o_dur_s:.2} est_credits={:.3} connect_ms={} first_audio_ms={:?} rtts_ms={:?}",
+            o_dur_s / 60.0 * 0.45,
+            *o_connect.lock().unwrap(),
+            *o_first.lock().unwrap(),
+            *o_rtts.lock().unwrap()
+        );
+        let _ = writeln!(report, "spoken={}", *o_spoken.lock().unwrap());
+
+        let targets = [
+            ("确认(蓝)", (180, 220, 420, 310)),
+            ("设置(红)", (840, 480, 1080, 570)),
+            ("搜索(绿)", (500, 120, 760, 200)),
+        ];
+        for (ms, name, args) in o_tools.lock().unwrap().iter() {
+            let mut extra = String::new();
+            if let (Some(nx), Some(ny)) = (args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64)) {
+                let (px, py) = norm_to_screen(nx, ny, 0, 0, 1280, 720);
+                let mut hit = "MISS";
+                let mut best_err = f64::MAX;
+                let mut best_name = "";
+                for (tname, (x0, y0, x1, y1)) in targets {
+                    let cx = (x0 + x1) as f64 / 2.0;
+                    let cy = (y0 + y1) as f64 / 2.0;
+                    let dist = ((px as f64 - cx).powi(2) + (py as f64 - cy).powi(2)).sqrt();
+                    if dist < best_err {
+                        best_err = dist;
+                        best_name = tname;
+                    }
+                    if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+                        hit = tname;
+                    }
+                }
+                extra = format!(" -> px=({px},{py}) hit={hit} nearest={best_name} err_px={best_err:.1}");
+            }
+            let _ = writeln!(report, "  tool @{ms}ms: {name} {args}{extra}");
+        }
+        for l in o_log.lock().unwrap().iter() {
+            let _ = writeln!(report, "  {l}");
+        }
+        let report_path = format!("{scratch}/omni_bench_result.txt");
+        let _ = std::fs::write(&report_path, &report);
+        print!("{report}");
     }
 }
