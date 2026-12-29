@@ -1,9 +1,36 @@
 # TASK_STATE
 
 ## 当前状态
-- **M0–M5 全部里程碑已完成**；已完成实机修复分支 **`fix-permission-prompt`**（启动/重试主动弹出 macOS 辅助功能及全部 TCC 系统授权弹窗，补齐 `Info.plist` 说明并重打 `dist/` 包），待合并 `mac-port` 并推送 `origin`。
+- **M0–M5 与 `fix-permission-prompt` 已完成并合并至 `mac-port`**；当前在分支 **`feat-quota-display`** 完成额度与预算展示优化（诚实区分官方真实余额与预算估算、OpenAI 官方 Costs 接口、自动刷新与退避重试、悬浮窗同步展示与密钥脱敏），**仅本地提交，未推送 `origin`**，待用户确认是否合并回 `mac-port`、重打 `dist/` 包并推送。
 
-## 本次修复（`fix-permission-prompt`）
+## 本次功能（`feat-quota-display`）
+1. **OpenAI 官方接口核实结论**：
+   - OpenAI **未提供**查询账户剩余预付余额或赠送额度（promotional / grant credits）的官方公开 API；旧 `/v1/dashboard/billing/credit_grants` 与 `/v1/dashboard/billing/subscription` 已弃用且仅限网页端会话，本程序**严禁调用**且不绕过权限。
+   - 唯一官方账单支出接口为 `GET /v1/organization/costs`（Administration API）：需 Organization Admin API Key（`sk-admin-...`，含 `api.usage.read` 权限），普通项目 Key（`sk-proj-...`）无权访问；返回按天（`1d`）聚合的历史支出，存在服务端延迟，不包含剩余余额与赠送额度。
+   - DeepSeek 官方 `GET /user/balance` 支持实时读取真实账户余额（含 `granted_balance` 赠送余额与充值余额）。
+2. **核心实现**：
+   - `src/quota.rs`（新增）：`Snapshot` 增加 `real_balance_available`、`real_balance_text`、`real_balance_reason`、`official_used`、`local_used`；OpenAI 一律标为 `real_balance_available = false` / `无法获取` 并注明赠送额度不可查，区分 `official_used`（`/v1/organization/costs`，`delayed = true`）与 `local_used`（`costs.jsonl`）；支持手动即时刷新 `refresh_now()`、周期自动刷新（30–3600s 或关闭）、2s 本地账本监听、瞬态错误退避重试 `[15, 30, 60, 120, 300]s`（权限 401/403 不重试风暴）及 `redact_secrets()` 全链路密钥脱敏。
+   - `src/config.rs` & `defaults/settings.toml`：扩展 `[budget]` 字段 `refresh_s = 300`、`since = ""`、`show_on_ball = true` 及校验测试。
+   - `src/ledger.rs`：新增只读无锁 `ledger::summary()` 统计 OpenAI / DeepSeek 区间与今日消费。
+   - `src/accounts.rs`：新增 `set_budget`、`set_admin_key`、`cut_admin_key`（Admin Key 走系统 Keychain/DPAPI，绝不写入 `settings.toml`）。
+   - `src/key.rs`：补充 `sk-admin-...` 脱敏单测。
+   - `src/ball.rs`：悬浮窗同步展示简洁额度与更新时间（`· HH:MM`），支持 `预算估算余` / `预算估算超支`（预警红字）/ `余额无法获取 · 官用` / `余额无法获取 · 本地用` / `真实余额无法获取` / `真实余额 ¥...`，保持 `hidden=true` 隐身且不遮挡 `Stop`/`Yes`/`No`/`Mend` 按钮。
+   - `src/app.rs`、`src/macos/settings_window.rs`、`src/settings_window.rs`、`src/main.rs`：挂载 `quota::Tracker`，订阅广播同时更新悬浮窗与设置窗口；双端处理 `quota` / `quota_refresh` / `quota_budget` / `quota_admin_key` 消息。
+   - `assets/settings.html`：新增中英双语「额度与预算」页面，顶部专列「官方真实余额（含赠送额度）」状态行（OpenAI 显示 `无法获取` + `官方账单 ↗` 按钮），下方清晰拆分 `总金额` / `官方已用 (Costs)` 或 `本地已用` / `剩余（预算估算）`，无任何外部 URL。
+3. **验证结果**：
+   - `cargo build`：**0 errors, 8 warnings**（零新增警告）。
+   - `cargo test`：**505 passed, 0 failed, 7 ignored**（`settings_window`、`quota`、`ball`、`accounts`、`config`、`ledger`、`key` 全部通过）。
+   - **视觉目检**（已用 `read_file` 实看 5 张最终渲染 PNG）：
+     - `quota-settings-page.png`：WKWebView 实拍，顶部「官方真实余额（含赠送额度）→ 无法获取」与「官方账单 ↗」清晰醒目，提示文案单行无孤字，全部表单项对齐无滚动遮挡。
+     - `quota-ball-{idle,active,warn,unavail}.png`：闲置、聆听中（不遮挡 Stop 按钮）、超支红字、未设预算「余额无法获取 · 官用 $4.50 · 19:05」四态均清晰无裁切。
+4. **修改文件列表（`feat-quota-display`）**：
+   - `assets/settings.html`, `defaults/settings.toml`, `TASK_STATE.md`
+   - `src/{accounts,agent_tests,app,ball,config,key,ledger,listener,main,quota,settings_window}.rs`
+   - `src/macos/settings_window.rs`
+5. **待办 / 下一步**：
+   - 等待用户确认是否将 `feat-quota-display` 合并回 `mac-port`、重新打包 `dist/`（`.app`/`.dmg`/`.zip`）并推送至 `origin`。
+
+## 历史记录（`fix-permission-prompt`）
 1. **根因**：此前 `app::start` 启动 `SayHand.app` 与点击「重试」时均未调用 `permissions::prompt_missing`，仅在 `input_hook::start` 之后调用只读的 `check_and_warn`，且 `prompt_missing` 中 `need_execute && !status.accessibility` 在非执行模式下跳过无障碍弹窗；`sh_request_microphone_access` 存在 5s 同步信号量阻塞。
 2. **修复内容**：
    - `src/macos/bridge.m`：`sh_is_accessibility_trusted(true)` 改为线程安全调用 `AXIsProcessTrustedWithOptions(@{kAXTrustedCheckOptionPrompt: @YES})`（非主线程自动 `dispatch_async` 回主队列弹窗）；`sh_request_microphone_access` 移除 5s 阻塞改为异步请求。

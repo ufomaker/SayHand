@@ -306,12 +306,20 @@ pub struct Transcribe {
     pub streaming_usd_per_hour: f64,
 }
 
-section!(Budget { daily_usd: f64 = 0.0, total_usd: f64 = 0.0 });
+section!(Budget { daily_usd: f64 = 0.0, total_usd: f64 = 0.0, refresh_s: u64 = 300, since: String = String::new(), show_on_ball: bool = true });
 
 impl Budget {
     /// The user's own runs only count. Runs with test material, which nobody may be watching, stop at 3 USD a day unless the config names a limit.
     pub fn for_tests(&self) -> Self {
-        if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
+        if self.daily_usd > 0.0 || self.total_usd > 0.0 {
+            self.clone()
+        } else {
+            Self { daily_usd: 3.0, ..self.clone() }
+        }
+    }
+
+    pub fn effective_refresh_s(&self) -> u64 {
+        if self.refresh_s == 0 { 0 } else { self.refresh_s.clamp(30, 3600) }
     }
 }
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
@@ -576,6 +584,16 @@ impl Config {
         // no other program gets to see it, so what the executor types meanwhile does not become a shortcut
         if crate::keys::to_hold(&k.talk).is_none() {
             return Err(format!("[hotkeys] talk = \"{}\" 不可用：需为不产生输入的单个键，例如 \"f8\"、\"right_ctrl\"、\"mouse4\"", k.talk));
+        }
+        if !self.budget.daily_usd.is_finite() || self.budget.daily_usd < 0.0 {
+            return Err(format!("[budget] daily_usd 不能为负数，当前为 {}", self.budget.daily_usd));
+        }
+        if !self.budget.total_usd.is_finite() || self.budget.total_usd < 0.0 {
+            return Err(format!("[budget] total_usd 不能为负数，当前为 {}", self.budget.total_usd));
+        }
+        let since = self.budget.since.trim();
+        if !since.is_empty() && chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").is_err() {
+            return Err(format!("[budget] since = \"{since}\" 格式应为 YYYY-MM-DD 或留空"));
         }
         Ok(())
     }
@@ -869,7 +887,10 @@ mod tests {
         let b = Budget::default();
         assert_eq!((b.daily_usd, b.total_usd), (0.0, 0.0));
         assert_eq!(b.for_tests().daily_usd, 3.0);
-        assert_eq!(Budget { daily_usd: 0.0, total_usd: 10.0 }.for_tests().daily_usd, 0.0, "a named limit stays as it is");
+        assert_eq!(Budget { daily_usd: 0.0, total_usd: 10.0, ..Default::default() }.for_tests().daily_usd, 0.0, "a named limit stays as it is");
+        assert_eq!(Budget { refresh_s: 5, ..Default::default() }.effective_refresh_s(), 30);
+        assert_eq!(Budget { refresh_s: 99_999, ..Default::default() }.effective_refresh_s(), 3600);
+        assert_eq!(Budget { refresh_s: 0, ..Default::default() }.effective_refresh_s(), 0);
     }
 
     #[test]
@@ -912,6 +933,9 @@ mod tests {
             ("[mouse]\nsize = 500", "12–64"),
             ("[mouse]\nstroke_ms = 5", "20–120"),
             ("[hotkeys]\ntoggle = \"ctrl+banana\"", "banana"),
+            ("[budget]\ntotal_usd = -1.0", "total_usd"),
+            ("[budget]\ndaily_usd = -0.5", "daily_usd"),
+            ("[budget]\nsince = \"2026/01/01\"", "YYYY-MM-DD"),
         ] {
             assert!(wrong(text).contains(part), "{text}");
         }

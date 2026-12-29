@@ -165,6 +165,7 @@ mod tests {
     fn redacts() {
         let k = Key::fake("secret-value");
         assert_eq!(k.redact("a secret-value b sk-proj-Ab_1*** c"), "a [key] b [key] c");
+        assert_eq!(k.redact("admin sk-admin-XYZ_987654 end"), "admin [key] end");
         assert!(!format!("{:?}", k.bearer()).contains("secret"));
     }
 }

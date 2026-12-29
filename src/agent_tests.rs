@@ -36,7 +36,7 @@ fn rig(name: &str) -> Rig {
     let mut cfg = Config::default();
     cfg.provider.live = crate::config::GPT_LIVE.into();
     let log = Log::open(&dir, true).unwrap();
-    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
+    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
     let key = Key::fake("test");
     let vision = Vision { http: crate::vision::client().unwrap(), auth: Auth::Key(key.clone()), provider: cfg.provider.clone(), quality: 85, prompts: Default::default(), case: Case { screens: true, ask_first: true, ..Case::default() }, line: None };
     let vision = Vision { provider: crate::config::Provider { url: "http://127.0.0.1:9/".into(), ..vision.provider.clone() }, ..vision };
@@ -2888,7 +2888,7 @@ impl Rig {
     /// People talk for so long, and the model finds every time that it is not meant.
     fn chat(&mut self, s: u64) {
         // so many questions reach the limit of the rig
-        self.a.ledger = Ledger::open(&self.dir.join("costs.jsonl"), Budget { daily_usd: 0.0, total_usd: 0.0 }, Default::default()).unwrap();
+        self.a.ledger = Ledger::open(&self.dir.join("costs.jsonl"), Budget { daily_usd: 0.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
         for _ in 0..s / 2 {
             self.talk("他们家的面还不错");
             self.a.task.last_heard -= Duration::from_millis(10);

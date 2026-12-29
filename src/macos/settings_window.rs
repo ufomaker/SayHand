@@ -20,6 +20,17 @@ const HTML: &str = include_str!("../../assets/settings.html");
 static OPEN_PTR: AtomicUsize = AtomicUsize::new(0);
 static WANTED: Mutex<&'static str> = Mutex::new("");
 
+pub fn push_quota(snap: &crate::quota::Snapshot) {
+    let p = OPEN_PTR.load(Ordering::SeqCst);
+    if p == 0 {
+        return;
+    }
+    let msg = json!({"say": "quota", "quota": snap});
+    if let Ok(c) = CString::new(msg.to_string()) {
+        unsafe { ui_bridge::sh_settings_post_json(p as *mut c_void, c.as_ptr()) };
+    }
+}
+
 pub fn is_open() -> bool {
     OPEN_PTR.load(Ordering::SeqCst) != 0
 }
@@ -309,6 +320,7 @@ impl WinState {
             "ready" => {
                 self.ready.store(true, Ordering::Relaxed);
                 self.send_state();
+                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
                 let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
                 let p = self.ptr.load(Ordering::SeqCst);
                 if p != 0 {
@@ -384,6 +396,59 @@ impl WinState {
             "balance" => {
                 let app = self.app.clone();
                 self.later(async move { json!({"say": "balance", "text": app.accounts().balance().await.unwrap_or_default()}) });
+            }
+            "quota" => {
+                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
+            }
+            "quota_refresh" => {
+                let app = self.app.clone();
+                self.later(async move {
+                    let snap = app.quota.refresh_now().await;
+                    json!({"say": "quota", "quota": snap})
+                });
+            }
+            "quota_budget" => {
+                let total_usd = m["total_usd"].as_f64().unwrap_or(0.0);
+                let since = m["since"].as_str().unwrap_or("");
+                let refresh_s = m["refresh_s"].as_u64().unwrap_or(300);
+                let show_on_ball = m["show_on_ball"].as_bool().unwrap_or(true);
+                match self.app.accounts().set_budget(total_usd, since, refresh_s, show_on_ball) {
+                    Ok(()) => {
+                        self.app.changed(false);
+                        self.app.quota.sync_local();
+                        self.send_state();
+                        self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
+                        let app = self.app.clone();
+                        self.later(async move {
+                            let snap = app.quota.refresh_now().await;
+                            json!({"say": "quota", "quota": snap})
+                        });
+                    }
+                    Err(e) => {
+                        self.say(&json!({"say": "quota_err", "why": format!("{e:#}")}));
+                    }
+                }
+            }
+            "quota_admin_key" => {
+                let clear = m["clear"].as_bool().unwrap_or(false);
+                let res = if clear {
+                    self.app.accounts().cut_admin_key()
+                } else {
+                    self.app.accounts().set_admin_key(s("key"))
+                };
+                match res {
+                    Ok(()) => {
+                        self.app.quota.poke();
+                        let app = self.app.clone();
+                        self.later(async move {
+                            let snap = app.quota.refresh_now().await;
+                            json!({"say": "quota", "quota": snap})
+                        });
+                    }
+                    Err(e) => {
+                        self.say(&json!({"say": "quota_err", "why": crate::quota::redact_secrets(&format!("{e:#}"))}));
+                    }
+                }
             }
             "paste" => {
                 if let Some(text) = ui_bridge::clipboard_read() {
