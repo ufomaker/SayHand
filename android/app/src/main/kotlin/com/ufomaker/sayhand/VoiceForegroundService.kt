@@ -13,8 +13,12 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -27,22 +31,41 @@ import kotlin.math.abs
  */
 class VoiceForegroundService : Service() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
-    private val keepRecording = AtomicBoolean(false)
+    private var loopActiveFlag: AtomicBoolean? = null
+    private val activeCaptureId = AtomicLong(0L)
+    private var activePttServiceToken: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        Log.i(TAG, "onStartCommand action=$action startId=$startId isRunning=$isRunning mode=$currentMode")
+        when (action) {
             ACTION_START_PTT -> startMode(intent, MODE_PTT)
-            ACTION_START_OPEN_MIC -> startMode(intent, MODE_OPEN_MIC)
+            ACTION_START_OPEN_MIC -> {
+                activePttServiceToken = 0L
+                startMode(intent, MODE_OPEN_MIC)
+            }
             ACTION_STOP_PTT -> {
+                val intentToken = intent.getLongExtra(EXTRA_PTT_TOKEN, 0L)
+                if (intentToken != 0L && activePttServiceToken != 0L && intentToken != activePttServiceToken) {
+                    Log.i(TAG, "ignore stale ACTION_STOP_PTT token=$intentToken active=$activePttServiceToken")
+                    return START_NOT_STICKY
+                }
+                if (currentMode != MODE_PTT) {
+                    Log.i(TAG, "ignore ACTION_STOP_PTT because currentMode=$currentMode")
+                    return START_NOT_STICKY
+                }
+                activePttServiceToken = 0L
                 stopAudioLoop()
                 if (SayHandCore.isLoaded) {
                     try {
                         SayHandCore.nativeStopVoiceSession()
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "nativeStopVoiceSession failed: ${t.javaClass.simpleName}: ${t.message}")
                     }
                 }
                 isRunning = false
@@ -52,7 +75,8 @@ class VoiceForegroundService : Service() {
                 removeForegroundAndStop()
             }
             ACTION_STOP -> {
-                stopEverything()
+                activePttServiceToken = 0L
+                stopEverything(preserveError = false)
                 removeForegroundAndStop()
             }
             else -> return START_NOT_STICKY
@@ -61,12 +85,16 @@ class VoiceForegroundService : Service() {
     }
 
     private fun startMode(intent: Intent, mode: String) {
+        val pttToken = if (mode == MODE_PTT) intent.getLongExtra(EXTRA_PTT_TOKEN, 0L) else 0L
+
         if (!SayHandCore.hasRecordAudioPermission(this)) {
-            lastError = "缺少麦克风权限 (RECORD_AUDIO)，请先在权限引导页授权"
+            setError("缺少麦克风权限 (RECORD_AUDIO)，请先在权限引导页授权")
             isRunning = false
             currentMode = MODE_IDLE
+            activePttServiceToken = 0L
             notifyStateChanged()
-            removeForegroundAndStop()
+            // Do not call startForeground(MICROPHONE) without RECORD_AUDIO (throws SecurityException on API 34+).
+            stopSelf()
             return
         }
 
@@ -83,11 +111,27 @@ class VoiceForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notif)
             }
         } catch (t: Throwable) {
-            lastError = "启动麦克风前台服务失败: ${t.javaClass.simpleName}: ${t.message}"
+            setError("启动麦克风前台服务失败（若在澎湃OS后台触发，请检查自启动/后台录音权限）: ${t.javaClass.simpleName}: ${t.message}")
+            isRunning = false
+            currentMode = MODE_IDLE
+            activePttServiceToken = 0L
+            notifyStateChanged()
+            stopSelf()
+            return
+        }
+
+        // If the user already released PTT before the service finished starting, stop cleanly now
+        // (after startForeground has already satisfied the Android 8+ FGS timing contract).
+        if (mode == MODE_PTT && pttToken != 0L && activePttToken.get() != pttToken) {
+            Log.i(TAG, "PTT released before startMode completed token=$pttToken active=${activePttToken.get()}")
+            if (isRunning && currentMode == MODE_OPEN_MIC) {
+                return
+            }
+            activePttServiceToken = 0L
             isRunning = false
             currentMode = MODE_IDLE
             notifyStateChanged()
-            stopSelf()
+            removeForegroundAndStop()
             return
         }
 
@@ -97,9 +141,24 @@ class VoiceForegroundService : Service() {
         val requestedRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, SayHandCore.configuredSampleRate())
             .let { if (it == 48000) 48000 else 16000 }
 
-        val opened = openAudioRecord(requestedRate)
+        val (opened, openDiag) = openAudioRecord(requestedRate)
         if (opened == null) {
-            lastError = "AudioRecord 初始化失败（16k/48k 均不可用）"
+            setError("AudioRecord 初始化失败：$openDiag")
+            isRunning = false
+            currentMode = MODE_IDLE
+            activePttServiceToken = 0L
+            notifyStateChanged()
+            removeForegroundAndStop()
+            return
+        }
+
+        val (record, actualRate, readBufSize) = opened
+
+        // Re-check release race in case openAudioRecord() took tens of milliseconds.
+        if (mode == MODE_PTT && pttToken != 0L && activePttToken.get() != pttToken) {
+            Log.i(TAG, "PTT released during openAudioRecord token=$pttToken active=${activePttToken.get()}")
+            releaseAudioRecordQuietly(record)
+            activePttServiceToken = 0L
             isRunning = false
             currentMode = MODE_IDLE
             notifyStateChanged()
@@ -107,9 +166,36 @@ class VoiceForegroundService : Service() {
             return
         }
 
-        val (record, actualRate, readBufSize) = opened
+        // Start AudioRecord BEFORE starting the Rust session so startRecording failures
+        // preserve their real error message instead of being overwritten by "未采集到音频数据".
+        try {
+            record.startRecording()
+        } catch (t: Throwable) {
+            releaseAudioRecordQuietly(record)
+            setError("AudioRecord.startRecording 失败（若在澎湃OS后台，请检查后台录音权限）: ${t.javaClass.simpleName}: ${t.message}")
+            isRunning = false
+            currentMode = MODE_IDLE
+            activePttServiceToken = 0L
+            notifyStateChanged()
+            removeForegroundAndStop()
+            return
+        }
+
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            val state = record.recordingState
+            releaseAudioRecordQuietly(record)
+            setError("AudioRecord 未进入录音状态 (recordingState=$state)，可能被系统麦克风开关/澎湃OS后台限制或其它应用占用")
+            isRunning = false
+            currentMode = MODE_IDLE
+            activePttServiceToken = 0L
+            notifyStateChanged()
+            removeForegroundAndStop()
+            return
+        }
+
         audioRecord = record
         activeSampleRate = actualRate
+        activePttServiceToken = if (mode == MODE_PTT) pttToken else 0L
         currentMode = mode
         isRunning = true
         lastError = ""
@@ -126,33 +212,37 @@ class VoiceForegroundService : Service() {
                 )
                 SayHandCore.nativeStartVoiceSession(mode, actualRate)
             } catch (t: Throwable) {
-                lastError = "Rust 语音会话启动异常: ${t.javaClass.simpleName}: ${t.message}"
+                setError("Rust 语音会话启动异常: ${t.javaClass.simpleName}: ${t.message}")
             }
         }
 
-        keepRecording.set(true)
-        try {
-            record.startRecording()
-        } catch (t: Throwable) {
-            lastError = "AudioRecord.startRecording 失败: ${t.javaClass.simpleName}: ${t.message}"
-            stopEverything()
-            removeForegroundAndStop()
-            return
-        }
-
+        val loopId = activeCaptureId.incrementAndGet()
+        val loopActive = AtomicBoolean(true)
+        loopActiveFlag = loopActive
+        Log.i(TAG, "capture started mode=$mode rate=$actualRate bufShorts=$readBufSize loopId=$loopId token=$pttToken")
         notifyStateChanged()
 
-        captureThread = thread(name = "SayHandAudioCapture", isDaemon = true) {
+        captureThread = thread(name = "SayHandAudioCapture-$loopId", isDaemon = true) {
             val buf = ShortArray(readBufSize.coerceAtLeast(1024))
             var lastUiPushMs = 0L
-            while (keepRecording.get()) {
+            var consecutiveZeros = 0
+            var totalSamples = 0L
+            var unexpectedErr: String? = null
+
+            while (loopActive.get() && activeCaptureId.get() == loopId) {
                 val n = try {
                     record.read(buf, 0, buf.size)
                 } catch (t: Throwable) {
-                    lastError = "音频读取异常: ${t.javaClass.simpleName}: ${t.message}"
+                    if (loopActive.get() && activeCaptureId.get() == loopId) {
+                        unexpectedErr = "音频读取异常: ${t.javaClass.simpleName}: ${t.message}"
+                    }
                     break
                 }
+                if (!loopActive.get() || activeCaptureId.get() != loopId) break
+
                 if (n > 0) {
+                    consecutiveZeros = 0
+                    totalSamples += n
                     val lvl = if (SayHandCore.isLoaded) {
                         try {
                             SayHandCore.nativePushPcm16(buf, n, actualRate)
@@ -170,34 +260,60 @@ class VoiceForegroundService : Service() {
                         lastUiPushMs = now
                         notifyStateChanged()
                     }
-                } else if (n < 0) {
-                    lastError = "AudioRecord.read 返回错误码 $n"
+                } else if (n == 0) {
+                    consecutiveZeros += 1
+                    if (consecutiveZeros >= MAX_CONSECUTIVE_ZERO_READS) {
+                        unexpectedErr = "AudioRecord.read 连续 $consecutiveZeros 次返回 0，可能被系统/澎湃OS静默拦截或麦克风被占用"
+                        break
+                    }
+                    try {
+                        Thread.sleep(5L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                } else {
+                    unexpectedErr = "AudioRecord.read 返回错误码 ${audioReadErrorName(n)} ($n)"
                     break
                 }
             }
-            if (keepRecording.get()) {
-                // Loop exited unexpectedly
-                isRunning = false
-                currentMode = MODE_IDLE
-                notifyStateChanged()
+
+            Log.i(TAG, "capture loop exit loopId=$loopId totalSamples=$totalSamples err=$unexpectedErr")
+            if (unexpectedErr != null && loopActive.get() && activeCaptureId.get() == loopId) {
+                val errMsg = unexpectedErr
+                setError(errMsg)
+                mainHandler.post {
+                    if (activeCaptureId.get() == loopId) {
+                        activePttServiceToken = 0L
+                        stopEverything(preserveError = true)
+                        removeForegroundAndStop()
+                    }
+                }
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun openAudioRecord(preferredRate: Int): Triple<AudioRecord, Int, Int>? {
+    private fun openAudioRecord(preferredRate: Int): Pair<Triple<AudioRecord, Int, Int>?, String> {
         val rates = if (preferredRate == 48000) listOf(48000, 16000) else listOf(16000, 48000)
-        val sources = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
+            MediaRecorder.AudioSource.MIC to "MIC",
+            MediaRecorder.AudioSource.DEFAULT to "DEFAULT",
+        )
+        val attempts = mutableListOf<String>()
         for (rate in rates) {
             val minBytes = AudioRecord.getMinBufferSize(
                 rate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
-            if (minBytes <= 0) continue
+            if (minBytes <= 0) {
+                attempts += "${rate}Hz:minBuf=$minBytes"
+                continue
+            }
             val chunkShorts = (rate * 40) / 1000 // 40ms frame
             val bufferBytes = maxOf(minBytes * 2, chunkShorts * 2 * 4)
-            for (src in sources) {
+            for ((src, srcName) in sources) {
                 try {
                     val rec = AudioRecord(
                         src,
@@ -207,14 +323,40 @@ class VoiceForegroundService : Service() {
                         bufferBytes,
                     )
                     if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                        return Triple(rec, rate, chunkShorts)
+                        Log.i(TAG, "openAudioRecord ok rate=$rate source=$srcName bufferBytes=$bufferBytes")
+                        return Triple(rec, rate, chunkShorts) to ""
                     }
+                    attempts += "${rate}Hz/$srcName:state=${rec.state}"
                     rec.release()
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    attempts += "${rate}Hz/$srcName:${t.javaClass.simpleName}:${t.message}"
                 }
             }
         }
-        return null
+        val summary = attempts.joinToString("; ")
+        Log.e(TAG, "openAudioRecord failed: $summary")
+        return null to summary
+    }
+
+    private fun releaseAudioRecordQuietly(rec: AudioRecord) {
+        try {
+            if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                rec.stop()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            rec.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun audioReadErrorName(code: Int): String = when (code) {
+        AudioRecord.ERROR_INVALID_OPERATION -> "ERROR_INVALID_OPERATION"
+        AudioRecord.ERROR_BAD_VALUE -> "ERROR_BAD_VALUE"
+        AudioRecord.ERROR_DEAD_OBJECT -> "ERROR_DEAD_OBJECT"
+        AudioRecord.ERROR -> "ERROR"
+        else -> "UNKNOWN"
     }
 
     private fun computePeak(buf: ShortArray, count: Int): Float {
@@ -227,20 +369,13 @@ class VoiceForegroundService : Service() {
     }
 
     private fun stopAudioLoop() {
-        keepRecording.set(false)
+        activeCaptureId.incrementAndGet()
+        loopActiveFlag?.set(false)
+        loopActiveFlag = null
         val rec = audioRecord
         audioRecord = null
         if (rec != null) {
-            try {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
-            } catch (_: Throwable) {
-            }
-            try {
-                rec.release()
-            } catch (_: Throwable) {
-            }
+            releaseAudioRecordQuietly(rec)
         }
         val th = captureThread
         captureThread = null
@@ -253,13 +388,17 @@ class VoiceForegroundService : Service() {
         currentLevel = 0f
     }
 
-    private fun stopEverything() {
+    private fun stopEverything(preserveError: Boolean = false) {
+        val savedError = if (preserveError) lastError else ""
         stopAudioLoop()
         if (SayHandCore.isLoaded) {
             try {
                 SayHandCore.nativeStopVoiceSession()
             } catch (_: Throwable) {
             }
+        }
+        if (preserveError && savedError.isNotEmpty()) {
+            lastError = savedError
         }
         isRunning = false
         currentMode = MODE_IDLE
@@ -278,7 +417,9 @@ class VoiceForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopEverything()
+        Log.i(TAG, "onDestroy isRunning=$isRunning mode=$currentMode")
+        activePttServiceToken = 0L
+        stopEverything(preserveError = lastError.isNotEmpty())
         super.onDestroy()
     }
 
@@ -331,11 +472,13 @@ class VoiceForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "SayHandVoice"
         const val ACTION_START_PTT = "com.ufomaker.sayhand.action.VOICE_START_PTT"
         const val ACTION_STOP_PTT = "com.ufomaker.sayhand.action.VOICE_STOP_PTT"
         const val ACTION_START_OPEN_MIC = "com.ufomaker.sayhand.action.VOICE_START_OPEN_MIC"
         const val ACTION_STOP = "com.ufomaker.sayhand.action.VOICE_STOP"
         const val EXTRA_SAMPLE_RATE = "sample_rate"
+        const val EXTRA_PTT_TOKEN = "ptt_token"
 
         const val MODE_IDLE = "idle"
         const val MODE_PTT = "ptt"
@@ -343,6 +486,11 @@ class VoiceForegroundService : Service() {
 
         private const val CHANNEL_ID = "sayhand_voice_capture"
         private const val NOTIFICATION_ID = 1002
+        private const val MAX_CONSECUTIVE_ZERO_READS = 60
+
+        private val pttSeq = AtomicLong(0L)
+        private val activePttToken = AtomicLong(0L)
+        val errorSeq = AtomicLong(0L)
 
         @Volatile
         var isRunning: Boolean = false
@@ -367,39 +515,101 @@ class VoiceForegroundService : Service() {
         @Volatile
         var onStateChanged: (() -> Unit)? = null
 
+        private fun setError(msg: String) {
+            lastError = msg
+            errorSeq.incrementAndGet()
+            Log.e(TAG, msg)
+        }
+
         private fun notifyStateChanged() {
             onStateChanged?.invoke()
         }
 
-        fun startPtt(context: Context, sampleRate: Int = SayHandCore.configuredSampleRate()) {
+        /**
+         * Requests a PTT foreground microphone session.
+         * Returns a non-zero session token on dispatch, or `0L` if refused/failed (error recorded in [lastError]).
+         */
+        fun startPtt(context: Context, sampleRate: Int = SayHandCore.configuredSampleRate()): Long {
+            if (!SayHandCore.hasRecordAudioPermission(context)) {
+                setError("缺少麦克风权限 (RECORD_AUDIO)，请先在权限引导页授权")
+                notifyStateChanged()
+                return 0L
+            }
+            val token = pttSeq.incrementAndGet()
+            activePttToken.set(token)
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_START_PTT
                 putExtra(EXTRA_SAMPLE_RATE, sampleRate)
+                putExtra(EXTRA_PTT_TOKEN, token)
             }
-            context.startForegroundService(intent)
+            return try {
+                Log.i(TAG, "startPtt dispatch token=$token rate=$sampleRate")
+                context.startForegroundService(intent)
+                token
+            } catch (t: Throwable) {
+                activePttToken.compareAndSet(token, 0L)
+                setError("无法拉起麦克风前台服务（若在澎湃OS后台触发，请检查自启动/后台弹窗/后台录音权限）: ${t.javaClass.simpleName}: ${t.message}")
+                notifyStateChanged()
+                0L
+            }
         }
 
-        fun stopPtt(context: Context) {
-            if (!isRunning) return
+        fun stopPtt(context: Context, token: Long = 0L) {
+            if (token != 0L) {
+                activePttToken.compareAndSet(token, 0L)
+            } else {
+                activePttToken.set(0L)
+            }
+            if (!isRunning || currentMode != MODE_PTT) {
+                Log.i(TAG, "stopPtt deferred/noop token=$token isRunning=$isRunning mode=$currentMode")
+                return
+            }
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_STOP_PTT
+                if (token != 0L) {
+                    putExtra(EXTRA_PTT_TOKEN, token)
+                }
             }
-            context.startService(intent)
+            try {
+                Log.i(TAG, "stopPtt dispatch token=$token")
+                context.startService(intent)
+            } catch (t: Throwable) {
+                Log.w(TAG, "stopPtt startService failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
         }
 
-        fun startOpenMic(context: Context, sampleRate: Int = SayHandCore.configuredSampleRate()) {
+        fun startOpenMic(context: Context, sampleRate: Int = SayHandCore.configuredSampleRate()): Boolean {
+            if (!SayHandCore.hasRecordAudioPermission(context)) {
+                setError("缺少麦克风权限 (RECORD_AUDIO)，请先在权限引导页授权")
+                notifyStateChanged()
+                return false
+            }
+            activePttToken.set(0L)
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_START_OPEN_MIC
                 putExtra(EXTRA_SAMPLE_RATE, sampleRate)
             }
-            context.startForegroundService(intent)
+            return try {
+                Log.i(TAG, "startOpenMic dispatch rate=$sampleRate")
+                context.startForegroundService(intent)
+                true
+            } catch (t: Throwable) {
+                setError("无法拉起常开语音服务: ${t.javaClass.simpleName}: ${t.message}")
+                notifyStateChanged()
+                false
+            }
         }
 
         fun stop(context: Context) {
+            activePttToken.set(0L)
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (t: Throwable) {
+                Log.w(TAG, "stop startService failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
         }
     }
 }

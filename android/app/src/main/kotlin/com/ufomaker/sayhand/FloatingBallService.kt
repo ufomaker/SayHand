@@ -5,12 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -22,8 +25,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
-import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * SayHand A2 Floating Ball Overlay (`TYPE_APPLICATION_OVERLAY`):
@@ -49,7 +53,10 @@ class FloatingBallService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var expanded = false
     private var touchSlop = 0
+    private var dragSlop = 0
     private var pttActiveByBall = false
+    private var pttToken: Long = 0L
+    private var lastSeenErrorSeq: Long = 0L
 
     private val refreshTick = object : Runnable {
         override fun run() {
@@ -71,6 +78,7 @@ class FloatingBallService : Service() {
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        dragSlop = maxOf(touchSlop, dp(12))
         val (_, screenH, _) = SayHandCore.getScreenMetrics(this)
 
         params = WindowManager.LayoutParams(
@@ -93,6 +101,16 @@ class FloatingBallService : Service() {
 
         rootView.addView(ballView)
         rootView.addView(panelView)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Prevent HyperOS/Android edge back gestures from cancelling long-press PTT on the ball.
+            rootView.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (!expanded && v.width > 0 && v.height > 0) {
+                    v.systemGestureExclusionRects = listOf(Rect(0, 0, v.width, v.height))
+                } else {
+                    v.systemGestureExclusionRects = emptyList()
+                }
+            }
+        }
 
         try {
             windowManager.addView(rootView, params)
@@ -116,6 +134,12 @@ class FloatingBallService : Service() {
     }
 
     override fun onDestroy() {
+        if (pttActiveByBall) {
+            val tok = pttToken
+            pttActiveByBall = false
+            pttToken = 0L
+            VoiceForegroundService.stopPtt(this, tok)
+        }
         handler.removeCallbacksAndMessages(null)
         if (::rootView.isInitialized && rootView.isAttachedToWindow) {
             try {
@@ -312,35 +336,69 @@ class FloatingBallService : Service() {
         toggleOnTap: Boolean = true,
         enableLongPressPtt: Boolean = false,
     ) {
+        var activePointerId = MotionEvent.INVALID_POINTER_ID
         var downRawX = 0f
         var downRawY = 0f
+        var downTimeMs = 0L
         var startX = 0
         var startY = 0
         var dragging = false
         var longPressTriggered = false
 
         val longPressRunnable = Runnable {
-            if (!isRunning || dragging || !enableLongPressPtt || expanded) return@Runnable
+            if (!isRunning || dragging || !enableLongPressPtt || expanded || activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                return@Runnable
+            }
             longPressTriggered = true
-                if (SayHandCore.hasRecordAudioPermission(this)) {
+            if (SayHandCore.hasRecordAudioPermission(this)) {
+                lastSeenErrorSeq = VoiceForegroundService.errorSeq.get()
+                val token = VoiceForegroundService.startPtt(this)
+                if (token != 0L) {
                     pttActiveByBall = true
+                    pttToken = token
                     target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                    VoiceForegroundService.startPtt(this)
-                    updateStatusText()
+                    Log.i(TAG, "ball long-press PTT started token=$token")
                     handler.removeCallbacks(refreshTick)
                     handler.postDelayed(refreshTick, 200L)
                 } else {
-                    startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    })
+                    pttActiveByBall = false
+                    pttToken = 0L
+                    val err = VoiceForegroundService.lastError.ifEmpty { "按住说话启动失败" }
+                    Log.w(TAG, "ball long-press PTT failed: $err")
+                    showShortToast(err)
                 }
+                updateStatusText()
+            } else {
+                startActivity(Intent(this, PermissionGuideActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                })
+            }
+        }
+
+        fun finishGesture(actionLabel: String, allowTap: Boolean) {
+            handler.removeCallbacks(longPressRunnable)
+            val heldMs = System.currentTimeMillis() - downTimeMs
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            if (pttActiveByBall) {
+                val tok = pttToken
+                pttActiveByBall = false
+                pttToken = 0L
+                Log.i(TAG, "ball PTT end via $actionLabel heldMs=$heldMs token=$tok")
+                VoiceForegroundService.stopPtt(this, tok)
+                updateStatusText()
+            } else if (!dragging && !longPressTriggered && toggleOnTap && allowTap) {
+                setExpanded(!expanded)
+            }
         }
 
         target.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    handler.removeCallbacks(longPressRunnable)
+                    activePointerId = event.getPointerId(0)
                     downRawX = event.rawX
                     downRawY = event.rawY
+                    downTimeMs = System.currentTimeMillis()
                     startX = params.x
                     startY = params.y
                     dragging = false
@@ -351,9 +409,13 @@ class FloatingBallService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (!longPressTriggered && !dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx < 0) return@setOnTouchListener true
+                    val curRawX = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) event.getRawX(idx) else event.rawX
+                    val curRawY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) event.getRawY(idx) else event.rawY
+                    val dx = curRawX - downRawX
+                    val dy = curRawY - downRawY
+                    if (!longPressTriggered && !dragging && hypot(dx.toDouble(), dy.toDouble()) > dragSlop) {
                         dragging = true
                         handler.removeCallbacks(longPressRunnable)
                     }
@@ -367,19 +429,30 @@ class FloatingBallService : Service() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(longPressRunnable)
-                    if (pttActiveByBall) {
-                        pttActiveByBall = false
-                        VoiceForegroundService.stopPtt(this)
-                        updateStatusText()
-                    } else if (!dragging && !longPressTriggered && toggleOnTap && event.actionMasked == MotionEvent.ACTION_UP) {
-                        setExpanded(!expanded)
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val liftedId = event.getPointerId(event.actionIndex)
+                    if (liftedId == activePointerId) {
+                        finishGesture("ACTION_POINTER_UP", allowTap = false)
                     }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    finishGesture("ACTION_UP", allowTap = true)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    finishGesture("ACTION_CANCEL", allowTap = false)
                     true
                 }
                 else -> false
             }
+        }
+    }
+
+    private fun showShortToast(message: String) {
+        try {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
         }
     }
 
@@ -411,12 +484,20 @@ class FloatingBallService : Service() {
         val h = ScreenCaptureService.captureHeight
         val voiceRunning = VoiceForegroundService.isRunning
         val voiceMode = VoiceForegroundService.currentMode
+        val curErrSeq = VoiceForegroundService.errorSeq.get()
+        if (pttActiveByBall && !voiceRunning && curErrSeq != lastSeenErrorSeq) {
+            lastSeenErrorSeq = curErrSeq
+            pttActiveByBall = false
+            pttToken = 0L
+            val err = VoiceForegroundService.lastError.ifEmpty { "按住说话异常退出" }
+            showShortToast(err)
+        }
 
         statusA11y.text = "无障碍：${SayHandAccessibilityService.displayLabel(a11y)}"
         statusCapture.text = "采集：${if (capturing) "运行中" else "未启动"}"
         statusFrames.text = if (frames > 0) "帧缓存：${frames}帧 ${w}×${h}" else "帧缓存：暂无帧"
 
-        val voiceText = if (SayHandCore.isLoaded) {
+        val baseVoiceText = if (SayHandCore.isLoaded) {
             try {
                 val vs = JSONObject(SayHandCore.nativeVoiceStatus())
                 val st = vs.optString("state", "idle")
@@ -436,7 +517,12 @@ class FloatingBallService : Service() {
         } else {
             if (voiceRunning) "语音：运行中" else "语音：核心未加载"
         }
-        statusVoice.text = voiceText
+        val errNote = VoiceForegroundService.lastError
+        statusVoice.text = if (errNote.isNotEmpty() && !voiceRunning) {
+            "$baseVoiceText · ${errNote.take(40)}"
+        } else {
+            baseVoiceText
+        }
 
         val isOpenMic = voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC
         openMicBtn.text = if (isOpenMic) "停止常开语音" else "开启常开语音"
@@ -482,6 +568,7 @@ class FloatingBallService : Service() {
     ).toInt()
 
     companion object {
+        private const val TAG = "SayHandBall"
         const val ACTION_STOP = "com.ufomaker.sayhand.action.BALL_STOP"
         private const val BALL_SIZE_DP = 52
         private const val PANEL_WIDTH_DP = 252

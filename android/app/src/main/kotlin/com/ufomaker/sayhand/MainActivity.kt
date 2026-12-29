@@ -42,20 +42,35 @@ class MainActivity : Activity() {
     private var voiceMetaLine: TextView? = null
     private var voiceTranscriptView: TextView? = null
     private var voiceErrorView: TextView? = null
+    private var voicePttBtn: Button? = null
     private var voiceOpenMicBtn: Button? = null
+    private var micRowBadge: TextView? = null
+    private var micRowSubtitle: TextView? = null
     private var isResumed = false
-    private var lastVoiceRunning = false
+    private var pttTouching = false
+    private var pttToken: Long = 0L
+    private var pendingRender = false
     private var lastVoiceState = "idle"
+
+    private val voiceStateListener: () -> Unit = {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                // Never rebuild the view tree on voice service transitions:
+                // removeAllViews() detaches the pressed PTT button and dispatches ACTION_CANCEL immediately.
+                updateVoiceViewsOnly()
+                scheduleVoiceTickerIfNeeded()
+            }
+        }
+    }
 
     private val stateListener: () -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
-                val runningNow = VoiceForegroundService.isRunning
-                if (runningNow != lastVoiceRunning) {
-                    lastVoiceRunning = runningNow
-                    renderDiagnostics()
-                } else {
+                if (pttTouching) {
+                    pendingRender = true
                     updateVoiceViewsOnly()
+                } else {
+                    renderDiagnostics()
                 }
             }
         }
@@ -65,7 +80,7 @@ class MainActivity : Activity() {
         override fun run() {
             if (!isResumed || isFinishing || isDestroyed) return
             updateVoiceViewsOnly()
-            if (VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting") {
+            if (pttTouching || VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting") {
                 uiHandler.postDelayed(this, 100L)
             }
         }
@@ -99,7 +114,7 @@ class MainActivity : Activity() {
         SayHandAccessibilityService.onStateChanged = stateListener
         ScreenCaptureService.onStateChanged = stateListener
         FloatingBallService.onStateChanged = stateListener
-        VoiceForegroundService.onStateChanged = stateListener
+        VoiceForegroundService.onStateChanged = voiceStateListener
 
         renderDiagnostics()
     }
@@ -113,12 +128,24 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         isResumed = false
+        if (pttTouching) {
+            val tok = pttToken
+            pttTouching = false
+            pttToken = 0L
+            VoiceForegroundService.stopPtt(this, tok)
+        }
         uiHandler.removeCallbacks(voiceTicker)
         super.onPause()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(voiceTicker)
+        if (pttTouching) {
+            val tok = pttToken
+            pttTouching = false
+            pttToken = 0L
+            VoiceForegroundService.stopPtt(this, tok)
+        }
         if (SayHandAccessibilityService.onStateChanged === stateListener) {
             SayHandAccessibilityService.onStateChanged = null
         }
@@ -128,7 +155,7 @@ class MainActivity : Activity() {
         if (FloatingBallService.onStateChanged === stateListener) {
             FloatingBallService.onStateChanged = null
         }
-        if (VoiceForegroundService.onStateChanged === stateListener) {
+        if (VoiceForegroundService.onStateChanged === voiceStateListener) {
             VoiceForegroundService.onStateChanged = null
         }
         super.onDestroy()
@@ -162,14 +189,15 @@ class MainActivity : Activity() {
 
     private fun scheduleVoiceTickerIfNeeded() {
         uiHandler.removeCallbacks(voiceTicker)
-        if (isResumed && (VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting")) {
+        if (isResumed && (pttTouching || VoiceForegroundService.isRunning || lastVoiceState == "transcribing" || lastVoiceState == "connecting")) {
             uiHandler.postDelayed(voiceTicker, 100L)
         }
     }
 
     private fun renderDiagnostics() {
         contentColumn.removeAllViews()
-        lastVoiceRunning = VoiceForegroundService.isRunning
+        micRowBadge = null
+        micRowSubtitle = null
 
         // Header
         val headerRow = LinearLayout(this).apply {
@@ -383,6 +411,10 @@ class MainActivity : Activity() {
                     } else {
                         startActivity(Intent(this, PermissionGuideActivity::class.java))
                     }
+                },
+                onViewsCreated = { badge, sub ->
+                    micRowBadge = badge
+                    micRowSubtitle = sub
                 },
             )
         )
@@ -643,28 +675,53 @@ class MainActivity : Activity() {
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
                         if (!SayHandCore.hasRecordAudioPermission(this@MainActivity)) {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
                             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
                         } else {
-                            v.isPressed = true
-                            text = "松开转写"
-                            VoiceForegroundService.startPtt(this@MainActivity)
-                            scheduleVoiceTickerIfNeeded()
+                            val token = VoiceForegroundService.startPtt(this@MainActivity)
+                            if (token != 0L) {
+                                pttTouching = true
+                                pttToken = token
+                                v.isPressed = true
+                                text = "松开转写"
+                                scheduleVoiceTickerIfNeeded()
+                            } else {
+                                pttTouching = false
+                                pttToken = 0L
+                                v.isPressed = false
+                                text = "按住说话"
+                                v.parent?.requestDisallowInterceptTouchEvent(false)
+                            }
+                            updateVoiceViewsOnly()
                         }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.isPressed = false
-                        text = "按住说话"
-                        VoiceForegroundService.stopPtt(this@MainActivity)
-                        updateVoiceViewsOnly()
-                        scheduleVoiceTickerIfNeeded()
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        if (pttTouching) {
+                            val tok = pttToken
+                            pttTouching = false
+                            pttToken = 0L
+                            v.isPressed = false
+                            text = "按住说话"
+                            VoiceForegroundService.stopPtt(this@MainActivity, tok)
+                        }
+                        if (pendingRender) {
+                            pendingRender = false
+                            renderDiagnostics()
+                        } else {
+                            updateVoiceViewsOnly()
+                            scheduleVoiceTickerIfNeeded()
+                        }
                         true
                     }
                     else -> false
                 }
             }
         }
+        voicePttBtn = pttBtn
 
         val openBtn = Button(this).apply {
             text = "常开语音"
@@ -786,6 +843,21 @@ class MainActivity : Activity() {
             setColor(if (openRunning) COLOR_FAIL_BG else COLOR_CHIP_BG)
             setStroke(dp(1), if (openRunning) COLOR_FAIL_TEXT else COLOR_BORDER)
         }
+
+        val hasMic = SayHandCore.hasRecordAudioPermission(this)
+        micRowBadge?.text = when {
+            VoiceForegroundService.isRunning -> "采集中"
+            hasMic -> "已授权"
+            else -> "未授权"
+        }
+        micRowSubtitle?.text = if (VoiceForegroundService.isRunning) {
+            "前台服务运行中 · ${VoiceForegroundService.activeSampleRate} Hz"
+        } else {
+            "AudioRecord 16k/48k · microphone 前台服务保活"
+        }
+        if (!pttTouching) {
+            voicePttBtn?.text = "按住说话"
+        }
     }
 
     private fun permissionRow(
@@ -795,6 +867,7 @@ class MainActivity : Activity() {
         badgeOk: Boolean,
         btnLabel: String,
         onClick: () -> Unit,
+        onViewsCreated: ((badge: TextView, subtitleView: TextView) -> Unit)? = null,
     ): View = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -819,20 +892,21 @@ class MainActivity : Activity() {
                 marginEnd = dp(8)
             }
         })
-        titleRow.addView(
-            pill(
-                badgeText,
-                if (badgeOk) COLOR_PASS_BG else COLOR_PENDING_BG,
-                if (badgeOk) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
-            )
+        val badgeView = pill(
+            badgeText,
+            if (badgeOk) COLOR_PASS_BG else COLOR_PENDING_BG,
+            if (badgeOk) COLOR_PASS_TEXT else COLOR_PENDING_TEXT,
         )
+        titleRow.addView(badgeView)
         left.addView(titleRow)
-        left.addView(TextView(this@MainActivity).apply {
+        val subtitleView = TextView(this@MainActivity).apply {
             text = subtitle
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(3), 0, 0)
-        })
+        }
+        left.addView(subtitleView)
+        onViewsCreated?.invoke(badgeView, subtitleView)
 
         val btn = Button(this@MainActivity).apply {
             text = btnLabel
