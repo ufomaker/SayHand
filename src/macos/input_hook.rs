@@ -30,11 +30,16 @@ extern "C" fn on_ready(ctx: *mut c_void, ok: bool, run_loop_ptr: usize, err: *co
         } else {
             unsafe { CStr::from_ptr(err).to_string_lossy().into_owned() }
         };
-        let status = permissions::check();
-        let mut msg = format!("无法安装 macOS 键鼠监听（CGEventTap）：{detail}");
-        if !status.accessibility || !status.input_monitoring {
-            msg.push_str("；请在「系统设置 → 隐私与安全性」中开启「辅助功能」和「输入监控」并重启");
-        }
+        let status = permissions::ensure_input_tap_permissions();
+        let missing = status.missing_input_names();
+        let msg = if !missing.is_empty() {
+            format!(
+                "无法安装 macOS 键鼠监听（CGEventTap）：缺少 {}；已触发系统授权弹窗，请在「系统设置 → 隐私与安全性」开启后点击「重试」",
+                missing.join("、")
+            )
+        } else {
+            format!("无法安装 macOS 键鼠监听（CGEventTap）：{detail}")
+        };
         let _ = tx.send(Err(anyhow!("{msg}")));
     }
 }

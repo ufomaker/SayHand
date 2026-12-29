@@ -107,8 +107,18 @@ bool sh_is_accessibility_trusted(bool prompt) {
     if (!prompt) {
         return AXIsProcessTrusted();
     }
-    NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    if ([NSThread isMainThread]) {
+        NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    }
+    if (AXIsProcessTrusted()) {
+        return true;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+        (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    });
+    return false;
 }
 
 bool sh_preflight_listen_event(void) {
@@ -132,14 +142,10 @@ bool sh_request_microphone_access(void) {
         if (st != AVAuthorizationStatusNotDetermined) {
             return false;
         }
-        __block BOOL granted = NO;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
-            granted = ok;
-            dispatch_semaphore_signal(sem);
+            (void)ok;
         }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
-        return granted;
+        return false;
     }
 }
 

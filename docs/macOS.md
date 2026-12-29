@@ -8,11 +8,16 @@ SayHand macOS 版为 **Apple Silicon (`arm64`) / macOS 14.0+** 原生移植版�
 
 - **系统要求**：macOS 14.0 (Sonoma) 或更高版本（已在 macOS 27.3.1 / Apple Silicon `arm64` 实测通过）。
 - **硬件架构**：Apple Silicon (`arm64`)。
-- **权限要求（首次使用需在系统设置中手动授权）**：
-  1. **屏幕录制**（Screen Recording）：供 ScreenCaptureKit 采集当前屏幕供模型理解。
-  2. **辅助功能**（Accessibility）：供 `CGEvent` 执行点击、输入、快捷键与窗口切换。
-  3. **输入监控**（Input Monitoring）：供 `CGEventTap` 监听全局按键说话热键与用户接管中断。
-  4. **麦克风**（Microphone）：供 `cpal` CoreAudio 采集语音指令。
+- **权限要求（首次启动或点击「重试」时会自动弹出系统授权窗）**：
+  1. **辅助功能（无障碍）**（Accessibility）：`AXIsProcessTrustedWithOptions(prompt: true)` 主动触发系统弹窗并写入列表；供 `CGEventTap` 监听全局热键及 `CGEvent` 执行点击、输入、快捷键与窗口切换。
+  2. **输入监控**（Input Monitoring）：`CGRequestListenEventAccess()` 主动请求；供全局按键说话热键与用户动键鼠即时接管中断。
+  3. **屏幕录制**（Screen Recording）：`CGRequestScreenCaptureAccess()` 主动请求；供 ScreenCaptureKit 采集当前屏幕供模型理解。
+  4. **麦克风**（Microphone）：`AVCaptureDevice requestAccessForMediaType:` 异步请求（不阻塞界面）；供 `cpal` CoreAudio 采集语音指令。
+- **若升级旧版 ad-hoc 包后系统未重新弹窗或开关失效**：
+  ```bash
+  tccutil reset Accessibility com.sayhand.app
+  ```
+  然后重新启动 `SayHand.app` 即可再次触发系统授权窗。
 
 ---
 

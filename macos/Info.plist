@@ -30,5 +30,9 @@
     <string>SayHand 需要屏幕录制权限以理解当前桌面画面并辅助操作。</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>SayHand 需要自动化权限以打开和切换你指定的应用。</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>SayHand 需要辅助功能（无障碍）权限以监听全局快捷键并执行点击、输入等桌面操作。</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>SayHand 需要输入监控权限以响应按键说话热键并在你操作键鼠时立即交还控制权。</string>
 </dict>
 </plist>

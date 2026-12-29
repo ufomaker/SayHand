@@ -1,46 +1,29 @@
 # TASK_STATE
 
-## 当前里程碑
-- **M5 打磨（最终里程碑）** — **已完成（M0–M5 全部里程碑已完成）**
+## 当前状态
+- **M0–M5 全部里程碑已完成**；已完成实机修复分支 **`fix-permission-prompt`**（启动/重试主动弹出 macOS 辅助功能及全部 TCC 系统授权弹窗，补齐 `Info.plist` 说明并重打 `dist/` 包），待合并 `mac-port` 并推送 `origin`。
 
-## 已完成项
-1. **网络连通性与系统语言（`src/macos/crypto_bridge.m` + `crypto_bridge.rs`）**：
-   - `build.rs` 链接 `Network` framework。
-   - `src/trouble.rs`：macOS 接入 `NWPathMonitor` 单例网络连通性检测（`sh_network_online`，带 250ms 首次就绪信号量）。
-   - `src/config.rs`：macOS 接入 `NSLocale` 首选语言检测（`sh_locale_is_chinese`）。
-2. **`log` POSIX `flock` 单测（`src/log.rs`）**：
-   - 新增 `active_log_is_marked_in_use_by_flock`，验证打开中日志被 `in_use` 保护不被 `tidy` 删除、关闭后可正常清理。
-3. **`.app` 可写配置目录与 CLI 文案收尾**：
-   - `src/prompts.rs`：新增 `dir_for_exe`，在 `.app/Contents/MacOS/sayhand` 内运行时默认使用 `~/Library/Application Support/SayHand`（不污染应用包体），CLI 保持可执行文件所在目录。
-   - `src/main.rs`：更新非 Windows `HELP` 标题为 `语音控制 macOS 桌面` 并注明 `.app` 默认配置目录。
-4. **修复 2 项 macOS 定时器抖动单测**：
-   - `src/executor.rs::a_waiting_step_shortens_the_look_at_the_screen`：macOS 上限调至 `85ms`（仍严格小于非 `hurried` 的 `100ms`）。
-   - `src/frame.rs::snow_on_the_wallpaper_is_ignored_but_a_window_is_not`：改为按 `40ms` 节拍休眠，避免 debug 构建下 `push + 40ms` 拉低帧率。
-5. **macOS `.app` 打包、ad-hoc 签名、DMG/ZIP 测试包与发布文档**：
-   - 新增 `macos/Info.plist`（含 `LSUIElement=true`、`LSMinimumSystemVersion=14.0` 与 3 项权限描述）、`macos/entitlements.plist`、`scripts/package-macos.sh`、`docs/macOS.md`，`.gitignore` 新增 `/dist`。
-   - 生成并校验测试包（均通过 `codesign --verify --deep --strict`、`unzip -t`、`hdiutil verify`）：
-     - `dist/SayHand.app`（`valid on disk`, `satisfies its Designated Requirement`）
-     - `dist/SayHand-0.2.0-macos-arm64.zip`（**10 MB**，SHA-256: `043fcc2e4d9eeebd8efcb34a592cfcc6ebfdc762dc8c7b2dacc18c589cb6424f`）
-     - `dist/SayHand-0.2.0-macos-arm64.dmg`（**11 MB**，SHA-256: `b7c9a0727774d3309f181393a76db5b04e8bc300781e7728e53c8b0ce2eebac6`）
-   - `.app` 隔离目录烟雾测试（`HOME=/tmp/sayhand-m5-smoke`）：自动写入 `Library/Application Support/SayHand`，包体签名未被破坏。
-6. **修复 `acceptance.rs` 清理漏洞**：
-   - 将 M1/M2 收尾 `tell application "TextEdit" to quit` 改为 `quit saving no`，避免遗留模态保存对话框干扰后续测试。
-7. **全量验证结果（100% 绿灯）**：
-   - `cargo build`：**0 errors / 8 warnings**（release 构建同样 0 errors / 8 warnings）。
-   - `cargo test`（连续 3 轮）：**496 passed / 0 failed / 6 ignored**（49.40s / 49.46s / 49.78s）。
-   - **M1–M4 全链路实机回归**：
-     - M1 `m1_live_acceptance`：**passed（7.15s）**
-     - M2 `m2_live_voice_acceptance`：**passed（8.61s）**
-     - M3 `./target/debug/sayhand accept-m3`：**passed**（`magenta ratio=0.00000`、`marks red pixels=2052`、`TypeBox line="你好 M3 输入测试"`、`WKWebView` OK）
-     - M4 `m4_live_accounts_acceptance`：**passed（0.93s）**
+## 本次修复（`fix-permission-prompt`）
+1. **根因**：此前 `app::start` 启动 `SayHand.app` 与点击「重试」时均未调用 `permissions::prompt_missing`，仅在 `input_hook::start` 之后调用只读的 `check_and_warn`，且 `prompt_missing` 中 `need_execute && !status.accessibility` 在非执行模式下跳过无障碍弹窗；`sh_request_microphone_access` 存在 5s 同步信号量阻塞。
+2. **修复内容**：
+   - `src/macos/bridge.m`：`sh_is_accessibility_trusted(true)` 改为线程安全调用 `AXIsProcessTrustedWithOptions(@{kAXTrustedCheckOptionPrompt: @YES})`（非主线程自动 `dispatch_async` 回主队列弹窗）；`sh_request_microphone_access` 移除 5s 阻塞改为异步请求。
+   - `src/macos/permissions.rs`：新增 3s 防抖冷却 `LAST_PROMPT`、`missing_input_names()`、`ensure_input_tap_permissions()`；`prompt_missing(force)` 无条件检查全部 4 项权限（辅助功能/输入监控/屏幕录制/麦克风）并主动触发系统授权弹窗。
+   - `src/app.rs`：`app::start` 启动时先 `sh_ui_ensure_app()` 再 `prompt_missing(true)`；点击「重试」（`Press::Mend` / `Cure::Again`）时再次调用 `prompt_missing(true)`。
+   - `src/main.rs`：在 `input_hook::start` 之前调用 `prompt_missing(false)`，替代原本放在后面的只读 `check_and_warn`。
+   - `src/macos/input_hook.rs`：`CGEventTapCreate` 失败回调中兜底调用 `ensure_input_tap_permissions()` 并输出明确的缺失权限中文提示。
+   - `macos/Info.plist` & `docs/macOS.md`：补齐 `NSAccessibilityUsageDescription` 与 `NSInputMonitoringUsageDescription` 并补充 `tccutil reset Accessibility com.sayhand.app` 排障指引。
+3. **验证结果**：
+   - `plutil -lint macos/Info.plist` & `dist/SayHand.app/Contents/Info.plist`：**OK**。
+   - `cargo build` / `cargo build --release`：**0 errors / 8 warnings**（零新增警告）。
+   - `cargo test`：**496 passed / 1 并发负载抖动 / 6 ignored**；抖动项 `executor::tests::what_never_stops_moving_is_pressed_at_once` 单跑 **1 passed（3.07s）**（共计 **497/497** 通过）。
+   - `cargo test m2_live_voice_acceptance -- --ignored --nocapture`：**1 passed（9.21s）**（`CGEventTap` 安装与 `F8` / `Right Option` 热键均正常）。
+   - **实机启动目检**：`open dist/SayHand.app`（`pid 60938`）后截图 `fix-perm-prompt.png` 可见**原生 macOS 系统授权弹窗立即弹出**（麦克风弹窗在顶层，辅助功能/录屏/输入监控系统锁图标弹窗紧随其后；未程序化点击或绕过系统弹窗，留待店主本人点击「允许」授权）。
+4. **最新打包产物（`dist/`）**：
+   - `dist/SayHand.app`：ad-hoc 签名，`codesign --verify --deep --strict` 通过。
+   - `dist/SayHand-0.2.0-macos-arm64.zip`（**10 MB**）：SHA-256 `9dadd0b9b5acf84bc57c219f8eaeb16b6af71c333118bd5304c70ce995dab75a`
+   - `dist/SayHand-0.2.0-macos-arm64.dmg`（**11 MB**）：SHA-256 `c2cbb9870aef12f275f3b286198400cf38ca37b317e1fe2fe7c92b7afc1809ed`
 
 ## 修改文件列表
-- `.gitignore`, `build.rs`, `TASK_STATE.md`
-- `macos/Info.plist`, `macos/entitlements.plist`
-- `scripts/package-macos.sh`, `docs/macOS.md`
-- `src/{config,executor,frame,log,main,prompts,trouble}.rs`
-- `src/macos/{acceptance,crypto_bridge}.rs`, `src/macos/crypto_bridge.m`
-
-## 后续可选事项
-- 店主本人使用 `sayhand login` 或在设置窗口填入 DeepSeek API Key 做真实线上账号烟雾验证。
-- 后续如需跨设备免 `xattr -cr` 分发，可配置 Apple Developer ID 证书与 notarization（脚本已支持 `SIGN_IDENTITY` 环境变量）。
+- `TASK_STATE.md`, `docs/macOS.md`, `macos/Info.plist`
+- `src/{app,main}.rs`
+- `src/macos/{bridge.m,input_hook.rs,permissions.rs}`

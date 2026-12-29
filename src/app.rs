@@ -404,7 +404,11 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
                 None | Some(Order::Quit) => return,
                 Some(Order::Changed { .. }) => break,
                 Some(Order::Wish(Wish::Press(Press::Mend))) => match trouble {
-                    Some(Cure::Again) => break,
+                    Some(Cure::Again) => {
+                        #[cfg(target_os = "macos")]
+                        crate::macos::permissions::prompt_missing(true);
+                        break;
+                    }
                     Some(Cure::Settings(page)) => app.settings(page),
                     Some(Cure::Web(what)) => settings_window::show(what),
                     None => {}
@@ -452,6 +456,11 @@ pub fn start(guide: bool) -> Result<()> {
     });
     app.accounts().apply_proxy();
     app.speak();
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { crate::macos::ui_bridge::sh_ui_ensure_app() };
+        crate::macos::permissions::prompt_missing(true);
+    }
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
     let ears = Arc::downgrade(&app);

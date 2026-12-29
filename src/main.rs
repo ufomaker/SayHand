@@ -578,6 +578,8 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     // the hooks are there as long as this is
     let mut _hooks = None;
     if sim.is_none() {
+        #[cfg(target_os = "macos")]
+        macos::permissions::prompt_missing(false);
         let (gtx, app) = (tx.clone(), face.clone());
         let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
         _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
@@ -597,10 +599,6 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         #[cfg(windows)]
         if execute && !input::we_are_elevated() {
             println!("权限：非管理员，无法操作以管理员身份运行的窗口");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos::permissions::check_and_warn(execute);
         }
         if !cfg.session.ask_first {
             println!("ask_first = false：发送、删除、付款等步骤不再确认");
