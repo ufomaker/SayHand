@@ -9,6 +9,7 @@ use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
 use crate::overlay::{Press, StopButton};
 use crate::prompts::{Home, read_text};
+use crate::quota;
 use crate::trouble::{Cure, Trouble};
 use crate::ui::{Face, Front, t};
 use crate::{Args, settings_window, tray, ui};
@@ -53,6 +54,7 @@ pub struct App {
     pub ball: Ball,
     /// Shared by the ball, which knows where its buttons are, and the mouse hook.
     pub buttons: StopButton,
+    pub quota: Arc<quota::Tracker>,
     folder: std::path::PathBuf,
     orders: UnboundedSender<Order>,
     /// Into the work, while there is one.
@@ -143,6 +145,9 @@ impl App {
                 self.refresh_tray();
             }
         }
+        if matches!(f, Front::Done) {
+            self.quota.sync_local();
+        }
         self.ball.told(f);
     }
 
@@ -230,6 +235,7 @@ impl App {
     /// The settings are different from now on.
     pub fn changed(&self, now: bool) {
         self.accounts().apply_proxy();
+        self.quota.poke();
         let _ = self.orders.send(Order::Changed { now });
     }
 
@@ -273,9 +279,11 @@ impl App {
         ball: Ball,
     ) -> Arc<Self> {
         let (orders, _rx) = unbounded_channel();
+        let quota = quota::Tracker::new(folder.clone());
         Arc::new(Self {
             ball,
             buttons,
+            quota,
             folder,
             orders,
             work: Mutex::default(),
@@ -439,9 +447,16 @@ pub fn start(guide: bool) -> Result<()> {
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
     let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
+    let quota = quota::Tracker::new(home.0.clone());
+    let ball_for_quota = ball.clone();
+    quota.subscribe(move |snap| {
+        ball_for_quota.quota(snap.ball.clone());
+        settings_window::push_quota(snap);
+    });
     let app = Arc::new(App {
         ball,
         buttons,
+        quota,
         folder: home.0,
         orders,
         work: Mutex::default(),
@@ -461,6 +476,8 @@ pub fn start(guide: bool) -> Result<()> {
         unsafe { crate::macos::ui_bridge::sh_ui_ensure_app() };
         crate::macos::permissions::prompt_missing(true);
     }
+    app.ball.quota(app.quota.snapshot().ball);
+    app.quota.start_background(&runtime.handle().clone());
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
     let ears = Arc::downgrade(&app);

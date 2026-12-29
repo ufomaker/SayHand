@@ -397,7 +397,7 @@ mod tests {
         let store = Arc::new(FrameStore::default());
         store.push(flat(2560, 1440, 40));
         let key = Key::fake("test");
-        let ledger = Ledger::open(&{ std::fs::create_dir_all(&dir).unwrap(); dir.join("costs.jsonl") }, Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
+        let ledger = Ledger::open(&{ std::fs::create_dir_all(&dir).unwrap(); dir.join("costs.jsonl") }, Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
         let mut cfg = crate::config::Config::default();
         cfg.provider.live = crate::config::GPT_LIVE.into();
         let model = cfg.duplex().unwrap();

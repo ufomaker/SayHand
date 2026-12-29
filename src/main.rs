@@ -43,6 +43,7 @@ mod phrases;
 mod pointer_lease;
 mod prompts;
 mod proxy;
+mod quota;
 mod replay;
 #[cfg_attr(not(windows), path = "macos/settings_window.rs")]
 mod settings_window;

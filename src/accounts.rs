@@ -353,6 +353,38 @@ impl Accounts {
         left(&serde_json::from_str(&r.text().await.ok()?).ok()?)
     }
 
+    /// Save user-configured budget settings (`total_usd`, `since`, `refresh_s`, `show_on_ball`).
+    pub fn set_budget(&self, total_usd: f64, since: &str, refresh_s: u64, show_on_ball: bool) -> Result<()> {
+        if !total_usd.is_finite() || total_usd < 0.0 {
+            anyhow::bail!("{}", t("总金额不能为负数", "Total budget cannot be negative"));
+        }
+        let since = since.trim();
+        if !since.is_empty() && chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").is_err() {
+            anyhow::bail!("{}", t("起始日期格式应为 YYYY-MM-DD", "Start date must be YYYY-MM-DD"));
+        }
+        let refresh = if refresh_s == 0 { 0 } else { refresh_s.clamp(30, 3600) };
+        let total_str = format!("{total_usd:.2}");
+        self.write(vec![
+            ("budget".into(), "total_usd", total_str),
+            ("budget".into(), "since", text(since)),
+            ("budget".into(), "refresh_s", refresh.to_string()),
+            ("budget".into(), "show_on_ball", if show_on_ball { "true".into() } else { "false".into() }),
+        ])
+    }
+
+    /// Store an optional OpenAI Organization Admin API Key (`api.usage.read`) in OS secure storage.
+    pub fn set_admin_key(&self, key: &str) -> Result<()> {
+        let sane = Key::from(crate::quota::ADMIN_KEY_ENV, key).map_err(|_| anyhow!("{}", t("Admin Key 格式无效", "Invalid Admin key")))?;
+        let _ = sane;
+        Safe::usual().context(NO_HOME)?.put(crate::quota::ADMIN_KEY_ENV, key)
+    }
+
+    /// Remove the stored OpenAI Admin API Key.
+    pub fn cut_admin_key(&self) -> Result<()> {
+        let cfg = self.config();
+        Safe::usual().context(NO_HOME)?.cut(crate::quota::ADMIN_KEY_ENV, &cfg.env_file)
+    }
+
     #[cfg(test)]
     pub async fn balance_with_key(&self, key: &Key) -> Option<String> {
         let cfg = self.config();
@@ -500,5 +532,22 @@ mod tests {
         let v = json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "23.60"}]});
         assert_eq!(left(&v).as_deref(), Some("¥23.60"));
         assert_eq!(left(&json!({"error": 1})), None);
+    }
+
+    #[test]
+    fn budget_settings_are_validated_and_saved() {
+        let folder = std::env::temp_dir().join(format!("sayhand-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let a = Accounts(Home(folder.clone()));
+        a.0.prepare().unwrap();
+        assert!(a.set_budget(-1.0, "", 300, true).is_err());
+        assert!(a.set_budget(20.0, "2026/12/01", 300, true).is_err());
+        a.set_budget(25.5, "2026-12-01", 60, false).unwrap();
+        let cfg = Config::load(&a.0.settings(), None, None).unwrap();
+        assert!((cfg.budget.total_usd - 25.5).abs() < 1e-9);
+        assert_eq!(cfg.budget.since, "2026-12-01");
+        assert_eq!(cfg.budget.refresh_s, 60);
+        assert!(!cfg.budget.show_on_ball);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

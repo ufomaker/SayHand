@@ -9,6 +9,7 @@ use crate::annotate_window::{D2, Dib};
 #[cfg(not(windows))]
 use crate::annotate_window::D2;
 use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
+use crate::quota::BallQuota;
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
@@ -59,6 +60,8 @@ const LONG: f32 = 392.0;
 const SIDE: f32 = 45.0;
 const ROWS: u32 = 5;
 const FONT: f32 = 14.0;
+const QUOTA_FONT: f32 = 12.0;
+const QUOTA_ACTIVE_FONT: f32 = 10.5;
 /// Free space for the shadow.
 const SHADOW: f32 = 44.0;
 /// More of a text than this is not shown.
@@ -69,6 +72,7 @@ const SOFT: Rgb = Rgb(241, 242, 244);
 const DARK: Rgb = Rgb(44, 48, 58);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const SUB: Rgb = Rgb(100, 103, 113);
+const WARN: Rgb = Rgb(179, 38, 30);
 const SHADE: Rgb = Rgb(24, 28, 38);
 const SLATE: Rgb = Rgb(74, 79, 91);
 
@@ -144,20 +148,27 @@ struct Look {
     /// There is a button that opens the microphone.
     mic: bool,
     typing: Option<Room>,
+    /// Compact remaining balance / budget estimate shown cleanly on the pill.
+    quota: Option<BallQuota>,
 }
 
 impl Look {
     fn ball(pose: Pose) -> Self {
-        Self { text: String::new(), note: String::new(), right: Right::Nothing, pose, mic: false, typing: None }
+        Self { text: String::new(), note: String::new(), right: Right::Nothing, pose, mic: false, typing: None, quota: None }
     }
 
     fn words(text: &str, right: Right, pose: Pose) -> Self {
         Self { text: text.into(), right, ..Self::ball(pose) }
     }
 
+    /// Nothing active is being said or typed (ignoring passive quota readout).
+    fn quiet(&self) -> bool {
+        self.text.is_empty() && self.note.is_empty() && self.typing.is_none()
+    }
+
     /// The ball stands alone, without anything white behind it.
     fn bare(&self) -> bool {
-        self.text.is_empty() && self.note.is_empty() && self.typing.is_none()
+        self.quiet() && self.quota.is_none()
     }
 }
 
@@ -170,6 +181,7 @@ struct State {
     hint: Option<(String, Instant)>,
     trouble: Option<(Trouble, Instant)>,
     typing: Option<Room>,
+    quota: Option<BallQuota>,
     /// What the last task was called.
     last: String,
     /// When the user stopped it, and what was to be seen then.
@@ -195,8 +207,12 @@ impl State {
         if let Some((text, _)) = self.note.as_ref().filter(|n| look.note.is_empty() && fresh(n.1, NOTE_STAYS)) {
             look.note = text.clone();
         }
-        // whoever is listened to can see it, always
-        (!self.hidden || !look.bare() || f.mic).then_some(look)
+        // Attach passive quota readout only when there is no typing box or modal note competing for space.
+        if look.typing.is_none() && look.note.is_empty() {
+            look.quota = self.quota.clone();
+        }
+        // whoever is listened to can see it, always (idle quota alone never forces a hidden ball open)
+        (!self.hidden || !look.quiet() || f.mic).then_some(look)
     }
 
     fn at_work(&self, now: Instant) -> Look {
@@ -317,6 +333,10 @@ struct Layout {
     note: String,
     /// Left, top, width, height.
     note_at: [f32; 4],
+    /// Optional compact quota readout (idle beside ball, or subtle second line under status).
+    quota: Option<BallQuota>,
+    quota_at: [f32; 4],
+    quota_font: f32,
     /// The button that opens the microphone, if there is one; and the middle of the little cross, whether or not that is to be seen.
     mic: Option<[f32; 4]>,
     cross: (f32, f32),
@@ -329,9 +349,24 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     if let Some(r) = &l.typing {
         let (w, h) = (if r.long { LONG } else { SHORT }, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
         let mic = l.mic.then_some([w - 7.0 - MIC, h - 7.0 - MIC, MIC, MIC]);
-        return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: String::new(), note_at: [0.0; 4], mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
+        return Layout {
+            w,
+            h,
+            top: TOP,
+            text: String::new(),
+            text_w: 0.0,
+            note: String::new(),
+            note_at: [0.0; 4],
+            quota: None,
+            quota_at: [0.0; 4],
+            quota_font: QUOTA_FONT,
+            mic,
+            cross: (w + CROSS_AT.0, CROSS_AT.1),
+            buttons: vec![],
+        };
     }
     let wide = |s: &str| m.text(s, FONT * k, 1e4).0 / k;
+    let qwide = |s: &str, f: f32| m.text(s, f * k, 1e4);
     let (mut text, mut note) = (l.text.clone(), l.note.clone());
     // what the user has to agree to is never cut off
     if l.right == Right::Answer && wide(&text) > WIDE {
@@ -347,13 +382,14 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     let end = WORDS + text_w;
     let (yes, no) = (t("确认", "Yes"), t("取消", "No"));
     let mut buttons = vec![];
-    let mut w = match &l.right {
-        _ if text.is_empty() => HIGH,
-        Right::Nothing => end + 18.0,
-        Right::Stop | Right::Check => end + 50.0,
-        Right::Answer => end + 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
-        Right::Mend(b) => end + 14.0 + wide(b) + 26.0 + 6.0,
+    let right_pad = match &l.right {
+        _ if text.is_empty() => 18.0,
+        Right::Nothing => 18.0,
+        Right::Stop | Right::Check => 50.0,
+        Right::Answer => 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
+        Right::Mend(b) => 14.0 + wide(b) + 26.0 + 6.0,
     };
+    let mut w = if text.is_empty() { HIGH } else { end + right_pad };
     let (mut h, mut note_at) = (HIGH, [0.0; 4]);
     if !note.is_empty() {
         let (nw, nh) = m.text(&note, FONT * k, NOTE_WIDE * k);
@@ -362,20 +398,51 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
         h = (y + nh + 11.0).max(HIGH);
         note_at = [WORDS, y, nw + 1.0, nh];
     }
+    let mut quota = None;
+    let mut quota_at = [0.0; 4];
+    let mut quota_font = QUOTA_FONT;
+    if note.is_empty()
+        && let Some(q) = &l.quota
+    {
+        if text.is_empty() {
+            quota_font = QUOTA_FONT;
+            let (qw, qh) = qwide(&q.text, quota_font);
+            let (qw, qh) = (qw / k, qh / k);
+            w = w.max(WORDS + qw + 18.0);
+            quota_at = [WORDS, (HIGH - qh) / 2.0, qw + 2.0, qh];
+            quota = Some(q.clone());
+        } else {
+            quota_font = QUOTA_ACTIVE_FONT;
+            let (qw, qh) = qwide(&q.text, quota_font);
+            let (qw, qh) = (qw / k, qh / k);
+            let row_pad = match &l.right {
+                Right::Nothing => 18.0,
+                Right::Stop | Right::Check => 50.0,
+                Right::Answer => 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
+                Right::Mend(b) => 14.0 + wide(b) + 26.0 + 6.0,
+            };
+            w = w.max(WORDS + qw + row_pad);
+            h = HIGH.max(26.0 + qh + 7.5);
+            quota_at = [WORDS, 26.0, qw + 2.0, qh];
+            quota = Some(q.clone());
+        }
+    }
     match &l.right {
-        Right::Stop => buttons.push((Press::Stop, [w - HIGH, 0.0, HIGH, HIGH], String::new())),
+        Right::Stop => buttons.push((Press::Stop, [w - HIGH, 0.0, HIGH, h], String::new())),
         Right::Answer => {
-            buttons.push((Press::Yes, [w - 60.0, 6.0, 54.0, 32.0], yes.into()));
-            buttons.push((Press::No, [w - 120.0, 6.0, 54.0, 32.0], no.into()));
+            let by = ((h - 32.0) / 2.0).round();
+            buttons.push((Press::Yes, [w - 60.0, by, 54.0, 32.0], yes.into()));
+            buttons.push((Press::No, [w - 120.0, by, 54.0, 32.0], no.into()));
         }
         Right::Mend(b) => {
             let bw = wide(b) + 26.0;
-            buttons.push((Press::Mend, [w - bw - 6.0, 6.0, bw, 32.0], b.clone()));
+            let by = ((h - 32.0) / 2.0).round();
+            buttons.push((Press::Mend, [w - bw - 6.0, by, bw, 32.0], b.clone()));
         }
         Right::Nothing | Right::Check => {}
     }
     let cross = (w + if l.bare() { CROSS_ALONE } else { CROSS_AT.0 }, CROSS_AT.1);
-    Layout { w, h, top: TOP, text, text_w, note, note_at, mic: None, cross, buttons }
+    Layout { w, h, top: TOP, text, text_w, note, note_at, quota, quota_at, quota_font, mic: None, cross, buttons }
 }
 
 impl Layout {
@@ -646,8 +713,12 @@ impl Pictures {
 
 /// Words as a picture. Drawn on white, where they will stand, or on the color of the button.
 fn words(d2: &mut D2, text: &str, w: f32, h: f32, color: Rgb, k: f32, center: bool, on: Rgb) -> Result<Picture> {
+    words_sized(d2, text, w, h, FONT, color, k, center, on)
+}
+
+fn words_sized(d2: &mut D2, text: &str, w: f32, h: f32, font: f32, color: Rgb, k: f32, center: bool, on: Rgb) -> Result<Picture> {
     let area = [0.0, 0.0, (w * k).ceil().max(1.0), (h * k).ceil().max(1.0)];
-    let l = d2.layer(&[Draw::Text { area, text: text.into(), font: FONT * k, pad: (0.0, 0.0), center, color, plate: Some(on), alpha: 1.0 }], area)?;
+    let l = d2.layer(&[Draw::Text { area, text: text.into(), font: font * k, pad: (0.0, 0.0), center, color, plate: Some(on), alpha: 1.0 }], area)?;
     Ok(Picture { w: l.w as usize, h: l.h as usize, px: l.px })
 }
 
@@ -936,6 +1007,8 @@ enum Cmd {
     Room(Room),
     Typed(Option<String>),
     Hide(bool),
+    /// Compact quota readout shown on the pill.
+    Quota(Option<BallQuota>),
     /// It comes from here on the desktop, so large: middle and side of its picture.
     From((f32, f32), f32),
     Quit,
@@ -1005,6 +1078,11 @@ impl Ball {
         let _ = self.0.send(Cmd::Hide(yes));
     }
 
+    /// Update the compact quota/budget readout displayed on the floating ball.
+    pub fn quota(&self, q: Option<BallQuota>) {
+        let _ = self.0.send(Cmd::Quota(q));
+    }
+
     /// Fly to the place at the top from a window that shows it large: middle and side of the picture there, in pixels.
     pub fn from(&self, mid: (f32, f32), side: f32) {
         let _ = self.0.send(Cmd::From(mid, side));
@@ -1067,7 +1145,7 @@ impl Stage {
         #[cfg(not(target_os = "macos"))]
         let inset = 0;
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, quota: None, last: String::new(), stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         #[cfg(windows)]
@@ -1228,6 +1306,9 @@ impl Stage {
                     self.state.stopped = None;
                 }
             }
+            Cmd::Quota(q) => {
+                self.state.quota = q;
+            }
             Cmd::From(mid, side) => {
                 // as large as it is there, so that nobody sees a difference
                 let read = |png: &[u8]| Picture::read(png, side.round() as usize);
@@ -1378,7 +1459,8 @@ impl Stage {
             return;
         }
         let l = layout(&look, &self.d2, self.k);
-        let same_words = self.look.is_some() && (&l.text, &l.note, &l.buttons) == (&self.layout.text, &self.layout.note, &self.layout.buttons);
+        let same_words = self.look.is_some()
+            && (&l.text, &l.note, &l.quota, &l.quota_at, &l.buttons) == (&self.layout.text, &self.layout.note, &self.layout.quota, &self.layout.quota_at, &self.layout.buttons);
         self.wide.go(l.w, now);
         self.high.go(l.h, now);
         self.top.go(l.top, now);
@@ -1407,11 +1489,17 @@ impl Stage {
         let (k, mut all) = (self.k, vec![]);
         let line = self.d2.text("字", FONT * k, 1e4).1 / k;
         if !l.text.is_empty() {
-            all.push((words(&mut self.d2, &l.text, l.text_w + 1.0, line, INK, k, false, WHITE)?, [WORDS, (HIGH - line) / 2.0]));
+            let ty = if l.quota.is_some() { 5.5 } else { (HIGH - line) / 2.0 };
+            all.push((words(&mut self.d2, &l.text, l.text_w + 1.0, line, INK, k, false, WHITE)?, [WORDS, ty]));
         }
         if !l.note.is_empty() {
             let [x, y, w, h] = l.note_at;
             all.push((words(&mut self.d2, &l.note, w, h, if l.text.is_empty() { INK } else { SUB }, k, false, WHITE)?, [x, y]));
+        }
+        if let Some(q) = &l.quota {
+            let [x, y, w, h] = l.quota_at;
+            let color = if q.warn { WARN } else { SUB };
+            all.push((words_sized(&mut self.d2, &q.text, w, h, l.quota_font, color, k, false, WHITE)?, [x, y]));
         }
         for (p, [x, y, w, h], text) in l.buttons.iter().filter(|b| !b.2.is_empty()) {
             let (color, on) = if *p == Press::No { (INK, SOFT) } else { (WHITE, DARK) };
@@ -1527,7 +1615,7 @@ impl Stage {
         let stir = if self.out && look.pose == Pose::Think { 0.0 } else { self.stir.at(now) };
         let size = 1.0 + 0.035 * stir * (std::f32::consts::PI * (now - self.born).as_secs_f32() / self.breath).sin() - 0.09 * self.state.start(now);
         let side = self.pictures.ball.w as f32;
-        let mid = (x + (LEFT + MID * FRAME) * k, y + HIGH / 2.0 * k);
+        let mid = (x + (LEFT + MID * FRAME) * k, y + h / 2.0 * k);
         let mut at = (mid.0 - (ROOM + MID * FRAME) * k * size, mid.1 - (ROOM + MID * FRAME) * k * size);
         if size == 1.0 {
             at = (at.0.round(), at.1.round());
@@ -1584,7 +1672,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, quota: None, last: String::new(), stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -1636,6 +1724,115 @@ mod tests {
         assert!(s.look(now + NOTE_STAYS * 2).unwrap().bare());
         s.engine = Engine::Off;
         assert_eq!(s.look(now), None);
+    }
+
+    #[test]
+    fn quota_renders_on_idle_and_active_without_blocking_buttons() {
+        let now = Instant::now();
+        let q = BallQuota { text: "估算余 $18.42".into(), warn: false };
+
+        // Idle ball shows compact quota beside ball, still obeys hidden=true
+        let mut s = state(Face { open: true, up: true, ..Default::default() });
+        s.quota = Some(q.clone());
+        let l = s.look(now).unwrap();
+        assert!(!l.bare() && l.quiet());
+        let lay = layout(&l, &Even, 1.0);
+        assert!(lay.w > HIGH && lay.quota.as_ref() == Some(&q));
+        let areas = lay.areas([0, 0, 1920, 1080], 1.0, false, false);
+        assert!(areas.iter().any(|(p, _)| *p == Press::Ball));
+        s.hidden = true;
+        assert_eq!(s.look(now), None, "hidden idle ball stays hidden even with quota");
+
+        // Active bar shows subtle second line without obstructing Stop button
+        s.hidden = false;
+        s.face = Face { live: true, open: true, up: true, mic: true, ..Default::default() };
+        let l_active = s.look(now).unwrap();
+        let lay_active = layout(&l_active, &Even, 1.0);
+        assert!(lay_active.quota.is_some());
+        assert!(lay_active.h >= HIGH);
+        assert!(lay_active.quota_at[0] + lay_active.quota_at[2] < lay_active.w - HIGH + 1.0, "quota must not overlap Stop button");
+        let areas_active = lay_active.areas([0, 0, 1920, 1080], 1.0, false, false);
+        assert!(areas_active.iter().any(|(p, _)| *p == Press::Stop));
+
+        // Typing suppresses quota
+        s.typing = Some(Room { long: false, rows: 1, row: 19 });
+        assert_eq!(s.look(now).unwrap().quota, None);
+
+        // Modal note suppresses quota
+        s.typing = None;
+        s.told(Front::Note("已暂停".into()));
+        assert_eq!(s.look(now).unwrap().quota, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn render_ball_quota_preview_png() {
+        let out_dir = std::path::PathBuf::from(
+            "/Users/aplier/.gemini/antigravity/brain/40104198-da2a-49cd-8e0c-928768d90bf4/scratch",
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let (tx, _rx) = channel();
+        let mut stage = Stage::new(StopButton::default(), tx, Box::new(|_| ())).unwrap();
+        stage.k = 2.0;
+        stage.pictures = Pictures::new(2.0, FLYING).unwrap();
+        stage.screen = [0, 0, 1400, 300];
+        stage.state.engine = Engine::On;
+        stage.state.quota = Some(BallQuota { text: "预算估算余 $18.42 · 19:05".into(), warn: false });
+        stage.top.jump(TOP);
+        stage.white.jump(1.0);
+        stage.ink.jump(1.0);
+
+        let now = Instant::now();
+        // Idle pill
+        stage.state.face = Face { open: true, up: true, ..Default::default() };
+        stage.settle();
+        stage.top.jump(TOP);
+        stage.wide.jump(stage.layout.w);
+        stage.high.jump(stage.layout.h);
+        stage.white.jump(1.0);
+        stage.ink.jump(1.0);
+        let l1 = stage.look.clone().unwrap();
+        let (p1, _) = stage.picture(&l1, now);
+        crate::frame::Frame::new(p1.w as u32, p1.h as u32, p1.px).save(&out_dir.join("quota-ball-idle.png")).unwrap();
+
+        // Active listening pill + quota
+        stage.state.face = Face { live: true, open: true, up: true, mic: true, ..Default::default() };
+        stage.settle();
+        stage.top.jump(TOP);
+        stage.wide.jump(stage.layout.w);
+        stage.high.jump(stage.layout.h);
+        stage.white.jump(1.0);
+        stage.ink.jump(1.0);
+        let l2 = stage.look.clone().unwrap();
+        let (p2, _) = stage.picture(&l2, now);
+        crate::frame::Frame::new(p2.w as u32, p2.h as u32, p2.px).save(&out_dir.join("quota-ball-active.png")).unwrap();
+
+        // Over-budget warning pill
+        stage.state.face = Face { open: true, up: true, ..Default::default() };
+        stage.state.quota = Some(BallQuota { text: "预算估算超支 $2.50 · 19:05".into(), warn: true });
+        stage.settle();
+        stage.top.jump(TOP);
+        stage.wide.jump(stage.layout.w);
+        stage.high.jump(stage.layout.h);
+        stage.white.jump(1.0);
+        stage.ink.jump(1.0);
+        let l3 = stage.look.clone().unwrap();
+        let (p3, _) = stage.picture(&l3, now);
+        crate::frame::Frame::new(p3.w as u32, p3.h as u32, p3.px).save(&out_dir.join("quota-ball-warn.png")).unwrap();
+
+        // No-budget OpenAI unavailable real balance pill
+        stage.state.face = Face { open: true, up: true, ..Default::default() };
+        stage.state.quota = Some(BallQuota { text: "余额无法获取 · 官用 $4.50 · 19:05".into(), warn: false });
+        stage.settle();
+        stage.top.jump(TOP);
+        stage.wide.jump(stage.layout.w);
+        stage.high.jump(stage.layout.h);
+        stage.white.jump(1.0);
+        stage.ink.jump(1.0);
+        let l4 = stage.look.clone().unwrap();
+        let (p4, _) = stage.picture(&l4, now);
+        crate::frame::Frame::new(p4.w as u32, p4.h as u32, p4.px).save(&out_dir.join("quota-ball-unavail.png")).unwrap();
     }
 
     #[test]

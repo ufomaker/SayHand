@@ -250,6 +250,59 @@ impl Drop for Hold {
     }
 }
 
+/// Read-only spend breakdown from `costs.jsonl`, never locking out an active `Ledger`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub total_usd: f64,
+    pub openai_usd: f64,
+    pub deepseek_usd: f64,
+    pub today_usd: f64,
+    pub openai_today_usd: f64,
+    pub deepseek_today_usd: f64,
+    pub has_compacted_days: bool,
+}
+
+pub fn summary(path: &Path, since: Option<&str>, today: &str) -> Summary {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Summary::default();
+    };
+    let since = since.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Summary::default();
+    for l in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let day = v["at"].as_str().and_then(|a| a.get(..10)).unwrap_or("");
+        if let Some(s) = since
+            && day < s
+        {
+            continue;
+        }
+        let usd = v["usd"].as_f64().unwrap_or(0.0);
+        if !usd.is_finite() {
+            continue;
+        }
+        let is_day = v["kind"].as_str() == Some("day");
+        if is_day {
+            out.has_compacted_days = true;
+        }
+        let is_deepseek = v["info"]["model"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("deepseek"));
+        out.total_usd += usd;
+        if is_deepseek {
+            out.deepseek_usd += usd;
+        } else {
+            out.openai_usd += usd;
+        }
+        if day == today {
+            out.today_usd += usd;
+            if is_deepseek {
+                out.deepseek_today_usd += usd;
+            } else {
+                out.openai_today_usd += usd;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub fn sum_up_for_test(path: &Path, today: &str) -> Result<()> {
     sum_up(path, today)
@@ -286,7 +339,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let one = estimate("gpt-6.1-terra", &Price::default(), "fast", 1);
-        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0 }, Price::default()).unwrap();
+        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         let a = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         let b = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
@@ -295,7 +348,7 @@ mod tests {
         assert!((l.spent().0 - one).abs() < 1e-12);
         l.charge("transcribe", 1.0, json!({}));
         assert!((l.model() - one).abs() < 1e-12, "without what the listener cost");
-        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0 }, Price::default()).unwrap();
+        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         assert!(again.exhausted());
         std::fs::remove_file(&p).unwrap();
     }
@@ -304,7 +357,7 @@ mod tests {
     fn requests_on_the_plan_cost_nothing_but_are_written_down() {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-plan-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0 }, Price::default()).unwrap().on_plan(true);
+        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap().on_plan(true);
         let (a, b) = (l.hold("gpt-6.1-terra", "fast", 1).unwrap(), l.hold("gpt-6.1-terra", "fast", 1).unwrap());
         a.settle(0.0, json!({"worth": 0.007}));
         drop(b);
@@ -334,6 +387,42 @@ mod tests {
             assert_eq!(open().spent(), (0.0, 2.0, 3.75));
         }
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"entries\":2"));
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn summary_reads_mixed_providers_since_and_compacted_days() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-summary-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(summary(&p, None, "2026-12-29"), Summary::default());
+
+        let lines = [
+            json!({"at": "2026-12-01", "kind": "day", "usd": 1.25, "entries": 4}),
+            json!({"at": "2026-12-20T10:00:00.000", "kind": "model", "usd": 0.5, "info": {"model": "gpt-6.1-terra"}}),
+            json!({"at": "2026-12-20T11:00:00.000", "kind": "model", "usd": 0.2, "info": {"model": "deepseek-flash"}}),
+            json!({"at": "2026-12-29T09:00:00.000", "kind": "model", "usd": 0.3, "info": {"model": "gpt-6.1-terra"}}),
+            json!({"at": "2026-12-29T10:00:00.000", "kind": "transcribe", "usd": 0.1, "info": {"model": "deepseek-asr"}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+        std::fs::write(&p, lines).unwrap();
+
+        let all = summary(&p, None, "2026-12-29");
+        assert!(all.has_compacted_days);
+        assert!((all.total_usd - 2.35).abs() < 1e-9);
+        assert!((all.openai_usd - 2.05).abs() < 1e-9);
+        assert!((all.deepseek_usd - 0.30).abs() < 1e-9);
+        assert!((all.today_usd - 0.40).abs() < 1e-9);
+        assert!((all.openai_today_usd - 0.30).abs() < 1e-9);
+        assert!((all.deepseek_today_usd - 0.10).abs() < 1e-9);
+
+        let recent = summary(&p, Some("2026-12-20"), "2026-12-29");
+        assert!(!recent.has_compacted_days);
+        assert!((recent.total_usd - 1.10).abs() < 1e-9);
+        assert!((recent.openai_usd - 0.80).abs() < 1e-9);
+        assert!((recent.deepseek_usd - 0.30).abs() < 1e-9);
+
         std::fs::remove_file(&p).unwrap();
     }
 }
