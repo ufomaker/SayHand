@@ -2,6 +2,9 @@
 //! an answer can be gone on from only as long as this connection lives. Several questions can be under way at a time, each on a lane of
 //! its own; the newest answer of a lane is the one that can be gone on from.
 //!
+//! With a ChatGPT plan lanes cannot be named. Then there is one without a name: one question after another, and each answer, whether somebody
+//! still wants it or not, takes the place of the one before.
+//!
 //! DeepSeek has nothing like that: it remembers nothing, and there is no connection to keep. There every question is a request of its own
 //! that brings along everything said before it, which is kept here. For everybody else this looks like a connection that never breaks.
 use crate::auth::Auth;
@@ -27,6 +30,8 @@ const OLD: Duration = Duration::from_secs(55 * 60);
 const AGAIN: Duration = Duration::from_secs(5);
 const PING: Duration = Duration::from_secs(15);
 const NO_LIFE: Duration = Duration::from_secs(40);
+/// An answer that nobody reads any more counts as one that never ends when nothing has come of it for this long.
+const STUCK: Duration = Duration::from_secs(2);
 /// So many answers can still be gone on from, where all that was said is kept here.
 const KEPT: usize = 16;
 
@@ -83,6 +88,8 @@ struct State {
     failed: Option<Instant>,
     /// Questions whose answers are not complete yet.
     lanes: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// When something was last asked, or came of an answer.
+    stirred: Option<Instant>,
     /// The lane to try first: each in turn, so that what was said last on one of them stays there for a while.
     turn: usize,
     /// What was said up to each of the last answers and with it, where the other side does not remember it: every piece as it is sent.
@@ -97,6 +104,8 @@ pub struct Line {
     log: Log,
     /// Set for a service that remembers nothing.
     http: Option<(reqwest::Client, Provider)>,
+    /// There is only the lane without a name.
+    single: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -114,12 +123,21 @@ fn last(kind: &str) -> bool {
 impl Line {
     /// `url`: the address for ordinary requests.
     pub fn new(url: &str, auth: Auth, log: Log) -> Self {
-        Self { url: url.replacen("http", "ws", 1), auth, log, http: None, state: Arc::default() }
+        Self { url: url.replacen("http", "ws", 1), auth, log, http: None, single: false, state: Arc::default() }
+    }
+
+    /// Without names for the lanes, if that is so.
+    pub fn on_one_lane(self, single: bool) -> Self {
+        Self { single: single && self.http.is_none(), ..self }
+    }
+
+    pub fn one_lane(&self) -> bool {
+        self.single
     }
 
     /// For a service that remembers nothing.
     pub fn telling_all(to: Provider, auth: Auth, log: Log, http: reqwest::Client) -> Self {
-        Self { url: String::new(), auth, log, http: Some((http, to)), state: Arc::default() }
+        Self { url: String::new(), auth, log, http: Some((http, to)), single: false, state: Arc::default() }
     }
 
     /// The number of the connection, if there is one that can be used now.
@@ -130,6 +148,14 @@ impl Line {
         }
         if s.lanes.is_empty() && s.born.is_some_and(|b| b.elapsed() > OLD) {
             (s.out, s.born) = (None, None);
+        }
+        if self.single && s.lanes.values().any(|l| l.is_closed()) {
+            // nobody reads this answer any more. While something still comes of it, it is waited for; otherwise only a new connection is free
+            if s.stirred.is_none_or(|t| t.elapsed() > STUCK) {
+                (s.out, s.born) = (None, None);
+                s.lanes.clear();
+            }
+            return None;
         }
         s.out.as_ref().map(|_| s.number)
     }
@@ -208,7 +234,7 @@ impl Line {
             match m {
                 Message::Text(t) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                        self.pass_on(v);
+                        self.pass_on(number, v);
                     }
                 }
                 Message::Close(c) => break c.map_or(Ok(()), |c| Err(anyhow::anyhow!("{} {}", c.code, c.reason))),
@@ -239,8 +265,12 @@ impl Line {
         }
     }
 
-    fn pass_on(&self, v: Value) {
+    fn pass_on(&self, number: u64, v: Value) {
         let (kind, mut s) = (v["type"].as_str().unwrap_or("").to_string(), self.state.lock().unwrap());
+        if s.number != number {
+            return; // from a connection that was given up; without names it would pass for the answer to a newer question
+        }
+        s.stirred = Some(Instant::now());
         // an error may come without a name; it can only be about the one question there is, or about all of them
         let lanes: Vec<String> = match v["stream_id"].as_str() {
             Some(l) => vec![l.into()],
@@ -335,17 +365,29 @@ impl Line {
         }
         let mut s = self.state.lock().unwrap();
         let out = s.out.clone().filter(|_| s.number == number).context("长连接已断开")?;
-        let mut lanes = (s.turn..s.turn + LANES).map(|i| (i, format!("lane-{}", i % LANES)));
-        let Some((i, lane)) = lanes.find(|(_, l)| !s.lanes.contains_key(l) && not != Some(l)) else {
-            bail!("并发请求过多");
+        let lane = if self.single {
+            // what comes back does not say which question it answers
+            if !s.lanes.is_empty() {
+                bail!("上一个请求还没有结束");
+            }
+            String::new()
+        } else {
+            let mut lanes = (s.turn..s.turn + LANES).map(|i| (i, format!("lane-{}", i % LANES)));
+            let Some((i, lane)) = lanes.find(|(_, l)| !s.lanes.contains_key(l) && not != Some(l)) else {
+                bail!("并发请求过多");
+            };
+            s.turn = (i + 1) % LANES;
+            lane
         };
-        s.turn = (i + 1) % LANES;
         let (tx, events) = mpsc::unbounded_channel();
         s.lanes.insert(lane.clone(), tx);
+        s.stirred = Some(Instant::now());
         drop(s);
         let b = body.as_object_mut().context("请求格式错误")?;
         b.insert("type".into(), json!("response.create"));
-        b.insert("stream_id".into(), json!(lane));
+        if !self.single {
+            b.insert("stream_id".into(), json!(lane));
+        }
         b.remove("stream");
         // the other side keeps the conversation itself and does not know the field
         b.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten().for_each(as_sent);
@@ -388,7 +430,9 @@ pub mod tests {
                             let Some(events) = events else { return drop(back.send(None)) };
                             for (ms, mut e) in events {
                                 tokio::time::sleep(Duration::from_millis(ms)).await;
-                                e["stream_id"] = lane.clone();
+                                if !lane.is_null() {
+                                    e["stream_id"] = lane.clone();
+                                }
                                 let _ = back.send(Some(e.to_string()));
                             }
                         });
@@ -478,6 +522,64 @@ pub mod tests {
         let mut kept = result.clone();
         as_kept(&mut kept);
         assert_eq!(kept, result);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_names_one_question_follows_the_other() {
+        let dir = std::env::temp_dir().join(format!("sayhand-one-lane-{}", std::process::id()));
+        let (url, mut got) = stand_in(|q| Some(vec![(30, json!({"type": "response.created"})), (0, json!({"type": "response.completed", "n": q["input"]}))])).await;
+        let l = Line::new(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap()).on_one_lane(true);
+        let n = connected(&l).await;
+        for i in 1..=2 {
+            let mut a = l.ask(n, json!({"input": i}), Some("")).unwrap();
+            assert!(l.ask(n, json!({"input": 9}), None).is_err(), "nobody could tell the answers apart");
+            assert_eq!(a.events.recv().await.unwrap()["type"], "response.created");
+            assert_eq!(a.events.recv().await.unwrap()["n"], i);
+            assert!(a.events.recv().await.is_none());
+            assert!(got.recv().await.unwrap().get("stream_id").is_none(), "the plan turns that down");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a plan one lane is all there is. An answer that somebody reads is left alone; one that nobody reads any more may never end, and
+    /// must not stand in the way of every later question.
+    #[tokio::test]
+    async fn a_lane_whose_answer_never_ends_is_free_again() {
+        let dir = std::env::temp_dir().join(format!("sayhand-stuck-lane-{}", std::process::id()));
+        let (url, _got) = stand_in(|q| {
+            let (begins, ends) = (json!({"type": "response.created"}), json!({"type": "response.completed"}));
+            Some(if q["input"] == "never ends" { vec![(0, begins)] } else { vec![(0, begins), (300, ends)] })
+        })
+        .await;
+        let l = Line::new(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap()).on_one_lane(true);
+        let n = connected(&l).await;
+        // slow, but somebody reads it: it comes to its end, whatever is asked for in the meantime
+        let mut read = l.ask(n, json!({"input": "slow"}), None).unwrap();
+        assert_eq!(read.events.recv().await.unwrap()["type"], "response.created");
+        l.open();
+        let _ = l.number();
+        assert!(l.ask(n, json!({"input": "too early"}), None).is_err());
+        assert_eq!(read.events.recv().await.expect("nobody may cut this one off")["type"], "response.completed");
+        drop(read);
+        // begun, never ended, and given up by whoever read it
+        let n = connected(&l).await;
+        let mut stuck = l.ask(n, json!({"input": "never ends"}), None).unwrap();
+        assert_eq!(stuck.events.recv().await.unwrap()["type"], "response.created");
+        drop(stuck);
+        let mut next = None;
+        for _ in 0..300 {
+            l.open();
+            next = l.number().and_then(|n| l.ask(n, json!({"input": "next"}), None).ok());
+            if next.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut next = next.expect("the lane is still taken by an answer that nobody reads");
+        for kind in ["response.created", "response.completed"] {
+            assert_eq!(next.events.recv().await.unwrap()["type"], kind);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

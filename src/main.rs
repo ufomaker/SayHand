@@ -499,7 +499,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let screens = view.displays().len() > 1;
     let line = Some(match cfg.provider.api {
-        config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()),
+        config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()).on_one_lane(auth.plan().is_some()),
         config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
     });
     let elevated = input::we_are_elevated() && sim.is_none();

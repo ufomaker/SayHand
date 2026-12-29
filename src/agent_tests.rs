@@ -2668,6 +2668,8 @@ mod push_to_talk_tests;
 mod open_mic_tests;
 #[path = "kept_tests.rs"]
 mod kept_tests;
+#[path = "overtaken_tests.rs"]
+mod overtaken_tests;
 
 #[test]
 fn the_size_of_a_text_is_said_where_the_usual_one_is_far_off() {

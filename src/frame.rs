@@ -377,7 +377,8 @@ impl Calm {
         match m {
             None => true,
             Some(t) => {
-                let skip = |k: usize| self.restless[k] || also.get(k).copied().unwrap_or(false);
+                // the pictures may be of another display, with more squares than this one has
+                let skip = |k: usize| self.restless.get(k).copied().unwrap_or(false) || also.get(k).copied().unwrap_or(false);
                 t.iter().enumerate().filter(|&(k, _)| !skip(k)).map(|(_, &n)| n as u32).sum::<u32>() > self.threshold
             }
         }
@@ -1067,6 +1068,33 @@ pub mod tests {
         let (r, n) = st.moving(ms(200)).unwrap();
         assert_eq!((r.x0, r.y0, r.x1, r.y1), (320, 0, 640, 240));
         assert!(n > 10);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn displays_need_not_be_of_the_same_size() {
+        let ms = Duration::from_millis;
+        let s = Settle { first: ms(200), quiet: ms(80), max: ms(1500) };
+        let large = |v| flat(1280, 640, v);
+        let small = |v| Frame { x: 1280, display: 1, ..flat(320, 640, v) };
+        // something happens on the large one, and the view has moved to the small one before anybody waits
+        let st = FrameStore::default();
+        st.push(large(200));
+        let t = Instant::now();
+        st.push(large(90));
+        st.push(small(200));
+        assert!(st.settle(t, s, || false));
+        assert!(st.differs(&large(200), &large(90), Instant::now()), "pictures of the one, compared while the other is in view");
+        // the view moves to the large one in the middle of the wait
+        let st = Arc::new(FrameStore::default());
+        st.push(small(200));
+        let (t, st2) = (Instant::now(), st.clone());
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(ms(30));
+            st2.push(large(200));
+            st2.push(large(90));
+        });
+        assert!(st.settle(t, s, || false));
         h.join().unwrap();
     }
 

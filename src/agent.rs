@@ -41,6 +41,8 @@ mod open_mic;
 pub use open_mic::Meant;
 #[path = "live_decisions.rs"]
 mod live_decisions;
+#[path = "overtaken.rs"]
+mod overtaken;
 
 /// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
 /// the second so much later.
@@ -556,6 +558,8 @@ struct Head {
     calls: Vec<(String, String)>,
     tokens: u64,
     known: Known,
+    /// Nobody was waiting for it any more when it came, so nothing of it was done.
+    void: bool,
 }
 
 /// A task that is over, was put off or was stopped.
@@ -794,8 +798,8 @@ pub struct Agent {
     flights: BTreeMap<u64, Flight>,
     /// Where the conversation goes on from, if there is one.
     head: Option<Head>,
-    /// Answers that were acted on and then given up before their end; it may still come.
-    tails: BTreeMap<u64, Known>,
+    /// Answers that were given up before their end; it may still come.
+    tails: BTreeMap<u64, overtaken::Tail>,
     /// What became of steps that were not even begun: the answer, the function call, the kind of step, the result.
     fates: Vec<(u64, String, String, String)>,
     /// A question that waits for the end of the answer it follows from.
@@ -1771,7 +1775,7 @@ impl Agent {
         if let Some(c) = &mut self.confirm {
             c.heard = c.heard.min(len);
         }
-        for k in self.flights.values_mut().map(|f| &mut f.known).chain(self.tails.values_mut()).chain(self.head.as_mut().map(|h| &mut h.known)) {
+        for k in self.flights.values_mut().map(|f| &mut f.known).chain(self.tails.values_mut().map(|t| &mut t.known)).chain(self.head.as_mut().map(|h| &mut h.known)) {
             if k.task == id {
                 k.heard = k.heard.min(len);
             }
@@ -1820,13 +1824,19 @@ impl Agent {
         };
         self.put_off = None;
         self.look_up_what_is_kept();
-        let conn = self.line().and_then(|l| {
+        let mut conn = self.line().and_then(|l| {
             l.open();
             l.number()
         });
         if self.head.as_ref().is_some_and(|h| Some(h.at.conn) != conn || h.tokens > self.cfg.provider.keep_tokens) {
             self.begin_anew("too long, or the connection is a new one");
         }
+        let unsure = self.open() && self.task.addressed < self.cfg.live.gate;
+        let think = self.task.think && !looks && !unsure && !matches!(why, "hedge" | "meanwhile") && self.cfg.provider.think != "none";
+        // a question that does not wait for the one before it goes a way of its own and tells everything; the conversation goes on after it.
+        // So does one that takes more thinking where there is only one lane: a ChatGPT plan refuses to have that changed in between, and with
+        // the refusal the whole conversation would be lost
+        conn.take_if(|_| self.lane_taken() || think && self.one_lane());
         let several = self.view.displays().len() > 1;
         if self.vision.case.screens != several {
             Arc::make_mut(&mut self.vision).case.screens = several;
@@ -1845,6 +1855,7 @@ impl Agent {
             self.close_session("达到费用上限");
             return self.trouble(Trouble::Budget);
         };
+        let head = self.head.take_if(|_| conn.is_none());
         self.dirty = false;
         (self.look, self.before_click, self.task.again) = (None, None, None);
         self.looked = Instant::now();
@@ -1863,8 +1874,6 @@ impl Agent {
         if matches!(why, "speech" | "live") {
             self.task.wait_anew();
         }
-        let unsure = self.open() && self.task.addressed < self.cfg.live.gate;
-        let think = self.task.think && !looks && !unsure && !matches!(why, "hedge" | "meanwhile") && self.cfg.provider.think != "none";
         let id = self.next_id();
         let basis = Basis { frame: frame.clone(), foreground: self.foreground(), marks: self.ink.watch.rev(), insist: false };
         // said with a question that is asked anyway, and again only if nothing came of that one
@@ -1910,6 +1919,7 @@ impl Agent {
         if let Some(f) = self.flights.get_mut(&id) {
             f.ask = again;
         }
+        self.head = self.head.take().or(head);
     }
 
     /// Nobody likes to watch a computer that does nothing. What is thought about for too long is asked once more without thinking, about the
@@ -2127,7 +2137,7 @@ impl Agent {
             let unread = all.iter().any(|a| a.1.starts_with(UNREAD));
             let left = if unread { "not carried out: it came after what could not be read" } else { "not carried out: something else came first" };
             let text = match (all.as_slice(), asked) {
-                ([], 0) => "ok".into(),
+                ([], 0) => if h.void { left } else { "ok" }.into(),
                 ([], _) => if matches!(name.as_str(), "wait" | "done" | "look_closer") { "ok" } else { left }.into(),
                 ([one], 1) => one.1.to_string(),
                 _ => {
@@ -2162,7 +2172,7 @@ impl Agent {
         self.closer.take_if(|c| c.0 < flight);
         self.filmed.take_if(|f| f.flight < flight);
         self.fates.retain(|f| f.0 >= flight);
-        self.head = Some(Head { flight, at, calls, tokens, known });
+        self.head = Some(Head { flight, at, calls, tokens, known, void: false });
     }
 
     /// The next question tells in words what has been, without the old pictures.
@@ -2182,9 +2192,7 @@ impl Agent {
             if !f.quick && !f.used {
                 self.log.ev("given_up", f.so_far(id, &self.log));
             }
-            if f.won && f.abort.is_none() {
-                self.tails.insert(id, f.known.clone());
-            }
+            self.see_out(id, &f);
         }
     }
 
@@ -2402,7 +2410,8 @@ impl Agent {
         if !left.is_empty() {
             self.log.ev("won", json!({"id": id, "ms": ms, "plain": plain, "left": left}));
         }
-        self.flights.retain(|&k, _| k == id);
+        let others: Vec<_> = self.flights.extract_if(.., |k, _| *k != id).collect();
+        others.iter().for_each(|(k, f)| self.see_out(*k, f));
         self.halted = false;
         // whatever is given up is given up with a new number, so what is held down for the next answer stays down
         let generation = self.generation.load(Ordering::Relaxed);
@@ -2416,15 +2425,7 @@ impl Agent {
         // nobody else is at work, or this answer has been drawing so far
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let by_task = self.by_task();
-        let Some(f) = self.flights.get_mut(&id) else {
-            // given up before its end, but the conversation can go on from it
-            if let ModelEv::End { calls, tokens, place, .. } = e
-                && let Some(known) = self.tails.remove(&id)
-            {
-                self.adopt(id, known, place, calls, tokens);
-            }
-            return;
-        };
+        let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
         f.heard_of = Instant::now();
         if let Some(kept) = &mut f.ahead {
             f.alive = f.heard_of;
@@ -2613,7 +2614,7 @@ impl Agent {
                 if f.abort.is_none() {
                     self.line_failures = 0;
                 }
-                if f.won {
+                if f.won || self.one_lane() {
                     self.adopt(id, f.known.clone(), place, calls, tokens);
                 }
                 self.account(&f, usd);
@@ -2632,12 +2633,7 @@ impl Agent {
                 say!("模型请求失败：{err}");
                 let (quick, looks, lined) = self.flights.remove(&id).map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
                 if lined {
-                    // what is still there of the conversation is not certain, so the next question tells everything again
-                    self.begin_anew("failed");
-                    (self.line_failures, self.line_failed) = (self.line_failures + 1, Instant::now());
-                    if self.line_failures == LINE_FAILURES {
-                        say!("长连接不可用，改用单次请求");
-                    }
+                    self.line_failed();
                 }
                 if (quick || looks) && self.marking.as_ref().is_none_or(|m| m.flight != id) {
                     return; // the request with the screenshot does the same job; and marks can do without a second look
@@ -2652,6 +2648,15 @@ impl Agent {
                     self.once_more("retry", "无法连接模型", known);
                 }
             }
+        }
+    }
+
+    /// What is still there of the conversation is not certain, so the next question tells everything again.
+    fn line_failed(&mut self) {
+        self.begin_anew("failed");
+        (self.line_failures, self.line_failed) = (self.line_failures + 1, Instant::now());
+        if self.line_failures == LINE_FAILURES {
+            say!("长连接不可用，改用单次请求");
         }
     }
 
