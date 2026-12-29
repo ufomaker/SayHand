@@ -1,6 +1,29 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.5 / `versionCode=12`）
+## 当前状态（Android `android-port` v1.0.6 / `versionCode=13` + Mac `feat-dock-app`）
+- **已完成双端「主模型预设增加 ChatGPT 订阅卡并与官方 GPT（API）卡并列」代码实现、单测、Android APK 打包（release + debug）与 Mac release 二进制编译，以及 Mac 设置页 `440×672` 渲染截图目检。**
+- **待环境就绪后收尾的两项验证**：
+  1. `adb devices -l`、`adb mdns services` 及 USB 枚举均无连接手机（且 `Medium_Phone.avd` 缺少 `config.ini` 不可启动），尚未执行真机 `adb install -r`、Android 设置页真机截图目检与点选订阅/官方 API 切换运行态校验。
+  2. Mac 登录钥匙串在当前非交互会话中锁定（`User interaction is not allowed` / `errSecInternalComponent`），未执行 `WeChatMoments Local` 签名打包（`package-macos.sh`）、真 Keychain 单测（`model_and_voice_keychain_roundtrip`）与 `SayHand.app` 重启实机截图。
+
+### 本次改动（v1.0.6, `versionCode 12 -> 13`）
+1. **Android 端（`android-port`）**：
+   - `ModelPresets.kt`：新增 `chatgpt_plan` 预设卡（`ChatGPT 订阅`），并将 `official_gpt` 文案明确为 `官方 GPT（API）`；`detectModelPreset` 支持 `authMode` 识别；`summaryFromSettings` 明确输出 `订阅 · ChatGPT · <语音>` 或 `API · <模型> · <语音>`。
+   - `src/android/settings.rs`：新增 `detect_model_preset_with_auth` 与单测；`redacted_json` 输出 `preset_id`（订阅时返回 `chatgpt_plan`）与 `is_subscription`。
+   - `SettingsActivity.kt`：主模型区将 `ChatGPT 订阅` 与 `官方 GPT（API）` 并列为双列单选卡（订阅卡显示实时登录状态与邮箱，官方 API 卡显示 Key 尾号）；点选订阅自动置 `auth_mode = "chatgpt"`、隐藏 API Key 输入框并内联展示登录/换号/取消/退出控件；点选任意 API 预设自动置 `auth_mode = "api_key"`（修复此前切回官方仍残留 `chatgpt` 模式的问题）；顶部 `summaryPill` 明确写出 `当前：订阅 · ChatGPT（状态） · <语音>` 或 `当前：API · <模型>（尾号/未存 Key） · <语音>`；与折叠区「账号与认证」双向同步。
+   - `MainActivity.kt`：`modelChip` 增加 `maxLines = 1` + `ellipsize = END` 防止窄屏溢出。
+   - 版本号与打包（`android/app/build.gradle.kts`, `scripts/build-android.sh`）：`versionCode` `12 -> 13`，`versionName` `1.0.5 -> 1.0.6`，`MILESTONE="chatgpt-preset"`。
+     - `dist/SayHand-1.0.6-android-arm64-chatgpt-preset-release.apk`（**21M**，`versionCode='13'` `versionName='1.0.6'`）：SHA-256 `cc7bc70f2b9d8b5bf99b801d039f0048c48d934abec154fe36df2d131d89381c`
+     - `dist/SayHand-1.0.6-android-arm64-chatgpt-preset-debug.apk`（**22M**，`versionCode='13'` `versionName='1.0.6'`）：SHA-256 `594db57447bfee9fa7e292324c67290786bae8d2b03d06bf1dac02ed810889a6`
+2. **Mac 端（`.worktrees/mac-fix`, `feat-dock-app`）**：
+   - `src/chatgpt.rs`：新增只读无令牌泄露的 `AccountInfo` 与 `account_info()`（返回 `signed_in`、`email`、`expires_in_s`、`has_direct_scope`、`error`）。
+   - `src/accounts.rs`：新增 `chatgpt_plan` 预设并与 `official_gpt` 并列；`current_model_preset` 识别 `AuthMode::Chatgpt`；`model_label_short` 与 `current` 新增 `auth_mode`/`mode_label`/`key_tail` 并在 `summary` 明确写 `订阅` 或 `API`；`save_model_and_voice_with_safe` 支持切换 `chatgpt_plan`（写 `auth = "chatgpt"` 且不改动 Keychain Key）与切回 API 预设（写 `auth = "api_key"`）；补充 `.env` 路径单测验证切换与尾号。
+   - `assets/settings.html`：模型与语音页顶部新增 `.msummary` 状态条（明确显示 `订阅` 绿标或 `API` 灰黑标及尾号/登录态）；主模型区使用 `.mpair` 双列网格并列 `ChatGPT 订阅`（登录状态 + 邮箱）与 `官方 GPT（API）`（Key 尾号）；点选订阅隐藏主 Key 输入并内联 `去登录 / 换号` 按钮（复用现有 `login` 页，未新增 host 消息）；修复 `grid-template-columns: minmax(0,1fr)` 与 `min-width:0` 防溢出。
+   - 测试与编译：`settings_window::tests` **5/5**、`model_and_voice_presets_save_validate_and_never_echo_keys` **1/1**、release 二进制 `target/release/sayhand`（27M）编译 0 errors；Headless Chrome 精确 `440×672` 三态预览截图（API、订阅已登录、订阅未登录）已目检无裁切。
+
+---
+
+## 历史记录（Android `android-port` v1.0.5 / `versionCode=12`）
 - **已完成 debug 构建期预置默认注入（从 git 忽略的 `.signing/preset-keys.properties` 或环境变量读取，密钥不入库）、首次启动自动写入 Android Keystore 独立槽位、界面尾号展示复用及 `v1.0.5` (`versionCode=12`) debug APK 打包。**
 - **待环境就绪后收尾的两项问题**：
   1. `adb devices -l` 与 `adb mdns services` 均为空（当前无手机连接），尚未执行真机 `adb install -r`、首次启动写入 Keystore、界面尾号目检与运行态校验。

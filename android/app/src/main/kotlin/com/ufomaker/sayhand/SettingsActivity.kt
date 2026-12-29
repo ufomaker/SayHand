@@ -55,8 +55,15 @@ class SettingsActivity : Activity() {
     private val modelCardMap = mutableMapOf<String, LinearLayout>()
     private val modelRadioMap = mutableMapOf<String, View>()
     private val modelBadgeMap = mutableMapOf<String, TextView>()
+    private val modelSubTextMap = mutableMapOf<String, TextView>()
     private lateinit var modelCustomBox: LinearLayout
     private lateinit var modelUrlBox: LinearLayout
+    private lateinit var modelSubBox: LinearLayout
+    private lateinit var modelSubDetailText: TextView
+    private lateinit var modelSubCancelBtn: Button
+    private lateinit var modelSubCopyUrlBtn: Button
+    private lateinit var modelSubLogoutBtn: Button
+    private lateinit var modelKeyBox: LinearLayout
     private lateinit var providerUrlInput: EditText
     private lateinit var providerModelInput: EditText
     private lateinit var providerKeyLabel: TextView
@@ -134,6 +141,11 @@ class SettingsActivity : Activity() {
     private var showVoiceKey = false
     private var showAdminKey = false
     private var currentBillingUrl = URL_OPENAI_BILLING
+    private var lastChatGptState = "idle"
+    private var lastChatGptSignedIn = false
+    private var lastChatGptEmail = ""
+    private var lastChatGptExpiresIn = 0L
+    private var lastChatGptError = ""
 
     private val pollTicker = object : Runnable {
         override fun run() {
@@ -222,7 +234,44 @@ class SettingsActivity : Activity() {
             setPadding(0, dp(2), 0, dp(10))
         })
 
-        for (preset in ModelPresets.MODELS) {
+        var idx = 0
+        while (idx < ModelPresets.MODELS.size) {
+            val preset = ModelPresets.MODELS[idx]
+            if (preset.id == "chatgpt_plan" && idx + 1 < ModelPresets.MODELS.size && ModelPresets.MODELS[idx + 1].id == "official_gpt") {
+                val official = ModelPresets.MODELS[idx + 1]
+                val pairRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    isBaselineAligned = false
+                }
+                val subCard = buildParallelRadioCard(
+                    title = preset.label,
+                    subtitle = preset.subtitle,
+                    onClick = { selectModelPreset(preset.id) },
+                    onCreated = { cardView, dotView, badgeView, subView ->
+                        modelCardMap[preset.id] = cardView
+                        modelRadioMap[preset.id] = dotView
+                        modelBadgeMap[preset.id] = badgeView
+                        modelSubTextMap[preset.id] = subView
+                    },
+                )
+                val apiCard = buildParallelRadioCard(
+                    title = official.label,
+                    subtitle = official.subtitle,
+                    onClick = { selectModelPreset(official.id) },
+                    onCreated = { cardView, dotView, badgeView, subView ->
+                        modelCardMap[official.id] = cardView
+                        modelRadioMap[official.id] = dotView
+                        modelBadgeMap[official.id] = badgeView
+                        modelSubTextMap[official.id] = subView
+                    },
+                )
+                pairRow.addView(subCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = dp(7) })
+                pairRow.addView(apiCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                modelCard.addView(pairRow)
+                modelCard.addView(spacer(7))
+                idx += 2
+                continue
+            }
             val rowCard = buildRadioCard(
                 title = preset.label,
                 subtitle = preset.subtitle,
@@ -235,7 +284,51 @@ class SettingsActivity : Activity() {
             )
             modelCard.addView(rowCard)
             modelCard.addView(spacer(7))
+            idx += 1
         }
+
+        // Inline ChatGPT subscription box (shown when chatgpt_plan is selected)
+        modelSubBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = GradientDrawable().apply {
+                setColor(COLOR_INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(6) }
+        }
+        modelSubDetailText = TextView(this).apply {
+            text = "走 ChatGPT 订阅额度（无需 API Key），点击「保存并应用」切换生效。"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        modelSubBox.addView(modelSubDetailText)
+        modelSubBox.addView(spacer(8))
+        val subAcctRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        subAcctRow1.addView(
+            pillBtn("ChatGPT 登录", COLOR_ACCENT_BG, COLOR_ACCENT) { startChatGptLogin(false) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) },
+        )
+        subAcctRow1.addView(
+            pillBtn("换号登录", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { startChatGptLogin(true) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        modelSubBox.addView(subAcctRow1)
+        modelSubBox.addView(spacer(6))
+        val subAcctRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        modelSubCancelBtn = pillBtn("取消", COLOR_WARN_BG, COLOR_WARN) { cancelChatGptLogin() }.apply { visibility = View.GONE }
+        modelSubCopyUrlBtn = pillBtn("复制链接", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { copyLastAuthUrl() }.apply { visibility = View.GONE }
+        modelSubLogoutBtn = pillBtn("退出", COLOR_FAIL_BG, COLOR_FAIL) { logoutChatGpt() }.apply { visibility = View.GONE }
+        subAcctRow2.addView(modelSubCancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        subAcctRow2.addView(modelSubCopyUrlBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        subAcctRow2.addView(modelSubLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        modelSubBox.addView(subAcctRow2)
+        modelCard.addView(modelSubBox)
 
         // Editable gateway URL (shown for Xiaoma & Custom)
         modelUrlBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -260,8 +353,9 @@ class SettingsActivity : Activity() {
         )
         modelCard.addView(modelCustomBox)
 
+        modelKeyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val (pKeyLabel, pKeyEdit, pKeyHintView) = secretInputWithClear(
-            modelCard,
+            modelKeyBox,
             "主模型 API Key（按预设独立 Keystore）",
             "输入新 Key 覆盖当前预设，留空保留原值",
             isVisible = { showProviderKey },
@@ -277,6 +371,7 @@ class SettingsActivity : Activity() {
         providerKeyLabel = pKeyLabel
         providerKeyInput = pKeyEdit
         providerKeyHint = pKeyHintView
+        modelCard.addView(modelKeyBox)
         column.addView(modelCard)
         column.addView(spacer(12))
 
@@ -486,14 +581,17 @@ class SettingsActivity : Activity() {
 
         val authRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         authApiKeyBtn = choiceBtn("API Key") {
-            selectedAuthMode = "api_key"
-            updateChoiceStyles()
-            updateSummaryPill()
+            if (selectedModelPreset == "chatgpt_plan") {
+                selectModelPreset("official_gpt")
+            } else {
+                selectedAuthMode = "api_key"
+                updatePresetViews()
+                updateChoiceStyles()
+                updateSummaryPill()
+            }
         }
         authChatGptBtn = choiceBtn("ChatGPT 订阅") {
-            selectedAuthMode = "chatgpt"
-            updateChoiceStyles()
-            updateSummaryPill()
+            selectModelPreset("chatgpt_plan")
         }
         authRow.addView(authApiKeyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         authRow.addView(authChatGptBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -706,9 +804,9 @@ class SettingsActivity : Activity() {
         transcribeUrlInput.setText(tUrl)
         transcribeModelInput.setText(tModel)
 
-        selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel)
-        selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
         selectedAuthMode = if (obj.optString("auth_mode", "api_key") == "chatgpt") "chatgpt" else "api_key"
+        selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel, selectedAuthMode)
+        selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
         twiceSwitch.isChecked = obj.optBoolean("twice", false)
         proxyInput.setText(obj.optString("proxy", ""))
         selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
@@ -769,15 +867,23 @@ class SettingsActivity : Activity() {
         providerKeyInput.setText("")
         val preset = ModelPresets.modelById(id)
         when (id) {
+            "chatgpt_plan" -> {
+                selectedAuthMode = "chatgpt"
+                providerUrlInput.setText(ModelPresets.OPENAI_URL)
+                providerModelInput.setText(preset.defaultModel)
+            }
             "xiaoma_gpt", "xiaoma_ds" -> {
+                selectedAuthMode = "api_key"
                 providerUrlInput.setText(savedXiaomaUrl)
                 providerModelInput.setText(preset.defaultModel)
             }
             "official_gpt", "official_ds" -> {
+                selectedAuthMode = "api_key"
                 providerUrlInput.setText(preset.fixedUrl.orEmpty())
                 providerModelInput.setText(preset.defaultModel)
             }
             "custom" -> {
+                selectedAuthMode = "api_key"
                 if (providerModelInput.text.toString().trim().isEmpty()) {
                     providerModelInput.setText("")
                 }
@@ -789,6 +895,7 @@ class SettingsActivity : Activity() {
             transcribeUrlInput.setText(savedXiaomaUrl)
         }
         updatePresetViews()
+        updateChoiceStyles()
         updateSummaryPill()
     }
 
@@ -846,6 +953,14 @@ class SettingsActivity : Activity() {
             val active = preset.id == selectedModelPreset
             styleRadioCard(modelCardMap[preset.id], modelRadioMap[preset.id], active)
             val badge = modelBadgeMap[preset.id] ?: continue
+            if (preset.id == "chatgpt_plan") {
+                val (bText, bBg, bFg) = chatGptBadgeStyle()
+                badge.text = bText
+                badge.setTextColor(bFg)
+                (badge.background as? GradientDrawable)?.setColor(bBg)
+                modelSubTextMap[preset.id]?.text = chatGptCardSubtitle()
+                continue
+            }
             val slot = presetKeySlot(preset.id)
             val st = keySlotMap[slot]
             val (bText, bBg, bFg) = when {
@@ -860,12 +975,15 @@ class SettingsActivity : Activity() {
             badge.setTextColor(bFg)
             (badge.background as? GradientDrawable)?.setColor(bBg)
         }
+        val isSubscription = selectedModelPreset == "chatgpt_plan" || selectedAuthMode == "chatgpt"
         val activeSlot = presetKeySlot(selectedModelPreset)
         val activeSlotSt = keySlotMap[activeSlot]
         providerKeyLabel.text = "${slotLabel(activeSlot)}（独立 Keystore）"
         updateKeyHint(providerKeyHint, activeSlotSt?.has == true, activeSlotSt?.tail.orEmpty(), activeSlotSt?.mask.orEmpty())
         hasProviderKeyStored = activeSlotSt?.has == true
 
+        modelSubBox.visibility = if (isSubscription) View.VISIBLE else View.GONE
+        modelKeyBox.visibility = if (isSubscription) View.GONE else View.VISIBLE
         modelUrlBox.visibility = when (selectedModelPreset) {
             "xiaoma_gpt", "xiaoma_ds", "custom" -> View.VISIBLE
             else -> View.GONE
@@ -936,13 +1054,31 @@ class SettingsActivity : Activity() {
     }
 
     private fun updateSummaryPill() {
-        val mLabel = if (selectedAuthMode == "chatgpt") {
-            "ChatGPT 订阅"
-        } else {
-            ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
-        }
         val vLabel = ModelPresets.voiceShortLabel(selectedVoicePreset)
-        summaryPill.text = "当前：$mLabel · $vLabel"
+        val isSub = selectedAuthMode == "chatgpt" || selectedModelPreset == "chatgpt_plan"
+        summaryPill.text = if (isSub) {
+            val stLabel = chatGptBadgeStyle().first
+            "当前：订阅 · ChatGPT（$stLabel） · $vLabel"
+        } else {
+            val mLabel = ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
+            val st = keySlotMap[presetKeySlot(selectedModelPreset)]
+            val tailLabel = if (st != null && st.has && st.tail.isNotBlank()) st.tail else "未存 Key"
+            "当前：API · $mLabel（$tailLabel） · $vLabel"
+        }
+    }
+
+    private fun chatGptBadgeStyle(): Triple<String, Int, Int> = when (lastChatGptState) {
+        "waiting_browser" -> Triple("等待授权", COLOR_WARN_BG, COLOR_WARN)
+        "signed_in" -> Triple("已登录", COLOR_PASS_BG, COLOR_ACCENT)
+        "error" -> Triple("异常", COLOR_FAIL_BG, COLOR_FAIL)
+        else -> Triple("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+    }
+
+    private fun chatGptCardSubtitle(): String = when (lastChatGptState) {
+        "waiting_browser" -> "请在浏览器完成授权"
+        "signed_in" -> lastChatGptEmail.ifBlank { "订阅已连接 · 免 Key" }
+        "error" -> "登录异常 · 点此查看"
+        else -> "走订阅额度 · 免 Key"
     }
 
     private fun saveSettings() {
@@ -970,8 +1106,10 @@ class SettingsActivity : Activity() {
         }
 
         // Sync Xiaoma PTT endpoints with the entered provider_url on save
+        val isSub = selectedModelPreset == "chatgpt_plan" || selectedAuthMode == "chatgpt"
+        val resolvedAuthMode = if (isSub) "chatgpt" else "api_key"
         val resolvedProviderUrl = when (selectedModelPreset) {
-            "official_gpt" -> ModelPresets.OPENAI_URL
+            "chatgpt_plan", "official_gpt" -> ModelPresets.OPENAI_URL
             "official_ds" -> ModelPresets.DEEPSEEK_URL
             else -> providerUrlInput.text.toString().trim()
         }
@@ -1007,7 +1145,7 @@ class SettingsActivity : Activity() {
             else if (selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds") {
                 put("xiaoma_url", resolvedProviderUrl)
             }
-            put("auth_mode", selectedAuthMode)
+            put("auth_mode", resolvedAuthMode)
             put("twice", twiceSwitch.isChecked)
             put("live_url", resolvedLiveUrl)
             put("live_model", resolvedLiveModel)
@@ -1022,9 +1160,11 @@ class SettingsActivity : Activity() {
             put("show_on_ball", showOnBallSwitch.isChecked)
 
             // Route any entered key strictly to its own isolated Keystore slot.
-            val pSlot = presetKeySlot(selectedModelPreset)
-            val pKey = providerKeyInput.text.toString().trim()
-            if (pKey.isNotEmpty()) put(pSlot, pKey)
+            if (!isSub) {
+                val pSlot = presetKeySlot(selectedModelPreset)
+                val pKey = providerKeyInput.text.toString().trim()
+                if (pKey.isNotEmpty()) put(pSlot, pKey)
+            }
             val vSlot = voiceKeySlot(selectedVoicePreset)
             val vKey = voiceKeyInput.text.toString().trim()
             if (vSlot != null && vKey.isNotEmpty()) put(vSlot, vKey)
@@ -1178,25 +1318,39 @@ class SettingsActivity : Activity() {
             val err = st.optString("error", "")
             val url = st.optString("auth_url", "")
             if (url.isNotEmpty()) lastAuthUrl = url
+            lastChatGptState = state
+            lastChatGptSignedIn = signedIn
+            lastChatGptEmail = email
+            lastChatGptExpiresIn = expiresIn
+            lastChatGptError = err
 
-            val (pillText, bg, fg) = when (state) {
-                "waiting_browser" -> Triple("等待授权", COLOR_WARN_BG, COLOR_WARN)
-                "signed_in" -> Triple("已登录", COLOR_PASS_BG, COLOR_ACCENT)
-                "error" -> Triple("异常", COLOR_FAIL_BG, COLOR_FAIL)
-                else -> Triple("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+            val (pillText, bg, fg) = chatGptBadgeStyle()
+            val detailMsg = when (state) {
+                "waiting_browser" -> "等待浏览器回调 http://127.0.0.1/auth/callback ..."
+                "signed_in" -> "账号：${email.ifEmpty { "ChatGPT" }} · 剩余 ${expiresIn / 60} 分钟"
+                "error" -> "异常：$err"
+                else -> "未登录。点选保存后将走 ChatGPT 订阅额度（无需 API Key），可在上方或此处直接登录。"
             }
             acctStatusPill.text = pillText
             acctStatusPill.setTextColor(fg)
             (acctStatusPill.background as? GradientDrawable)?.setColor(bg)
-            acctDetailText.text = when (state) {
-                "waiting_browser" -> "等待浏览器回调 http://127.0.0.1/auth/callback ..."
-                "signed_in" -> "账号：${email.ifEmpty { "ChatGPT" }} · 剩余 ${expiresIn / 60} 分钟"
-                "error" -> "异常：$err"
-                else -> "OAuth PKCE + 本地回调 + RS256 校验，令牌加密存入 Keystore。"
-            }
+            acctDetailText.text = detailMsg
             acctCancelBtn.visibility = if (state == "waiting_browser") View.VISIBLE else View.GONE
             acctCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
             acctLogoutBtn.visibility = if (signedIn) View.VISIBLE else View.GONE
+
+            modelSubDetailText.text = detailMsg
+            modelSubCancelBtn.visibility = if (state == "waiting_browser") View.VISIBLE else View.GONE
+            modelSubCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
+            modelSubLogoutBtn.visibility = if (signedIn) View.VISIBLE else View.GONE
+
+            modelBadgeMap["chatgpt_plan"]?.let { subBadge ->
+                subBadge.text = pillText
+                subBadge.setTextColor(fg)
+                (subBadge.background as? GradientDrawable)?.setColor(bg)
+            }
+            modelSubTextMap["chatgpt_plan"]?.text = chatGptCardSubtitle()
+            updateSummaryPill()
             state == "waiting_browser"
         } catch (_: Throwable) {
             false
@@ -1346,7 +1500,7 @@ class SettingsActivity : Activity() {
 
     private fun presetKeySlot(presetId: String): String = when (presetId) {
         "xiaoma_gpt", "xiaoma_ds" -> "xiaoma_key"
-        "official_gpt" -> "official_openai_key"
+        "chatgpt_plan", "official_gpt" -> "official_openai_key"
         "official_ds" -> "official_deepseek_key"
         else -> "custom_key"
     }
@@ -1444,6 +1598,68 @@ class SettingsActivity : Activity() {
         row.addView(badge)
         onCreated(row, radioDot, badge)
         return row
+    }
+
+    private fun buildParallelRadioCard(
+        title: String,
+        subtitle: String,
+        onClick: () -> Unit,
+        onCreated: (cardView: LinearLayout, dotView: View, badgeView: TextView, subView: TextView) -> Unit,
+    ): LinearLayout {
+        val cardBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            background = GradientDrawable().apply {
+                setColor(COLOR_INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { onClick() }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val radioDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(8) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), COLOR_TEXT_DIM)
+            }
+        }
+        val dotSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        val badge = statusPill("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            isSingleLine = true
+        }
+        topRow.addView(radioDot)
+        topRow.addView(dotSpacer)
+        topRow.addView(badge)
+        cardBox.addView(topRow)
+        cardBox.addView(spacer(7))
+        cardBox.addView(TextView(this).apply {
+            text = title
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+        })
+        val subView = TextView(this).apply {
+            text = subtitle
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, 0)
+        }
+        cardBox.addView(subView)
+        onCreated(cardBox, radioDot, badge, subView)
+        return cardBox
     }
 
     private fun styleRadioCard(cardView: LinearLayout?, dotView: View?, active: Boolean) {

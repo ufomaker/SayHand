@@ -259,10 +259,17 @@ pub fn detect_model_preset(url: &str, model: &str) -> &'static str {
     }
 }
 
+pub fn detect_model_preset_with_auth(url: &str, model: &str, auth_mode: &str) -> &'static str {
+    if auth_mode.trim().eq_ignore_ascii_case("chatgpt") {
+        return "chatgpt_plan";
+    }
+    detect_model_preset(url, model)
+}
+
 pub fn preset_key_slot(preset: &str) -> &'static str {
     match preset {
         "xiaoma_gpt" | "xiaoma_ds" => KEY_XIAOMA,
-        "official_gpt" => KEY_OFFICIAL_OPENAI,
+        "chatgpt_plan" | "official_gpt" => KEY_OFFICIAL_OPENAI,
         "official_ds" => KEY_OFFICIAL_DEEPSEEK,
         _ => KEY_CUSTOM,
     }
@@ -1011,8 +1018,9 @@ fn slot_status_json(s: &AndroidSettings, slot: &str) -> Value {
 pub fn redacted_json() -> String {
     let s = current();
     let (mode, migrated, note) = storage_info();
-    let preset_id = detect_model_preset(&s.provider_url, &s.provider_model);
-    let active_slot = preset_key_slot(preset_id);
+    let preset_id = detect_model_preset_with_auth(&s.provider_url, &s.provider_model, &s.auth_mode);
+    let key_preset_id = detect_model_preset(&s.provider_url, &s.provider_model);
+    let active_slot = preset_key_slot(key_preset_id);
     let active_key_raw = s.key_slot(active_slot);
 
     let voice_target = active_voice_target_url(&s);
@@ -1033,6 +1041,7 @@ pub fn redacted_json() -> String {
 
     let v: Value = json!({
         "preset_id": preset_id,
+        "is_subscription": s.auth_mode == "chatgpt",
         "active_key_slot": active_slot,
         "provider_url": s.provider_url,
         "provider_model": s.provider_model,
@@ -1250,5 +1259,22 @@ mod tests {
         assert!(has_legacy_key_fields(&legacy));
         let legacy_slot = json!({"provider_url": "", "official_openai_key": "sk-old"});
         assert!(has_legacy_key_fields(&legacy_slot));
+    }
+
+    #[test]
+    fn detects_chatgpt_subscription_vs_official_api_preset() {
+        assert_eq!(
+            detect_model_preset_with_auth(OPENAI_URL, "gpt-6.1-terra", "chatgpt"),
+            "chatgpt_plan"
+        );
+        assert_eq!(
+            detect_model_preset_with_auth(OPENAI_URL, "gpt-6.1-terra", "api_key"),
+            "official_gpt"
+        );
+        assert_eq!(
+            detect_model_preset_with_auth("http://192.168.1.41:3425/v1", "codex/gpt-6.1-terra", "chatgpt"),
+            "chatgpt_plan"
+        );
+        assert_eq!(preset_key_slot("chatgpt_plan"), KEY_OFFICIAL_OPENAI);
     }
 }

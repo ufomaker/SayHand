@@ -50,12 +50,20 @@ object ModelPresets {
             subtitle = "auto/deepseek-v4.1-flash · 经小马网关",
         ),
         ModelPreset(
+            id = "chatgpt_plan",
+            label = "ChatGPT 订阅",
+            shortLabel = "ChatGPT",
+            defaultModel = "gpt-6.1-terra",
+            fixedUrl = OPENAI_URL,
+            subtitle = "走订阅额度 · 免 Key",
+        ),
+        ModelPreset(
             id = "official_gpt",
-            label = "官方 GPT",
+            label = "官方 GPT（API）",
             shortLabel = "官方 GPT",
             defaultModel = "gpt-6.1-terra",
             fixedUrl = OPENAI_URL,
-            subtitle = "gpt-6.1-terra · api.openai.com",
+            subtitle = "gpt-6.1-terra · 官方 API",
         ),
         ModelPreset(
             id = "official_ds",
@@ -125,7 +133,10 @@ object ModelPresets {
     fun sameUrl(a: String, b: String): Boolean =
         a.trim().trimEnd('/').equals(b.trim().trimEnd('/'), ignoreCase = true)
 
-    fun detectModelPreset(url: String, model: String): String {
+    fun detectModelPreset(url: String, model: String, authMode: String = "api_key"): String {
+        if (authMode.equals("chatgpt", ignoreCase = true)) {
+            return "chatgpt_plan"
+        }
         val m = model.trim()
         val u = url.trim()
         return when {
@@ -171,11 +182,14 @@ object ModelPresets {
         val lModel = obj.optString("live_model", "")
         val tUrl = obj.optString("transcribe_url", OPENAI_URL)
         val tModel = obj.optString("transcribe_model", "")
-        val mId = detectModelPreset(pUrl, pModel)
+        val mId = detectModelPreset(pUrl, pModel, authMode)
         val vId = detectVoicePreset(lUrl, lModel, tUrl, tModel)
-        val mLabel = if (authMode == "chatgpt") "ChatGPT 订阅" else modelShortLabel(mId, pModel)
         val vLabel = voiceShortLabel(vId)
-        return "$mLabel · $vLabel"
+        return if (authMode.equals("chatgpt", ignoreCase = true)) {
+            "订阅 · ChatGPT · $vLabel"
+        } else {
+            "API · ${modelShortLabel(mId, pModel)} · $vLabel"
+        }
     }
 
     fun modelById(id: String): ModelPreset =
