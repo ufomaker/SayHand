@@ -5,14 +5,14 @@ import android.os.Looper
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Process-wide ring buffer holding ONLY user-facing conversation subtitles:
- * - [Kind.HEARD]: what the user spoke or typed.
+ * Process-wide ring buffer holding ONLY assistant-to-user dialogue subtitles:
  * - [Kind.REPLY]: model reply or concise completion summary.
  * - [Kind.CONFIRM]: confirmation prompt when user action is required.
  * - [Kind.ERROR]: real errors/timeouts that need attention.
  *
- * Low-level execution steps (tap, swipe, input, wait, annotate) intentionally stay out
- * of this store so the screen stays quiet and unobstructed.
+ * User instructions (voice transcripts / typed commands, [Kind.HEARD]) and low-level
+ * execution steps (tap, swipe, input, wait, annotate) intentionally stay out of this
+ * store so the screen stays quiet and unobstructed.
  */
 object SubtitleStore {
     private const val MAX_ENTRIES = 24
@@ -87,6 +87,7 @@ object SubtitleStore {
      * keeping streaming replies compact).
      */
     fun append(kind: Kind, rawText: String, isError: Boolean = (kind == Kind.ERROR), replaceLastIfSameKind: Boolean = false) {
+        if (kind == Kind.HEARD) return
         val text = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return
         val effectiveError = isError || kind == Kind.ERROR
@@ -115,32 +116,16 @@ object SubtitleStore {
     }
 
     /**
-     * Updates the current open-mic streaming caption in place so partial ASR deltas scroll cleanly.
+     * Kept as a no-op so callers cannot re-introduce user ASR / live-caption subtitles.
      */
     fun updateLiveCaption(rawCaption: String) {
         val text = rawCaption.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty() || text == lastLiveCaption) return
         lastLiveCaption = text
-        val snap = synchronized(lock) {
-            val idx = if (streamingHeardId != 0L) entries.indexOfLast { it.id == streamingHeardId } else -1
-            if (idx >= 0) {
-                val old = entries[idx]
-                entries[idx] = old.copy(text = text)
-            } else {
-                val id = nextId.getAndIncrement()
-                streamingHeardId = id
-                entries.addLast(Entry(id = id, kind = Kind.HEARD, text = text))
-                while (entries.size > MAX_ENTRIES) {
-                    entries.removeFirst()
-                }
-            }
-            entries.toList()
-        }
-        dispatch(snap)
     }
 
     /**
-     * Records a finalized PTT transcript once per unique [seq].
+     * Tracks finalized PTT transcript sequence numbers without emitting HEARD subtitles.
      */
     fun recordTranscriptSeq(seq: Long, rawText: String) {
         if (seq <= 0L) return
@@ -152,7 +137,6 @@ object SubtitleStore {
             lastLiveCaption = ""
             streamingHeardId = 0L
         }
-        append(Kind.HEARD, text)
     }
 
     private fun dispatch(snapshot: List<Entry>) {

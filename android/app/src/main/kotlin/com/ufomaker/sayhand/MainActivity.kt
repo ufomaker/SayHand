@@ -754,11 +754,7 @@ class MainActivity : Activity() {
         val agentSt = AgentRunner.status
         val agentRunning = agentSt.state == AgentRunner.STATE_RUNNING
 
-        if (caption.isNotBlank()) {
-            SubtitleStore.updateLiveCaption(caption)
-        }
         if (lastTrSeq > 0L && lastTr.isNotBlank() && state != "transcribing" && state != "recording") {
-            SubtitleStore.recordTranscriptSeq(lastTrSeq, lastTr)
             AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
         }
 

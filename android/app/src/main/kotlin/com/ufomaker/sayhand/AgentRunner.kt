@@ -136,7 +136,6 @@ object AgentRunner {
             if (seq <= prev) return false
             if (lastHandledTranscriptSeq.compareAndSet(prev, seq)) {
                 Log.i(TAG, "auto-executing transcript seq=$seq len=${text.length}")
-                SubtitleStore.recordTranscriptSeq(seq, text)
                 return start(context, text)
             }
         }
@@ -179,7 +178,6 @@ object AgentRunner {
 
         val appCtx = context.applicationContext
         val limit = maxSteps.coerceIn(1, 30)
-        SubtitleStore.append(SubtitleStore.Kind.HEARD, cleaned)
         updateStatus(
             Status(
                 state = STATE_RUNNING,

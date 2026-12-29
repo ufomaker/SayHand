@@ -777,11 +777,7 @@ class FloatingBallService : Service() {
         }
 
         lastVoiceState = voiceState
-        if (liveCap.isNotBlank()) {
-            SubtitleStore.updateLiveCaption(liveCap)
-        }
         if (lastTrSeq > 0L && lastTr.isNotBlank() && voiceState != "transcribing" && voiceState != "recording") {
-            SubtitleStore.recordTranscriptSeq(lastTrSeq, lastTr)
             AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
         }
         if (voiceState == "error" && rustErr.isNotBlank() && rustErr != SubtitleStore.lastErrorText) {
