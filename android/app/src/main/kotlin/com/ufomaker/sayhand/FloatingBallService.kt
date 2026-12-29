@@ -41,6 +41,7 @@ import kotlin.math.hypot
 class FloatingBallService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var subtitleOverlay: SubtitleOverlay
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var rootView: FrameLayout
     private lateinit var ballRow: LinearLayout
@@ -136,6 +137,8 @@ class FloatingBallService : Service() {
 
         try {
             windowManager.addView(rootView, params)
+            subtitleOverlay = SubtitleOverlay(this, windowManager)
+            subtitleOverlay.show()
             isRunning = true
             lastError = ""
             AgentRunner.addListener(agentListener)
@@ -154,9 +157,11 @@ class FloatingBallService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            userDismissed = true
             stopSelf()
             return START_NOT_STICKY
         }
+        userDismissed = false
         updateStatusText()
         return START_STICKY
     }
@@ -171,6 +176,9 @@ class FloatingBallService : Service() {
             VoiceForegroundService.stopPtt(this, tok)
         }
         handler.removeCallbacksAndMessages(null)
+        if (::subtitleOverlay.isInitialized) {
+            subtitleOverlay.hide()
+        }
         if (::rootView.isInitialized && rootView.isAttachedToWindow) {
             try {
                 windowManager.removeView(rootView)
@@ -361,7 +369,7 @@ class FloatingBallService : Service() {
         panel.addView(statusTranscript)
 
         val tip = TextView(this).apply {
-            text = "收起后长按球说话，松开执行"
+            text = "字幕条默认显示不挡操作 · 拖左侧 ⋮⋮ 可移动 · 长按球说话"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(8), 0, 0)
@@ -440,6 +448,7 @@ class FloatingBallService : Service() {
             if (!res.first) showShortToast(res.second)
         }
         val closeBtn = smallBtn("关闭球", COLOR_FAIL_BG, COLOR_FAIL) {
+            userDismissed = true
             stopSelf()
         }
         row2.addView(openAppBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
@@ -718,6 +727,7 @@ class FloatingBallService : Service() {
         var canRetry = false
         var lastTrSeq = 0L
         var lastTr = ""
+        var liveCap = ""
         if (SayHandCore.isLoaded) {
             try {
                 val vs = JSONObject(SayHandCore.nativeVoiceStatus())
@@ -727,10 +737,10 @@ class FloatingBallService : Service() {
                 trTimeout = vs.optLong("transcribe_timeout_s", 28L)
                 canRetry = vs.optBoolean("can_retry_transcribe", false)
                 rustErr = vs.optString("last_error", "")
-                val cap = vs.optString("live_caption", "")
+                liveCap = vs.optString("live_caption", "")
                 lastTr = vs.optString("last_transcript", "")
                 lastTrSeq = vs.optLong("last_transcript_seq", 0L)
-                trLine = cap.ifEmpty { lastTr }
+                trLine = liveCap.ifEmpty { lastTr }
                 val sObj = JSONObject(SayHandCore.nativeLoadSettings())
                 statusModelLine.text = ModelPresets.summaryFromSettings(sObj)
 
@@ -755,8 +765,19 @@ class FloatingBallService : Service() {
         }
 
         lastVoiceState = voiceState
+        if (liveCap.isNotBlank()) {
+            SubtitleStore.updateLiveCaption(liveCap)
+        }
         if (lastTrSeq > 0L && lastTr.isNotBlank() && voiceState != "transcribing" && voiceState != "recording") {
+            SubtitleStore.recordTranscriptSeq(lastTrSeq, lastTr)
             AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
+        }
+        if (voiceState == "transcribing") {
+            SubtitleStore.append(
+                SubtitleStore.Kind.STATUS,
+                "转写中 ${"%.1f".format(trElapsed)}/${trTimeout}s…",
+                replaceLastIfSameKind = true,
+            )
         }
 
         val agentSt = AgentRunner.status
@@ -880,6 +901,9 @@ class FloatingBallService : Service() {
             private set
 
         @Volatile
+        var userDismissed: Boolean = false
+
+        @Volatile
         var lastError: String = ""
             private set
 
@@ -893,6 +917,7 @@ class FloatingBallService : Service() {
                 return false
             }
             return try {
+                userDismissed = false
                 context.startService(Intent(context, FloatingBallService::class.java))
                 lastError = ""
                 true
@@ -905,6 +930,7 @@ class FloatingBallService : Service() {
 
         fun stop(context: Context): Boolean {
             return try {
+                userDismissed = true
                 context.startService(Intent(context, FloatingBallService::class.java).apply {
                     action = ACTION_STOP
                 })

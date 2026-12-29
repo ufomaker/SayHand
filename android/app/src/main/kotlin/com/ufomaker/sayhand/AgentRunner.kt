@@ -136,6 +136,7 @@ object AgentRunner {
             if (seq <= prev) return false
             if (lastHandledTranscriptSeq.compareAndSet(prev, seq)) {
                 Log.i(TAG, "auto-executing transcript seq=$seq len=${text.length}")
+                SubtitleStore.recordTranscriptSeq(seq, text)
                 return start(context, text)
             }
         }
@@ -175,6 +176,7 @@ object AgentRunner {
 
         val appCtx = context.applicationContext
         val limit = maxSteps.coerceIn(1, 30)
+        SubtitleStore.append(SubtitleStore.Kind.HEARD, cleaned)
         updateStatus(
             Status(
                 state = STATE_RUNNING,
@@ -341,6 +343,7 @@ object AgentRunner {
             if (!resp.optBoolean("ok", false)) {
                 val err = resp.optString("error", "主模型决策失败")
                 Log.e(TAG, "step=$step model error: $err")
+                SubtitleStore.append(SubtitleStore.Kind.REPLY, err, isError = true)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
@@ -378,6 +381,7 @@ object AgentRunner {
             when (action) {
                 "done" -> {
                     val summary = dec.optString("summary", "").ifBlank { "已完成" }
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, "✓ $summary")
                     updateStatus(
                         Status(
                             state = STATE_DONE,
@@ -393,6 +397,7 @@ object AgentRunner {
                 }
                 "fail" -> {
                     val failReason = reason.ifBlank { "模型判断无法继续" }
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, failReason, isError = true)
                     updateStatus(
                         Status(
                             state = STATE_ERROR,
@@ -409,6 +414,7 @@ object AgentRunner {
                     val x = dec.optInt("x", 0)
                     val y = dec.optInt("y", 0)
                     val desc = "点击 ($x, $y)"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = execGestureSync { cb -> a11y.tap(x.toFloat(), y.toFloat(), cb) }
                     val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
@@ -420,6 +426,7 @@ object AgentRunner {
                     val y = dec.optInt("y", 0)
                     val dur = dec.optLong("duration_ms", 600L)
                     val desc = "长按 ($x, $y)"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = execGestureSync { cb -> a11y.longPress(x.toFloat(), y.toFloat(), dur, cb) }
                     history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
@@ -431,6 +438,7 @@ object AgentRunner {
                     val y2 = dec.optInt("y2", 0)
                     val dur = dec.optLong("duration_ms", 350L)
                     val desc = "滑动 ($x1,$y1→$x2,$y2)"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = execGestureSync { cb ->
                         a11y.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, cb)
@@ -443,6 +451,7 @@ object AgentRunner {
                     val x = if (hasCoords) dec.optInt("x").toFloat() else null
                     val y = if (hasCoords) dec.optInt("y").toFloat() else null
                     val desc = "输入「${txt.take(16)}」"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = a11y.inputText(txt, x, y)
                     history.add(
@@ -453,12 +462,14 @@ object AgentRunner {
                 "press_key" -> {
                     val key = dec.optString("key", "")
                     val desc = "按键 $key"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = a11y.pressGlobalKey(key)
                     history.add("$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}")
                 }
                 "wait" -> {
                     val ms = dec.optLong("ms", 900L).coerceIn(300L, 3000L)
+                    SubtitleStore.append(SubtitleStore.Kind.STATUS, if (reason.isNotBlank()) "等待：${reason}" else "等待 ${ms}ms", replaceLastIfSameKind = true)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, "等待 ${ms}ms", reason))
                     if (!sleepInterruptibly(ms)) return
                     history.add("等待 ${ms}ms ${if (reason.isNotBlank()) "· $reason" else ""}")

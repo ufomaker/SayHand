@@ -1,6 +1,31 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.6 / `versionCode=13` + Mac `feat-dock-app`）
+## 当前状态（Android `android-port` v1.0.7 / `versionCode=14` + Mac `feat-dock-app`）
+- **已完成双端「透明悬浮字幕条（默认显示、听到的和模型回复滚动显示、无需点开、半透明不挡操作、左侧 `⋮⋮` 手柄可拖动且持久化位置）」代码实现、Android APK 打包（release + debug，vc14）、Mac release 二进制编译、Mac 单测与 Retina 半透明渲染截图目检。**
+- **待环境就绪后收尾的验证项**：
+  1. `adb devices -l` 与 `adb mdns services` 均无连接手机（`Medium_Phone.avd` 缺少 `config.ini`），未执行 Android `adb install -r`、真机字幕条截图与真机拖动/穿透手势验证。
+  2. Mac 登录钥匙串在当前非交互会话中锁定（`User interaction is not allowed`），未执行 `WeChatMoments Local` 签名打包（`scripts/package-macos.sh`）与桌面实机重启 `SayHand.app` 联调。
+
+### 本次改动（v1.0.7, `versionCode 13 -> 14`）
+1. **Android 端（`android-port`）**：
+   - `SubtitleStore.kt`（新增）：进程内 40 条滚动字幕缓冲（`听`/`答`/`态`），支持流式增量拼接（`updateLiveCaption`）、`last_transcript_seq` 去重与主线程监听分发。
+   - `SubtitleOverlay.kt`（新增）：双同步 `TYPE_APPLICATION_OVERLAY` 窗口——文本区 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`（100% 触摸穿透不挡操作，半透明 `#880B1018` 圆角框，`ScrollView` 自动滚到底，空态默认显示 `字幕  等待听到的语音或模型回复…`），左侧 `24×32dp` `⋮⋮` 拖动手柄（同步拖动双窗并持久化 `SharedPreferences("sayhand_subtitle")`）。
+   - `FloatingBallService.kt`：随服务默认创建并显示 `SubtitleOverlay`（无需点开悬浮球），实时转发 `live_caption` / `last_transcript_seq` / 转写进度；增加 `userDismissed` 标记尊重手动关闭。
+   - `MainActivity.kt`：有悬浮窗权限且未手动关闭时，`onResume` 默认启动 `FloatingBallService`（同时挂起悬浮字幕条）；同步转发 `live_caption` / `last_transcript_seq`。
+   - `AgentRunner.kt`：将转写/输入指令（`听`）、模型动作与总结（`答`）、等待（`态`）及错误推入 `SubtitleStore`。
+   - 版本与打包：`android/app/build.gradle.kts` & `scripts/build-android.sh`（`versionCode 13 -> 14`，`versionName 1.0.6 -> 1.0.7`，`MILESTONE="subtitle-bar"`）：
+     - `dist/SayHand-1.0.7-android-arm64-subtitle-bar-release.apk`（**21M**，`versionCode='14'` `versionName='1.0.7'`）：SHA-256 `37920b493035e8c8ffb3d900107b9e0abdfc9e19b6b0784dcb421ff530214480`
+     - `dist/SayHand-1.0.7-android-arm64-subtitle-bar-debug.apk`（**22M**，`versionCode='14'` `versionName='1.0.7'`）：SHA-256 `bfda62dc55427846401029c95a76349186f095fdd64efbcc9f407b56ee832092`
+2. **Mac 端（`.worktrees/mac-fix`, `feat-dock-app`）**：
+   - `src/ui.rs`：新增 `SubtitleKind`（`Heard`/`Reply`/`Status`/`Error`）、`Front::Subtitle` 与 `ui::subtitle` / `ui::subtitle_append`。
+   - `src/macos/ui_bridge.m` & `src/macos/ui_bridge.rs`：新增原生 `ShSubtitleController` 双 `NSPanel`——文本窗 `ignoresMouseEvents = YES`、`NSWindowSharingNone`（并注册 `sh_register_excluded_window`，避免模型截图读到自身字幕）、sRGB `rgba(11,16,24,0.60)` 半透明圆角底、`NSTextView` 自动滚到底、40 条上限；左侧 `24×32pt` `⋮⋮` 手柄支持拖动同步双窗并持久化 `NSUserDefaults`（`sayhand.subtitle.x/y`）。
+   - `src/app.rs` & `src/ball.rs`：启动时默认调用 `subtitle_ensure_visible`；`app.told` 直接转发 `Front::Subtitle` 至 `subtitle_push`；退出时调用 `subtitle_destroy`。
+   - `src/agent.rs`、`src/open_mic.rs`、`src/push_to_talk.rs`：接入 `ListenEv::Heard`、`ListenEv::Said`、`Action::Reply`、`start_confirm`、`finish`、`ModelEv::Failed`、`on_words`、`pass_on`。
+   - 测试与构建：`cargo build --release --bin sayhand` **0 errors, 9 warnings**（零新增警告）；`cargo test --bin sayhand -- ui::tests ball::tests` **11 passed, 0 failed, 1 ignored**；原生 ObjC 验证程序断言通过并输出两张 Retina 半透明合成图（空态 + 滚动对话态）目检正常。
+
+---
+
+## 历史记录（Android `android-port` v1.0.6 / `versionCode=13` + Mac `feat-dock-app`）
 - **已完成双端「主模型预设增加 ChatGPT 订阅卡并与官方 GPT（API）卡并列」代码实现、单测、Android APK 打包（release + debug）与 Mac release 二进制编译，以及 Mac 设置页 `440×672` 渲染截图目检。**
 - **待环境就绪后收尾的两项验证**：
   1. `adb devices -l`、`adb mdns services` 及 USB 枚举均无连接手机（且 `Medium_Phone.avd` 缺少 `config.ini` 不可启动），尚未执行真机 `adb install -r`、Android 设置页真机截图目检与点选订阅/官方 API 切换运行态校验。
