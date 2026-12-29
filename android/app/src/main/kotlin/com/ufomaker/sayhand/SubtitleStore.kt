@@ -5,16 +5,23 @@ import android.os.Looper
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Process-wide ring buffer holding live conversation subtitles (heard speech + model replies)
- * displayed by [SubtitleOverlay] without requiring the user to open or expand the app.
+ * Process-wide ring buffer holding ONLY user-facing conversation subtitles:
+ * - [Kind.HEARD]: what the user spoke or typed.
+ * - [Kind.REPLY]: model reply or concise completion summary.
+ * - [Kind.CONFIRM]: confirmation prompt when user action is required.
+ * - [Kind.ERROR]: real errors/timeouts that need attention.
+ *
+ * Low-level execution steps (tap, swipe, input, wait, annotate) intentionally stay out
+ * of this store so the screen stays quiet and unobstructed.
  */
 object SubtitleStore {
-    private const val MAX_ENTRIES = 40
+    private const val MAX_ENTRIES = 24
 
     enum class Kind(val tag: String) {
         HEARD("听"),
         REPLY("答"),
-        STATUS("态"),
+        CONFIRM("需确认"),
+        ERROR("错"),
     }
 
     data class Entry(
@@ -39,6 +46,10 @@ object SubtitleStore {
     @Volatile
     private var streamingHeardId: Long = 0L
 
+    @Volatile
+    var lastErrorText: String = ""
+        private set
+
     fun addListener(listener: (List<Entry>) -> Unit) {
         val snap = synchronized(lock) {
             listeners.add(listener)
@@ -60,25 +71,40 @@ object SubtitleStore {
 
     fun snapshot(): List<Entry> = synchronized(lock) { entries.toList() }
 
+    fun clear() {
+        val snap = synchronized(lock) {
+            if (entries.isEmpty()) return
+            entries.clear()
+            streamingHeardId = 0L
+            lastLiveCaption = ""
+            entries.toList()
+        }
+        dispatch(snap)
+    }
+
     /**
      * Appends a new line (or updates the latest line when [replaceLastIfSameKind] is true,
-     * keeping progress updates / streaming text compact).
+     * keeping streaming replies compact).
      */
-    fun append(kind: Kind, rawText: String, isError: Boolean = false, replaceLastIfSameKind: Boolean = false) {
+    fun append(kind: Kind, rawText: String, isError: Boolean = (kind == Kind.ERROR), replaceLastIfSameKind: Boolean = false) {
         val text = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return
+        val effectiveError = isError || kind == Kind.ERROR
         val snap = synchronized(lock) {
             val last = entries.lastOrNull()
-            if (replaceLastIfSameKind && last != null && last.kind == kind && last.isError == isError) {
+            if (replaceLastIfSameKind && last != null && last.kind == kind && last.isError == effectiveError) {
                 entries.removeLast()
                 entries.addLast(last.copy(text = text))
-            } else if (last != null && last.kind == kind && last.isError == isError && last.text == text) {
+            } else if (last != null && last.kind == kind && last.isError == effectiveError && last.text == text) {
                 return
             } else {
                 if (kind == Kind.HEARD) {
                     streamingHeardId = 0L
                 }
-                entries.addLast(Entry(id = nextId.getAndIncrement(), kind = kind, text = text, isError = isError))
+                if (effectiveError) {
+                    lastErrorText = text
+                }
+                entries.addLast(Entry(id = nextId.getAndIncrement(), kind = kind, text = text, isError = effectiveError))
                 while (entries.size > MAX_ENTRIES) {
                     entries.removeFirst()
                 }

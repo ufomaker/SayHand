@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -486,5 +487,75 @@ class SayHandAccessibilityService : AccessibilityService() {
         }
 
         fun isRestrictedSettingsLikely(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+        private const val PREFS_A11Y = "sayhand_accessibility"
+        private const val KEY_AUTO_RESTORE = "auto_restore_after_upgrade"
+        const val ADB_GRANT_SECURE_SETTINGS_CMD =
+            "adb shell pm grant com.ufomaker.sayhand android.permission.WRITE_SECURE_SETTINGS"
+
+        fun hasWriteSecureSettings(context: Context): Boolean =
+            context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
+                PackageManager.PERMISSION_GRANTED
+
+        fun isAutoRestoreEnabled(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_A11Y, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_RESTORE, true)
+
+        fun setAutoRestoreEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_A11Y, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_RESTORE, enabled)
+                .apply()
+        }
+
+        /**
+         * Safely appends SayHandAccessibilityService back into `ENABLED_ACCESSIBILITY_SERVICES`
+         * ONLY when the user has explicitly granted `WRITE_SECURE_SETTINGS` via ADB.
+         * Never removes or modifies any other app's accessibility service.
+         */
+        fun tryRestoreIfAuthorized(context: Context): Pair<Boolean, String> {
+            if (!hasWriteSecureSettings(context)) {
+                return false to "未授予 WRITE_SECURE_SETTINGS，请按指引在系统设置中手动开启"
+            }
+            return try {
+                val cr = context.contentResolver
+                val expected = ComponentName(context, SayHandAccessibilityService::class.java)
+                val existing = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+                val kept = mutableListOf<String>()
+                var alreadyPresent = false
+                val splitter = TextUtils.SimpleStringSplitter(':')
+                splitter.setString(existing)
+                while (splitter.hasNext()) {
+                    val entry = splitter.next().trim()
+                    if (entry.isEmpty()) continue
+                    if (ComponentName.unflattenFromString(entry) == expected) {
+                        alreadyPresent = true
+                    }
+                    kept.add(entry)
+                }
+                if (!alreadyPresent) {
+                    kept.add(expected.flattenToString())
+                }
+                val okList = Settings.Secure.putString(
+                    cr,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    kept.joinToString(":"),
+                )
+                val okEnable = Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+                if (okList && okEnable) {
+                    lastError = ""
+                    notifyStateChanged()
+                    true to "已自动恢复 SayHand 无障碍开关"
+                } else {
+                    false to "系统拒绝写入无障碍开关"
+                }
+            } catch (t: Throwable) {
+                val msg = "自动恢复失败：${t.javaClass.simpleName}: ${t.message}"
+                lastError = msg
+                false to msg
+            }
+        }
     }
 }

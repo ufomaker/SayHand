@@ -116,6 +116,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        SayHandTheme.applyLightSystemBars(this)
 
         if (SayHandCore.isLoaded) {
             try {
@@ -176,6 +177,7 @@ class MainActivity : Activity() {
                 setStroke(dp(1), COLOR_BORDER)
                 cornerRadius = dp(99).toFloat()
             }
+            elevation = dp(1).toFloat()
             setOnClickListener {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }
@@ -323,9 +325,9 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(COLOR_ORB_IDLE)
-                setStroke(dp(2), COLOR_ACCENT)
+                setStroke(dp(2.5f.toInt()), COLOR_ACCENT)
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(6).toFloat()
             isClickable = true
             isFocusable = true
         }
@@ -706,7 +708,11 @@ class MainActivity : Activity() {
 
         if (nextMissing != null) {
             permBanner.visibility = View.VISIBLE
-            permBannerText.text = "权限 $readyCount/5 · 下一步：$nextMissing"
+            permBannerText.text = if (!hasA11y && hasMic && hasOverlay) {
+                "无障碍已关闭 · 点此查看恢复指引"
+            } else {
+                "权限 $readyCount/5 · 下一步：$nextMissing"
+            }
         } else {
             permBanner.visibility = View.GONE
         }
@@ -984,8 +990,8 @@ class MainActivity : Activity() {
             val r = baseR + if (active) (maxExtra * (0.22f + 0.78f * norm)) else 8f
 
             val rgb = ringColor and 0x00FFFFFF
-            outerPaint.color = (if (active) 0x36000000 else 0x16000000) or rgb
-            strokePaint.color = (if (active) 0x88000000.toInt() else 0x33000000) or rgb
+            outerPaint.color = (if (active) 0x26000000 else 0x10000000) or rgb
+            strokePaint.color = (if (active) 0x66000000 else 0x28000000) or rgb
             canvas.drawCircle(cx, cy, r, outerPaint)
             canvas.drawCircle(cx, cy, r, strokePaint)
         }
@@ -993,23 +999,23 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "SayHandMain"
-        private val COLOR_BG = Color.parseColor("#0B0F14")
-        private val COLOR_CARD = Color.parseColor("#131A24")
-        private val COLOR_BORDER = Color.parseColor("#243041")
-        private val COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#94A3B8")
-        private val COLOR_TEXT_DIM = Color.parseColor("#64748B")
-        private val COLOR_ACCENT = Color.parseColor("#34D399")
-        private val COLOR_ACCENT_BG = Color.parseColor("#0D2B22")
-        private val COLOR_WARN = Color.parseColor("#FBBF24")
-        private val COLOR_WARN_BG = Color.parseColor("#261E0D")
-        private val COLOR_WARN_BORDER = Color.parseColor("#574018")
-        private val COLOR_FAIL = Color.parseColor("#FB7185")
-        private val COLOR_FAIL_BG = Color.parseColor("#33151B")
-        private val COLOR_PENDING = Color.parseColor("#60A5FA")
-        private val COLOR_ORB_IDLE = Color.parseColor("#111D2B")
-        private val COLOR_ORB_REC = Color.parseColor("#2D141B")
-        private val COLOR_ORB_BUSY = Color.parseColor("#13233A")
-        private val COLOR_ORB_OPEN = Color.parseColor("#2A2210")
+        private val COLOR_BG = SayHandTheme.BG
+        private val COLOR_CARD = SayHandTheme.CARD
+        private val COLOR_BORDER = SayHandTheme.BORDER
+        private val COLOR_TEXT_PRIMARY = SayHandTheme.TEXT_PRIMARY
+        private val COLOR_TEXT_MUTED = SayHandTheme.TEXT_MUTED
+        private val COLOR_TEXT_DIM = SayHandTheme.TEXT_DIM
+        private val COLOR_ACCENT = SayHandTheme.ACCENT
+        private val COLOR_ACCENT_BG = SayHandTheme.ACCENT_BG
+        private val COLOR_WARN = SayHandTheme.WARN
+        private val COLOR_WARN_BG = SayHandTheme.WARN_BG
+        private val COLOR_WARN_BORDER = SayHandTheme.WARN_BORDER
+        private val COLOR_FAIL = SayHandTheme.FAIL
+        private val COLOR_FAIL_BG = SayHandTheme.FAIL_BG
+        private val COLOR_PENDING = SayHandTheme.INFO
+        private val COLOR_ORB_IDLE = SayHandTheme.ORB_IDLE
+        private val COLOR_ORB_REC = SayHandTheme.ORB_REC
+        private val COLOR_ORB_BUSY = SayHandTheme.ORB_BUSY
+        private val COLOR_ORB_OPEN = SayHandTheme.ORB_OPEN
     }
 }

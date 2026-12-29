@@ -211,7 +211,7 @@ class FloatingBallService : Service() {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setPadding(dp(11), dp(7), dp(11), dp(7))
         background = GradientDrawable().apply {
-            setColor(Color.parseColor("#EC261218"))
+            setColor(SayHandTheme.TOOLTIP_BG)
             setStroke(dp(1), COLOR_FAIL)
             cornerRadius = dp(99).toFloat()
         }
@@ -252,10 +252,10 @@ class FloatingBallService : Service() {
             layoutParams = LinearLayout.LayoutParams(size, size)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EB131A24"))
+                setColor(SayHandTheme.BALL_FILL)
                 setStroke(dp(2), COLOR_ACCENT)
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(8).toFloat()
         }
 
         val label = TextView(this).apply {
@@ -297,7 +297,7 @@ class FloatingBallService : Service() {
             setPadding(pad, pad, pad, pad)
             layoutParams = FrameLayout.LayoutParams(dp(PANEL_WIDTH_DP), FrameLayout.LayoutParams.WRAP_CONTENT)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F2111822"))
+                setColor(SayHandTheme.PANEL_FILL)
                 setStroke(dp(1), COLOR_BORDER)
                 cornerRadius = dp(18).toFloat()
             }
@@ -369,7 +369,7 @@ class FloatingBallService : Service() {
             maxLines = 2
             setPadding(dp(9), dp(7), dp(9), dp(7))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0B1018"))
+                setColor(SayHandTheme.INPUT_BG)
                 setStroke(dp(1), COLOR_BORDER)
                 cornerRadius = dp(10).toFloat()
             }
@@ -381,7 +381,7 @@ class FloatingBallService : Service() {
         panel.addView(statusTranscript)
 
         val tip = TextView(this).apply {
-            text = "字幕条默认显示不挡操作 · 拖左侧 ⋮⋮ 可移动 · 长按球说话"
+            text = "字幕仅在对话/回复/报错时显示 · 触摸穿透不挡操作"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(8), 0, 0)
@@ -784,12 +784,8 @@ class FloatingBallService : Service() {
             SubtitleStore.recordTranscriptSeq(lastTrSeq, lastTr)
             AgentRunner.onNewTranscript(applicationContext, lastTrSeq, lastTr)
         }
-        if (voiceState == "transcribing") {
-            SubtitleStore.append(
-                SubtitleStore.Kind.STATUS,
-                "转写中 ${"%.1f".format(trElapsed)}/${trTimeout}s…",
-                replaceLastIfSameKind = true,
-            )
+        if (voiceState == "error" && rustErr.isNotBlank() && rustErr != SubtitleStore.lastErrorText) {
+            SubtitleStore.append(SubtitleStore.Kind.ERROR, rustErr)
         }
 
         val agentSt = AgentRunner.status
@@ -865,7 +861,7 @@ class FloatingBallService : Service() {
         }
         val strokeColor = when {
             isPtt -> COLOR_FAIL
-            isTranscribing -> Color.parseColor("#60A5FA")
+            isTranscribing -> SayHandTheme.INFO
             agentRunning -> COLOR_WARN
             isOpenMic -> COLOR_WARN
             else -> COLOR_ACCENT
@@ -874,7 +870,7 @@ class FloatingBallService : Service() {
 
         val dotColor = when {
             isPtt -> COLOR_FAIL
-            isTranscribing -> Color.parseColor("#60A5FA")
+            isTranscribing -> SayHandTheme.INFO
             agentRunning -> COLOR_WARN
             isOpenMic -> COLOR_WARN
             a11yOk && micOk -> COLOR_ACCENT
@@ -954,16 +950,16 @@ class FloatingBallService : Service() {
             }
         }
 
-        private val COLOR_BG = Color.parseColor("#0B0F14")
-        private val COLOR_BORDER = Color.parseColor("#243041")
-        private val COLOR_CHIP_BG = Color.parseColor("#1E293B")
-        private val COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#94A3B8")
-        private val COLOR_TEXT_DIM = Color.parseColor("#64748B")
-        private val COLOR_ACCENT = Color.parseColor("#34D399")
-        private val COLOR_ACCENT_BG = Color.parseColor("#0D2B22")
-        private val COLOR_WARN = Color.parseColor("#FBBF24")
-        private val COLOR_FAIL = Color.parseColor("#FB7185")
-        private val COLOR_FAIL_BG = Color.parseColor("#33151B")
+        private val COLOR_BG = SayHandTheme.CARD
+        private val COLOR_BORDER = SayHandTheme.BORDER_STRONG
+        private val COLOR_CHIP_BG = SayHandTheme.SUBTLE
+        private val COLOR_TEXT_PRIMARY = SayHandTheme.TEXT_PRIMARY
+        private val COLOR_TEXT_MUTED = SayHandTheme.TEXT_MUTED
+        private val COLOR_TEXT_DIM = SayHandTheme.TEXT_DIM
+        private val COLOR_ACCENT = SayHandTheme.ACCENT
+        private val COLOR_ACCENT_BG = SayHandTheme.ACCENT_BG
+        private val COLOR_WARN = SayHandTheme.WARN
+        private val COLOR_FAIL = SayHandTheme.FAIL
+        private val COLOR_FAIL_BG = SayHandTheme.FAIL_BG
     }
 }

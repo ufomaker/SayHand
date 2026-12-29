@@ -42,6 +42,7 @@ class PointerOverlay(
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
@@ -49,8 +50,11 @@ class PointerOverlay(
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            alpha = SayHandTheme.maxTouchThroughAlpha(context)
         }
         try {
+            // Stay GONE when idle so zero full-screen overlay surface covers the screen during normal use.
+            canvasView.visibility = View.GONE
             windowManager.addView(canvasView, params)
             attached = true
             active = this
@@ -276,6 +280,7 @@ class PointerOverlay(
             bendDir = if (((fromX.toInt() xor toY.toInt()) and 1) == 0) 1f else -1f
             moving = dist > 2f
             moveCallback = onArrived
+            visibility = View.VISIBLE
             if (!moving) {
                 curX = toX
                 curY = toY
@@ -297,6 +302,7 @@ class PointerOverlay(
             rippleX = curX
             rippleY = curY
             rippleActive = true
+            visibility = View.VISIBLE
             invalidate()
         }
 
@@ -314,6 +320,7 @@ class PointerOverlay(
             trailStartMs = SystemClock.uptimeMillis()
             trailDurMs = durationMs.coerceIn(140L, 2000L)
             trailActive = true
+            visibility = View.VISIBLE
             invalidate()
         }
 
@@ -397,6 +404,8 @@ class PointerOverlay(
 
             if (needsNextFrame) {
                 postInvalidateOnAnimation()
+            } else if (!visible && !moving && !trailActive && !rippleActive && !fading) {
+                visibility = View.GONE
             }
         }
 

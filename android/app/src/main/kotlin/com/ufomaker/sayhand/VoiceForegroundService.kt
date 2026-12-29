@@ -462,7 +462,6 @@ class VoiceForegroundService : Service() {
                 try {
                     if (SayHandCore.nativeTakeMiniCpmInterruptFlag()) {
                         MiniCpmAudioPlayer.flush()
-                        SubtitleStore.append(SubtitleStore.Kind.STATUS, "已打断播放", replaceLastIfSameKind = true)
                     }
                     val pcm = SayHandCore.nativeDrainMiniCpmAudio(4800)
                     if (pcm.isNotEmpty()) {
@@ -506,7 +505,6 @@ class VoiceForegroundService : Service() {
                         org.json.JSONObject().put("status", "error").put("message", "缺少 task 参数")
                     } else {
                         val started = AgentRunner.start(applicationContext, task)
-                        SubtitleStore.append(SubtitleStore.Kind.STATUS, "执行任务：$task")
                         org.json.JSONObject().put("status", if (started) "started" else "failed").put("task", task)
                     }
                 }

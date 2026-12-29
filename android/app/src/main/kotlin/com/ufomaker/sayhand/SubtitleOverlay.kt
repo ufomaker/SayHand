@@ -7,6 +7,8 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -16,25 +18,36 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import kotlin.math.hypot
 
 /**
- * Default-visible, semi-transparent, scrolling floating subtitle bar.
+ * Click-through, light-themed floating subtitle bar for user-facing dialogue ONLY.
  *
- * Uses two synchronized `TYPE_APPLICATION_OVERLAY` windows so it is BOTH click-through AND draggable:
- * - [bodyView]: `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE` — every tap, scroll, and IME press passes
- *   straight through the subtitle text to the app underneath.
- * - [handleView]: tiny translucent `⋮⋮` drag pill docked on the left edge — dragging moves both
- *   windows together and persists the position in `SharedPreferences`.
+ * Key guarantees:
+ * 1. **True touch-through on Android 12–16 / HyperOS**:
+ *    [bodyView] uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` AND sets
+ *    `WindowManager.LayoutParams.alpha = SayHandTheme.maxTouchThroughAlpha(context)` (`<= 0.79f`),
+ *    so InputDispatcher never drops touches passing through the subtitle area as "untrusted".
+ * 2. **Minimal interactive region**:
+ *    Only the tiny `22×28dp` translucent drag pill [handleView] accepts touch events:
+ *    drag to reposition (persisted in SharedPreferences), short tap to dismiss until next message.
+ * 3. **Quiet when idle**:
+ *    By default (`alwaysVisible = false`), both windows are completely detached from `WindowManager`
+ *    when there is no conversation text, and auto-hide [IDLE_HIDE_MS] after the last update.
  */
 class SubtitleOverlay(
     private val context: Context,
     private val windowManager: WindowManager,
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val touchSlop = maxOf(ViewConfiguration.get(context).scaledTouchSlop, dp(8))
+
     private lateinit var bodyParams: WindowManager.LayoutParams
     private lateinit var handleParams: WindowManager.LayoutParams
     private lateinit var bodyView: LinearLayout
@@ -42,27 +55,81 @@ class SubtitleOverlay(
     private lateinit var textView: TextView
     private lateinit var handleView: TextView
 
-    private var attached = false
+    private var active = false
+    private var windowsAttached = false
+    private var dismissedUntilNextEntry = false
     private var lastRenderedKey = ""
+    private var lastEntryId = 0L
     private var bodyWidthPx = 0
     private var currentStyle: SubtitleStyle.Config = SubtitleStyle.Config()
 
+    private val autoHideRunnable = Runnable {
+        if (!active || currentStyle.alwaysVisible) return@Runnable
+        dismissedUntilNextEntry = true
+        detachWindows()
+    }
+
     private val storeListener: (List<SubtitleStore.Entry>) -> Unit = { entries ->
-        render(entries)
+        onEntriesUpdated(entries)
     }
 
     private val styleListener: (SubtitleStyle.Config) -> Unit = { style ->
-        applyStyle(style)
+        currentStyle = style
+        if (active) {
+            if (style.alwaysVisible) {
+                dismissedUntilNextEntry = false
+                mainHandler.removeCallbacks(autoHideRunnable)
+                attachWindowsIfNeeded()
+                applyStyle(style)
+                render(SubtitleStore.snapshot())
+            } else {
+                val entries = SubtitleStore.snapshot()
+                if (entries.isEmpty() || dismissedUntilNextEntry) {
+                    detachWindows()
+                } else {
+                    attachWindowsIfNeeded()
+                    applyStyle(style)
+                    render(entries)
+                    scheduleAutoHide()
+                }
+            }
+        }
     }
 
     fun show() {
-        if (attached) return
+        if (active) return
+        active = true
+        prepareViewsAndParams()
+        currentStyle = SubtitleStyle.load(context)
+        SubtitleStyle.addListener(styleListener)
+        SubtitleStore.addListener(storeListener)
+        val snap = SubtitleStore.snapshot()
+        if (currentStyle.alwaysVisible || snap.isNotEmpty()) {
+            dismissedUntilNextEntry = false
+            attachWindowsIfNeeded()
+            applyStyle(currentStyle)
+            render(snap)
+            if (!currentStyle.alwaysVisible && snap.isNotEmpty()) {
+                scheduleAutoHide()
+            }
+        }
+    }
+
+    fun hide() {
+        active = false
+        mainHandler.removeCallbacks(autoHideRunnable)
+        SubtitleStyle.removeListener(styleListener)
+        SubtitleStore.removeListener(storeListener)
+        detachWindows()
+    }
+
+    private fun prepareViewsAndParams() {
         val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
         val marginX = dp(MARGIN_X_DP)
         val handleW = dp(HANDLE_W_DP)
         val handleH = dp(HANDLE_H_DP)
         val gap = dp(HANDLE_GAP_DP)
-        bodyWidthPx = (screenW - marginX * 2 - handleW - gap).coerceIn(dp(200), dp(520))
+        bodyWidthPx = (screenW - marginX * 2 - handleW - gap).coerceIn(dp(200), dp(480))
 
         val defaultX = marginX
         val defaultY = (screenH - dp(DEFAULT_BOTTOM_OFFSET_DP)).coerceAtLeast(dp(80))
@@ -77,6 +144,7 @@ class SubtitleOverlay(
             handleH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
@@ -91,65 +159,43 @@ class SubtitleOverlay(
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = startX + handleW + gap
             y = startY
+            // Critical Android 12+ / HyperOS fix: keep <= maximumObscuringOpacityForTouch
+            // so touches landing on the subtitle text always pass through cleanly.
+            alpha = SayHandTheme.maxTouchThroughAlpha(context)
         }
 
         handleView = buildHandleView()
         bodyView = buildBodyView()
-        currentStyle = SubtitleStyle.load(context)
+    }
 
+    private fun attachWindowsIfNeeded() {
+        if (windowsAttached || !active) return
         try {
+            if (!::bodyView.isInitialized || !::handleView.isInitialized) {
+                prepareViewsAndParams()
+            }
+            // Refresh max touch-through alpha in case system settings changed.
+            bodyParams.alpha = SayHandTheme.maxTouchThroughAlpha(context)
             windowManager.addView(bodyView, bodyParams)
             windowManager.addView(handleView, handleParams)
-            attached = true
-            SubtitleStyle.addListener(styleListener)
-            SubtitleStore.addListener(storeListener)
+            windowsAttached = true
             applyStyle(currentStyle)
-            render(SubtitleStore.snapshot())
         } catch (t: Throwable) {
             Log.e(TAG, "subtitle overlay attach failed: ${t.javaClass.simpleName}: ${t.message}")
-            detachSafe()
+            detachWindows()
         }
     }
 
-    fun hide() {
-        SubtitleStyle.removeListener(styleListener)
-        SubtitleStore.removeListener(storeListener)
-        detachSafe()
-    }
-
-    private fun applyStyle(style: SubtitleStyle.Config) {
-        currentStyle = style
-        if (!attached) return
-        if (::textView.isInitialized) {
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.fontSizeSp)
-            textView.setTextColor(style.textColor)
-        }
-        if (::bodyView.isInitialized) {
-            (bodyView.background as? GradientDrawable)?.apply {
-                setColor(style.bgArgb)
-                setStroke(if (style.bgOpacity <= 3) 0 else dp(1), style.borderArgb)
-            }
-        }
-        if (::handleView.isInitialized) {
-            (handleView.background as? GradientDrawable)?.apply {
-                setColor(style.handleBgArgb)
-                setStroke(dp(1), if (style.bgOpacity <= 3) Color.parseColor("#4494A3B8") else style.borderArgb)
-            }
-            val isLight = (0.299 * Color.red(style.bgBaseColor) + 0.587 * Color.green(style.bgBaseColor) + 0.114 * Color.blue(style.bgBaseColor)) > 150.0 && style.bgOpacity >= 40
-            handleView.setTextColor(if (isLight) Color.parseColor("#CC111827") else Color.parseColor("#CCF1F5F9"))
-        }
-        lastRenderedKey = ""
-        render(SubtitleStore.snapshot())
-    }
-
-    private fun detachSafe() {
-        attached = false
+    private fun detachWindows() {
+        windowsAttached = false
+        mainHandler.removeCallbacks(autoHideRunnable)
         if (::handleView.isInitialized && handleView.isAttachedToWindow) {
             try {
                 windowManager.removeView(handleView)
@@ -164,18 +210,81 @@ class SubtitleOverlay(
         }
     }
 
+    private fun onEntriesUpdated(entries: List<SubtitleStore.Entry>) {
+        if (!active) return
+        val newestId = entries.lastOrNull()?.id ?: 0L
+        if (entries.isEmpty()) {
+            lastEntryId = 0L
+            lastRenderedKey = ""
+            if (currentStyle.alwaysVisible) {
+                attachWindowsIfNeeded()
+                render(entries)
+            } else {
+                detachWindows()
+            }
+            return
+        }
+
+        if (newestId != lastEntryId) {
+            lastEntryId = newestId
+            dismissedUntilNextEntry = false
+        }
+        if (dismissedUntilNextEntry && !currentStyle.alwaysVisible) {
+            return
+        }
+        attachWindowsIfNeeded()
+        render(entries)
+        if (!currentStyle.alwaysVisible) {
+            scheduleAutoHide()
+        }
+    }
+
+    private fun scheduleAutoHide() {
+        mainHandler.removeCallbacks(autoHideRunnable)
+        mainHandler.postDelayed(autoHideRunnable, IDLE_HIDE_MS)
+    }
+
+    private fun applyStyle(style: SubtitleStyle.Config) {
+        currentStyle = style
+        if (!windowsAttached) return
+        val lightBg = style.isLightBackground
+        if (::textView.isInitialized) {
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.fontSizeSp)
+            textView.setTextColor(style.textColor)
+            val shadowColor = if (lightBg) Color.parseColor("#88FFFFFF") else Color.parseColor("#CC000000")
+            textView.setShadowLayer(if (style.bgOpacity <= 10) 3.5f else 1.5f, 0f, 1f, shadowColor)
+        }
+        if (::bodyView.isInitialized) {
+            (bodyView.background as? GradientDrawable)?.apply {
+                setColor(style.bgArgb)
+                setStroke(if (style.bgOpacity <= 3) 0 else dp(1), style.borderArgb)
+            }
+        }
+        if (::handleView.isInitialized) {
+            (handleView.background as? GradientDrawable)?.apply {
+                setColor(style.handleBgArgb)
+                setStroke(dp(1), if (style.bgOpacity <= 3) Color.parseColor("#6694A3B8") else style.borderArgb)
+            }
+            handleView.setTextColor(
+                if (lightBg) Color.parseColor("#CC334155") else Color.parseColor("#CCF1F5F9"),
+            )
+        }
+        lastRenderedKey = ""
+        render(SubtitleStore.snapshot())
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildHandleView(): TextView = TextView(context).apply {
         text = "⋮⋮"
         gravity = Gravity.CENTER
-        setTextColor(Color.parseColor("#CCF1F5F9"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(Color.parseColor("#CC334155"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        contentDescription = "拖动字幕条"
+        contentDescription = "拖动字幕条，轻点收起"
         background = GradientDrawable().apply {
-            setColor(Color.parseColor("#8A0B1018"))
-            setStroke(dp(1), Color.parseColor("#4D94A3B8"))
-            cornerRadius = dp(9).toFloat()
+            setColor(Color.parseColor("#D9FFFFFF"))
+            setStroke(dp(1), Color.parseColor("#99CBD5E1"))
+            cornerRadius = dp(8).toFloat()
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
@@ -194,22 +303,30 @@ class SubtitleOverlay(
         setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    mainHandler.removeCallbacks(autoHideRunnable)
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startX = handleParams.x
                     startY = handleParams.y
-                    dragging = true
-                    (v.background as? GradientDrawable)?.setColor(Color.parseColor("#CC162030"))
+                    dragging = false
+                    (v.background as? GradientDrawable)?.setColor(
+                        if (currentStyle.isLightBackground) Color.parseColor("#F0E2E8F0") else Color.parseColor("#CC1E293B"),
+                    )
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!dragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        dragging = true
+                    }
                     if (!dragging) return@setOnTouchListener true
                     val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
                     val gap = dp(HANDLE_GAP_DP)
                     val totalW = handleParams.width + gap + bodyWidthPx
                     val bodyH = bodyView.height.coerceAtLeast(dp(MIN_HEIGHT_DP))
-                    val nx = (startX + (ev.rawX - downRawX).toInt()).coerceIn(0, (screenW - totalW).coerceAtLeast(0))
-                    val ny = (startY + (ev.rawY - downRawY).toInt()).coerceIn(dp(24), (screenH - bodyH - dp(16)).coerceAtLeast(dp(24)))
+                    val nx = (startX + dx.toInt()).coerceIn(0, (screenW - totalW).coerceAtLeast(0))
+                    val ny = (startY + dy.toInt()).coerceIn(dp(24), (screenH - bodyH - dp(16)).coerceAtLeast(dp(24)))
                     handleParams.x = nx
                     handleParams.y = ny
                     bodyParams.x = nx + handleParams.width + gap
@@ -217,13 +334,26 @@ class SubtitleOverlay(
                     safeUpdate()
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    (v.background as? GradientDrawable)?.setColor(currentStyle.handleBgArgb)
+                    if (dragging) {
+                        prefs.edit()
+                            .putInt(KEY_X, handleParams.x)
+                            .putInt(KEY_Y, handleParams.y)
+                            .apply()
+                        if (!currentStyle.alwaysVisible) scheduleAutoHide()
+                    } else if (!currentStyle.alwaysVisible) {
+                        // Quick tap on the minimal handle hides the bar until the next message.
+                        dismissedUntilNextEntry = true
+                        detachWindows()
+                    }
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
                     dragging = false
                     (v.background as? GradientDrawable)?.setColor(currentStyle.handleBgArgb)
-                    prefs.edit()
-                        .putInt(KEY_X, handleParams.x)
-                        .putInt(KEY_Y, handleParams.y)
-                        .apply()
+                    if (!currentStyle.alwaysVisible) scheduleAutoHide()
                     true
                 }
                 else -> false
@@ -234,30 +364,39 @@ class SubtitleOverlay(
     private fun buildBodyView(): LinearLayout {
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(11), dp(7), dp(11), dp(7))
+            isClickable = false
+            isFocusable = false
+            isLongClickable = false
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#880B1018"))
-                setStroke(dp(1), Color.parseColor("#4494A3B8"))
+                setColor(Color.parseColor("#D9FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#99CBD5E1"))
                 cornerRadius = dp(12).toFloat()
             }
         }
 
         textView = TextView(context).apply {
-            setTextColor(COLOR_TEXT_BODY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isClickable = false
+            isFocusable = false
+            isLongClickable = false
+            setTextColor(SayHandTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, SubtitleStyle.DEFAULT_FONT_SIZE_SP)
             setLineSpacing(dp(3).toFloat(), 1f)
-            setShadowLayer(2.5f, 0f, 1f, Color.parseColor("#CC000000"))
+            setShadowLayer(1.5f, 0f, 1f, Color.parseColor("#88FFFFFF"))
         }
 
         scrollView = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxH = dp(MAX_BODY_HEIGHT_DP).coerceAtLeast((currentStyle.fontSizeSp * 6.5f * context.resources.displayMetrics.density).toInt())
+                val maxH = dp(MAX_BODY_HEIGHT_DP).coerceAtLeast((currentStyle.fontSizeSp * 6.0f * context.resources.displayMetrics.density).toInt())
                 val hSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, hSpec)
             }
         }.apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
             addView(
                 textView,
                 LinearLayout.LayoutParams(
@@ -278,17 +417,25 @@ class SubtitleOverlay(
     }
 
     private fun render(entries: List<SubtitleStore.Entry>) {
-        if (!attached) return
+        if (!windowsAttached) return
         val recent = entries.takeLast(MAX_RENDERED_LINES)
         val key = recent.joinToString("|") { "${it.id}:${it.kind}:${it.isError}:${it.text}" }
         if (key == lastRenderedKey) return
         lastRenderedKey = key
 
+        val lightBg = currentStyle.isLightBackground
+        val tagHeard = if (lightBg) Color.parseColor("#1D4ED8") else Color.parseColor("#93C5FD")
+        val tagReply = if (lightBg) Color.parseColor("#047857") else Color.parseColor("#6EE7B7")
+        val tagConfirm = if (lightBg) Color.parseColor("#B45309") else Color.parseColor("#FDE68A")
+        val tagError = if (lightBg) Color.parseColor("#DC2626") else Color.parseColor("#FDA4AF")
+        val bodyError = if (lightBg) Color.parseColor("#991B1B") else Color.parseColor("#FFE4E6")
+        val placeholderColor = if (lightBg) Color.parseColor("#64748B") else Color.parseColor("#CBD5E1")
+
         if (recent.isEmpty()) {
-            val placeholder = SpannableStringBuilder("字幕  等待听到的语音或模型回复…")
-            placeholder.setSpan(ForegroundColorSpan(COLOR_TAG_STATUS), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val placeholder = SpannableStringBuilder("字幕  对话时自动显示（当前常驻）")
+            placeholder.setSpan(ForegroundColorSpan(tagReply), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             placeholder.setSpan(StyleSpan(Typeface.BOLD), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            placeholder.setSpan(ForegroundColorSpan(COLOR_PLACEHOLDER), 2, placeholder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            placeholder.setSpan(ForegroundColorSpan(placeholderColor), 2, placeholder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             textView.text = placeholder
             return
         }
@@ -300,33 +447,33 @@ class SubtitleOverlay(
             val label = "${entry.kind.tag}："
             sb.append(label)
             val tagColor = when {
-                entry.isError -> COLOR_TAG_ERROR
-                entry.kind == SubtitleStore.Kind.HEARD -> COLOR_TAG_HEARD
-                entry.kind == SubtitleStore.Kind.REPLY -> COLOR_TAG_REPLY
-                else -> COLOR_TAG_STATUS
+                entry.isError || entry.kind == SubtitleStore.Kind.ERROR -> tagError
+                entry.kind == SubtitleStore.Kind.CONFIRM -> tagConfirm
+                entry.kind == SubtitleStore.Kind.HEARD -> tagHeard
+                else -> tagReply
             }
             sb.setSpan(ForegroundColorSpan(tagColor), tagStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(StyleSpan(Typeface.BOLD), tagStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
             val bodyStart = sb.length
             sb.append(entry.text)
-            val bodyColor = when {
-                entry.isError -> COLOR_BODY_ERROR
-                entry.kind == SubtitleStore.Kind.STATUS -> currentStyle.textColor
-                else -> currentStyle.textColor
+            val bodyColor = if (entry.isError || entry.kind == SubtitleStore.Kind.ERROR) {
+                bodyError
+            } else {
+                currentStyle.textColor
             }
             sb.setSpan(ForegroundColorSpan(bodyColor), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         textView.text = sb
         scrollView.post {
-            if (attached) {
+            if (windowsAttached) {
                 scrollView.fullScroll(View.FOCUS_DOWN)
             }
         }
     }
 
     private fun safeUpdate() {
-        if (!attached) return
+        if (!windowsAttached) return
         if (handleView.isAttachedToWindow) {
             try {
                 windowManager.updateViewLayout(handleView, handleParams)
@@ -353,21 +500,13 @@ class SubtitleOverlay(
         private const val KEY_X = "subtitle_x"
         private const val KEY_Y = "subtitle_y"
         private const val MARGIN_X_DP = 10
-        private const val HANDLE_W_DP = 24
-        private const val HANDLE_H_DP = 32
+        private const val HANDLE_W_DP = 22
+        private const val HANDLE_H_DP = 28
         private const val HANDLE_GAP_DP = 5
-        private const val MIN_HEIGHT_DP = 34
-        private const val MAX_BODY_HEIGHT_DP = 96
+        private const val MIN_HEIGHT_DP = 32
+        private const val MAX_BODY_HEIGHT_DP = 88
         private const val DEFAULT_BOTTOM_OFFSET_DP = 165
-        private const val MAX_RENDERED_LINES = 24
-
-        private val COLOR_TEXT_BODY = Color.parseColor("#F1F5F9")
-        private val COLOR_PLACEHOLDER = Color.parseColor("#B3CBD5E1")
-        private val COLOR_TAG_HEARD = Color.parseColor("#93C5FD")
-        private val COLOR_TAG_REPLY = Color.parseColor("#FDE68A")
-        private val COLOR_TAG_STATUS = Color.parseColor("#CBD5E1")
-        private val COLOR_TAG_ERROR = Color.parseColor("#FDA4AF")
-        private val COLOR_BODY_ERROR = Color.parseColor("#FFE4E6")
-        private val COLOR_BODY_STATUS = Color.parseColor("#E2E8F0")
+        private const val MAX_RENDERED_LINES = 8
+        private const val IDLE_HIDE_MS = 18_000L
     }
 }

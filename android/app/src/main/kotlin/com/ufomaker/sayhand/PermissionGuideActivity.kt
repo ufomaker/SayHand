@@ -2,6 +2,9 @@ package com.ufomaker.sayhand
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,6 +19,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -46,6 +50,7 @@ class PermissionGuideActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        SayHandTheme.applyLightSystemBars(this)
 
         val root = ScrollView(this).apply {
             setBackgroundColor(COLOR_BG)
@@ -293,7 +298,7 @@ class PermissionGuideActivity : Activity() {
         val primaryBtn = Button(this).apply {
             text = primaryLabel
             isAllCaps = false
-            setTextColor(Color.parseColor("#0B0F14"))
+            setTextColor(SayHandTheme.ON_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setPadding(dp(16), dp(13), dp(16), dp(13))
@@ -448,6 +453,105 @@ class PermissionGuideActivity : Activity() {
         contentColumn.addView(capCard)
         contentColumn.addView(spacer(12))
 
+        // Accessibility Upgrade Persistence & Restricted Settings Card
+        val a11yFixCard = card()
+        val sig = SignatureInfoHelper.current(this)
+        val hasSecurePerm = SayHandAccessibilityService.hasWriteSecureSettings(this)
+        val autoRestoreOn = SayHandAccessibilityService.isAutoRestoreEnabled(this)
+
+        a11yFixCard.addView(TextView(this).apply {
+            text = "覆盖安装后无障碍保持 / 受限设置引导"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        })
+        a11yFixCard.addView(TextView(this).apply {
+            text = "当前：${sig.trackLabel}（SHA-256 ${sig.sha256Short}…）· targetSdk ${sig.targetSdk}\n" +
+                "若侧载更新后无障碍被系统关闭或开关灰置：\n" +
+                "① 点「应用信息」→ 右上角 ⋮ →「允许受限设置」\n" +
+                "② 再点「无障碍设置」→ 开启「SayHand 无障碍操控」\n" +
+                "提示：切勿混装 Debug 与 Release（签名不同会强制卸载清数据）。"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(SayHandTheme.INPUT_BG)
+                setStroke(dp(1), COLOR_BORDER)
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        val autoTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        }
+        autoTextCol.addView(TextView(this).apply {
+            text = "升级后自动恢复无障碍（可选）"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        })
+        autoTextCol.addView(TextView(this).apply {
+            text = if (hasSecurePerm) {
+                "已获 WRITE_SECURE_SETTINGS 授权，覆盖安装后可自动补开"
+            } else {
+                "需电脑执行一次 ADB 授权命令；未授权时仅弹提醒通知"
+            }
+            setTextColor(if (hasSecurePerm) COLOR_ACCENT else COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        val autoSw = Switch(this).apply {
+            isChecked = autoRestoreOn
+            setOnCheckedChangeListener { _, checked ->
+                SayHandAccessibilityService.setAutoRestoreEnabled(this@PermissionGuideActivity, checked)
+            }
+        }
+        autoRow.addView(autoTextCol)
+        autoRow.addView(autoSw)
+        a11yFixCard.addView(autoRow)
+        a11yFixCard.addView(spacer(8))
+
+        val fixBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (!hasA11y && hasSecurePerm) {
+            fixBtnRow.addView(
+                pillBtn("一键恢复", COLOR_ACCENT, SayHandTheme.ON_ACCENT) {
+                    val (ok, msg) = SayHandAccessibilityService.tryRestoreIfAuthorized(this)
+                    setNotice(msg, isError = !ok)
+                    render()
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) },
+            )
+        }
+        fixBtnRow.addView(
+            pillBtn("复制授权命令", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(
+                    ClipData.newPlainText(
+                        "SayHand Secure Settings Grant",
+                        SayHandAccessibilityService.ADB_GRANT_SECURE_SETTINGS_CMD,
+                    ),
+                )
+                setNotice("已复制 ADB 一次性授权命令", isError = false)
+                render()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) },
+        )
+        fixBtnRow.addView(
+            pillBtn("应用信息", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+                runNav(KeepAliveHelper.openAppDetails(this))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        a11yFixCard.addView(fixBtnRow)
+        contentColumn.addView(a11yFixCard)
+        contentColumn.addView(spacer(12))
+
         // Compact Device Keep-Alive Shortcuts (HyperOS / MIUI)
         val kaCard = card()
         kaCard.addView(TextView(this).apply {
@@ -527,17 +631,17 @@ class PermissionGuideActivity : Activity() {
         private const val REQ_RECORD_AUDIO = 2002
         private const val REQ_POST_NOTIFICATIONS = 2003
 
-        private val COLOR_BG = Color.parseColor("#0B0F14")
-        private val COLOR_CARD = Color.parseColor("#131A24")
-        private val COLOR_BORDER = Color.parseColor("#243041")
-        private val COLOR_CHIP_BG = Color.parseColor("#1E293B")
-        private val COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#94A3B8")
-        private val COLOR_ACCENT = Color.parseColor("#34D399")
-        private val COLOR_PASS_BG = Color.parseColor("#0D2B22")
-        private val COLOR_WARN = Color.parseColor("#FBBF24")
-        private val COLOR_WARN_BG = Color.parseColor("#2E2411")
-        private val COLOR_FAIL = Color.parseColor("#FB7185")
-        private val COLOR_FAIL_BG = Color.parseColor("#33151B")
+        private val COLOR_BG = SayHandTheme.BG
+        private val COLOR_CARD = SayHandTheme.CARD
+        private val COLOR_BORDER = SayHandTheme.BORDER
+        private val COLOR_CHIP_BG = SayHandTheme.SUBTLE
+        private val COLOR_TEXT_PRIMARY = SayHandTheme.TEXT_PRIMARY
+        private val COLOR_TEXT_MUTED = SayHandTheme.TEXT_MUTED
+        private val COLOR_ACCENT = SayHandTheme.ACCENT
+        private val COLOR_PASS_BG = SayHandTheme.ACCENT_BG
+        private val COLOR_WARN = SayHandTheme.WARN
+        private val COLOR_WARN_BG = SayHandTheme.WARN_BG
+        private val COLOR_FAIL = SayHandTheme.FAIL
+        private val COLOR_FAIL_BG = SayHandTheme.FAIL_BG
     }
 }

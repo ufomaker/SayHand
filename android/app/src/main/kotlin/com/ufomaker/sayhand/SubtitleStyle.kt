@@ -7,6 +7,7 @@ import android.os.Looper
 
 /**
  * Shared persisted style configuration for [SubtitleOverlay], editable live from [SettingsActivity].
+ * Defaults to a readable light frosted palette and "dialogue-only" visibility (auto-hides when idle).
  */
 object SubtitleStyle {
     const val PREFS_NAME = "sayhand_subtitle"
@@ -14,25 +15,35 @@ object SubtitleStyle {
     private const val KEY_TEXT_COLOR = "style_text_color"
     private const val KEY_BG_COLOR = "style_bg_color"
     private const val KEY_BG_OPACITY = "style_bg_opacity"
+    private const val KEY_ALWAYS_VISIBLE = "style_always_visible"
+    private const val KEY_LIGHT_V2_MIGRATED = "style_light_v2_migrated"
 
     const val MIN_FONT_SIZE_SP = 10f
     const val MAX_FONT_SIZE_SP = 28f
-    const val DEFAULT_FONT_SIZE_SP = 12.5f
-    const val DEFAULT_TEXT_COLOR_HEX = "#F1F5F9"
-    const val DEFAULT_BG_COLOR_HEX = "#0B1018"
-    const val DEFAULT_BG_OPACITY = 55 // 0..100
+    const val DEFAULT_FONT_SIZE_SP = 13f
+    const val DEFAULT_TEXT_COLOR_HEX = "#0F172A"
+    const val DEFAULT_BG_COLOR_HEX = "#FFFFFF"
+    const val DEFAULT_BG_OPACITY = 85 // 0..100 (window alpha itself is capped at <=0.79 for touch-through)
+
+    private const val LEGACY_TEXT_COLOR_HEX = "#F1F5F9"
+    private const val LEGACY_BG_COLOR_HEX = "#0B1018"
+    private const val LEGACY_BG_OPACITY = 55
 
     data class Config(
         val fontSizeSp: Float = DEFAULT_FONT_SIZE_SP,
         val textColorHex: String = DEFAULT_TEXT_COLOR_HEX,
         val bgColorHex: String = DEFAULT_BG_COLOR_HEX,
         val bgOpacity: Int = DEFAULT_BG_OPACITY,
+        val alwaysVisible: Boolean = false,
     ) {
         val textColor: Int
             get() = parseHexColor(textColorHex, Color.parseColor(DEFAULT_TEXT_COLOR_HEX))
 
         val bgBaseColor: Int
             get() = parseHexColor(bgColorHex, Color.parseColor(DEFAULT_BG_COLOR_HEX))
+
+        val isLightBackground: Boolean
+            get() = SayHandTheme.isLightColor(bgBaseColor) && bgOpacity >= 30
 
         val bgArgb: Int
             get() {
@@ -44,41 +55,39 @@ object SubtitleStyle {
         val borderArgb: Int
             get() {
                 if (bgOpacity <= 3) return Color.TRANSPARENT
-                val alpha = ((bgOpacity.coerceIn(0, 100) / 100f) * 90f).toInt().coerceIn(0, 110)
-                val base = bgBaseColor
-                val isLight = (0.299 * Color.red(base) + 0.587 * Color.green(base) + 0.114 * Color.blue(base)) > 150.0
-                return if (isLight) {
-                    Color.argb(alpha, 15, 23, 42)
-                } else {
+                val alpha = ((bgOpacity.coerceIn(0, 100) / 100f) * 110f).toInt().coerceIn(0, 130)
+                return if (SayHandTheme.isLightColor(bgBaseColor)) {
                     Color.argb(alpha, 148, 163, 184)
+                } else {
+                    Color.argb(alpha, 203, 213, 225)
                 }
             }
 
         val handleBgArgb: Int
             get() {
                 val base = bgBaseColor
-                val op = (bgOpacity.coerceIn(0, 100).coerceAtLeast(18)) / 100f
+                val op = (bgOpacity.coerceIn(0, 100).coerceAtLeast(32)) / 100f
                 val alpha = (op * 255f).toInt().coerceIn(0, 255)
                 return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
             }
     }
 
     val TEXT_COLOR_PRESETS: List<Pair<String, String>> = listOf(
-        "白" to "#F1F5F9",
-        "黄" to "#FDE68A",
-        "蓝" to "#93C5FD",
-        "绿" to "#6EE7B7",
-        "粉" to "#FBCFE8",
-        "黑" to "#111827",
+        "深黑" to "#0F172A",
+        "深蓝" to "#1E3A8A",
+        "墨绿" to "#065F46",
+        "纯白" to "#FFFFFF",
+        "明黄" to "#FDE68A",
+        "浅蓝" to "#93C5FD",
     )
 
     val BG_COLOR_PRESETS: List<Pair<String, String>> = listOf(
-        "深蓝" to "#0B1018",
-        "纯黑" to "#000000",
-        "灰蓝" to "#1E293B",
         "纯白" to "#FFFFFF",
+        "雾灰" to "#F1F5F9",
+        "浅蓝" to "#EFF6FF",
+        "深蓝" to "#0F172A",
+        "纯黑" to "#000000",
         "深紫" to "#1E1B4B",
-        "墨绿" to "#064E3B",
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -104,11 +113,35 @@ object SubtitleStyle {
     fun load(context: Context): Config {
         cached?.let { return it }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var textHex = normalizeHex(prefs.getString(KEY_TEXT_COLOR, DEFAULT_TEXT_COLOR_HEX).orEmpty(), DEFAULT_TEXT_COLOR_HEX)
+        var bgHex = normalizeHex(prefs.getString(KEY_BG_COLOR, DEFAULT_BG_COLOR_HEX).orEmpty(), DEFAULT_BG_COLOR_HEX)
+        var bgOp = prefs.getInt(KEY_BG_OPACITY, DEFAULT_BG_OPACITY).coerceIn(0, 100)
+        val fontSize = prefs.getFloat(KEY_FONT_SIZE_SP, DEFAULT_FONT_SIZE_SP).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+        val alwaysVisible = prefs.getBoolean(KEY_ALWAYS_VISIBLE, false)
+
+        // One-time gentle migration if the user was still on untouched legacy dark defaults.
+        if (!prefs.getBoolean(KEY_LIGHT_V2_MIGRATED, false)) {
+            if (textHex == LEGACY_TEXT_COLOR_HEX && bgHex == LEGACY_BG_COLOR_HEX && bgOp == LEGACY_BG_OPACITY) {
+                textHex = DEFAULT_TEXT_COLOR_HEX
+                bgHex = DEFAULT_BG_COLOR_HEX
+                bgOp = DEFAULT_BG_OPACITY
+                prefs.edit()
+                    .putString(KEY_TEXT_COLOR, textHex)
+                    .putString(KEY_BG_COLOR, bgHex)
+                    .putInt(KEY_BG_OPACITY, bgOp)
+                    .putBoolean(KEY_LIGHT_V2_MIGRATED, true)
+                    .apply()
+            } else {
+                prefs.edit().putBoolean(KEY_LIGHT_V2_MIGRATED, true).apply()
+            }
+        }
+
         val cfg = Config(
-            fontSizeSp = prefs.getFloat(KEY_FONT_SIZE_SP, DEFAULT_FONT_SIZE_SP).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP),
-            textColorHex = normalizeHex(prefs.getString(KEY_TEXT_COLOR, DEFAULT_TEXT_COLOR_HEX).orEmpty(), DEFAULT_TEXT_COLOR_HEX),
-            bgColorHex = normalizeHex(prefs.getString(KEY_BG_COLOR, DEFAULT_BG_COLOR_HEX).orEmpty(), DEFAULT_BG_COLOR_HEX),
-            bgOpacity = prefs.getInt(KEY_BG_OPACITY, DEFAULT_BG_OPACITY).coerceIn(0, 100),
+            fontSizeSp = fontSize,
+            textColorHex = textHex,
+            bgColorHex = bgHex,
+            bgOpacity = bgOp,
+            alwaysVisible = alwaysVisible,
         )
         cached = cfg
         return cfg
@@ -120,6 +153,7 @@ object SubtitleStyle {
             textColorHex = normalizeHex(next.textColorHex, DEFAULT_TEXT_COLOR_HEX),
             bgColorHex = normalizeHex(next.bgColorHex, DEFAULT_BG_COLOR_HEX),
             bgOpacity = next.bgOpacity.coerceIn(0, 100),
+            alwaysVisible = next.alwaysVisible,
         )
         cached = clean
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -128,6 +162,8 @@ object SubtitleStyle {
             .putString(KEY_TEXT_COLOR, clean.textColorHex)
             .putString(KEY_BG_COLOR, clean.bgColorHex)
             .putInt(KEY_BG_OPACITY, clean.bgOpacity)
+            .putBoolean(KEY_ALWAYS_VISIBLE, clean.alwaysVisible)
+            .putBoolean(KEY_LIGHT_V2_MIGRATED, true)
             .apply()
         val targets = synchronized(listeners) { listeners.toList() }
         if (targets.isNotEmpty()) {

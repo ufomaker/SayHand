@@ -47,6 +47,7 @@ class AnnotationOverlay(
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
@@ -54,8 +55,11 @@ class AnnotationOverlay(
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            alpha = SayHandTheme.maxTouchThroughAlpha(context)
         }
         try {
+            // Stay GONE when no annotations exist so zero full-screen overlay blocks normal touch.
+            view.visibility = View.GONE
             windowManager.addView(view, params)
             attached = true
             active = this
@@ -220,6 +224,7 @@ class AnnotationOverlay(
                 val firstKey = marks.keys.firstOrNull() ?: break
                 marks.remove(firstKey)
             }
+            visibility = View.VISIBLE
             invalidate()
         }
 
@@ -392,6 +397,8 @@ class AnnotationOverlay(
             }
             if (keepAnimating) {
                 postInvalidateOnAnimation()
+            } else if (marks.isEmpty()) {
+                visibility = View.GONE
             }
         }
 
@@ -409,14 +416,14 @@ class AnnotationOverlay(
             textRect.set(left, top, left + w, top + h)
 
             val a255 = (alpha.coerceIn(0f, 1f) * 255f).toInt()
-            platePaint.color = Color.argb((a255 * 0.88f).toInt(), 20, 24, 34)
+            platePaint.color = Color.argb((a255 * 0.94f).toInt(), 255, 255, 255)
             canvas.drawRoundRect(textRect, dp(10f), dp(10f), platePaint)
 
-            strokePaint.strokeWidth = dp(1.2f)
-            strokePaint.color = Color.argb((a255 * 0.75f).toInt(), Color.red(accent), Color.green(accent), Color.blue(accent))
+            strokePaint.strokeWidth = dp(1.4f)
+            strokePaint.color = Color.argb((a255 * 0.85f).toInt(), Color.red(accent), Color.green(accent), Color.blue(accent))
             canvas.drawRoundRect(textRect, dp(10f), dp(10f), strokePaint)
 
-            textPaint.color = Color.argb(a255, 248, 250, 252)
+            textPaint.color = Color.argb(a255, 15, 23, 42)
             canvas.drawText(text, left + padX, top + padY - fm.ascent, textPaint)
         }
     }

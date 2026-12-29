@@ -153,16 +153,19 @@ object AgentRunner {
             return false
         }
         if (!SayHandCore.isLoaded) {
+            SubtitleStore.append(SubtitleStore.Kind.ERROR, "核心未加载")
             updateStatus(Status(state = STATE_ERROR, task = cleaned, lastError = "Rust 核心未加载"))
             return false
         }
         val a11y = SayHandAccessibilityService.instance
         if (a11y == null) {
+            val msg = "无障碍服务未连接，请先开启「SayHand 无障碍操控」"
+            SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
             updateStatus(
                 Status(
                     state = STATE_ERROR,
                     task = cleaned,
-                    lastError = "无障碍服务未连接，请先开启「SayHand 无障碍操控」",
+                    lastError = msg,
                 ),
             )
             return false
@@ -224,13 +227,15 @@ object AgentRunner {
                 return
             }
             if (System.currentTimeMillis() - startedMs > MAX_TASK_DURATION_MS) {
+                val msg = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）"
+                SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
                         task = task,
                         step = step - 1,
                         maxSteps = maxSteps,
-                        lastError = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）",
+                        lastError = msg,
                     ),
                 )
                 return
@@ -238,13 +243,15 @@ object AgentRunner {
 
             val a11y = SayHandAccessibilityService.instance
             if (a11y == null) {
+                val msg = "无障碍服务已断开，请重新开启后重试"
+                SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
                         task = task,
                         step = step - 1,
                         maxSteps = maxSteps,
-                        lastError = "无障碍服务已断开，请重新开启后重试",
+                        lastError = msg,
                     ),
                 )
                 return
@@ -266,6 +273,7 @@ object AgentRunner {
             val (shotOk, shotMsg) = captureFreshFrame(a11y)
             if (!isAlive()) return
             if (!shotOk) {
+                SubtitleStore.append(SubtitleStore.Kind.ERROR, shotMsg)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
@@ -344,7 +352,7 @@ object AgentRunner {
             if (!resp.optBoolean("ok", false)) {
                 val err = resp.optString("error", "主模型决策失败")
                 Log.e(TAG, "step=$step model error: $err")
-                SubtitleStore.append(SubtitleStore.Kind.REPLY, err, isError = true)
+                SubtitleStore.append(SubtitleStore.Kind.ERROR, err)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
@@ -383,7 +391,9 @@ object AgentRunner {
                 "done" -> {
                     val summary = dec.optString("summary", "").ifBlank { "已完成" }
                     PointerOverlay.active?.hideLater()
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, "✓ $summary")
+                    if (summary.isNotBlank()) {
+                        SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
+                    }
                     updateStatus(
                         Status(
                             state = STATE_DONE,
@@ -400,14 +410,24 @@ object AgentRunner {
                 "fail" -> {
                     val failReason = reason.ifBlank { "模型判断无法继续" }
                     PointerOverlay.active?.hideLater()
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, failReason, isError = true)
+                    val needsConfirm = failReason.contains("确认") ||
+                        failReason.contains("手动") ||
+                        failReason.contains("支付") ||
+                        failReason.contains("转账") ||
+                        failReason.contains("删除") ||
+                        failReason.contains("不可撤回")
+                    SubtitleStore.append(
+                        if (needsConfirm) SubtitleStore.Kind.CONFIRM else SubtitleStore.Kind.ERROR,
+                        failReason,
+                        isError = !needsConfirm,
+                    )
                     updateStatus(
                         Status(
                             state = STATE_ERROR,
                             task = task,
                             step = step,
                             maxSteps = maxSteps,
-                            lastAction = "已中止",
+                            lastAction = if (needsConfirm) "等待确认" else "已中止",
                             lastError = failReason,
                         ),
                     )
@@ -417,7 +437,7 @@ object AgentRunner {
                     val x = dec.optInt("x", 0)
                     val y = dec.optInt("y", 0)
                     val desc = "点击 ($x, $y)"
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
+                    // Execution steps stay out of floating subtitles — only pointer feedback runs.
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     animatePointerSync { done ->
                         val p = PointerOverlay.active
@@ -433,7 +453,6 @@ object AgentRunner {
                     val y = dec.optInt("y", 0)
                     val dur = dec.optLong("duration_ms", 600L)
                     val desc = "长按 ($x, $y)"
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     animatePointerSync { done ->
                         val p = PointerOverlay.active
@@ -449,7 +468,6 @@ object AgentRunner {
                     val y2 = dec.optInt("y2", 0)
                     val dur = dec.optLong("duration_ms", 350L)
                     val desc = "滑动 ($x1,$y1→$x2,$y2)"
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     animatePointerSync { done ->
                         val p = PointerOverlay.active
@@ -466,7 +484,6 @@ object AgentRunner {
                     val x = if (hasCoords) dec.optInt("x").toFloat() else null
                     val y = if (hasCoords) dec.optInt("y").toFloat() else null
                     val desc = "输入「${txt.take(16)}」"
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     if (x != null && y != null) {
                         animatePointerSync { done ->
@@ -507,7 +524,6 @@ object AgentRunner {
                         "line" -> "画线标注"
                         else -> "屏幕文字「${text.take(16)}」"
                     }
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val targetX = if (pts.isNotEmpty()) pts.first().first else (x0 + x1) * 0.5f
                     val targetY = if (pts.isNotEmpty()) pts.first().second else (y0 + y1) * 0.5f
@@ -540,34 +556,33 @@ object AgentRunner {
                     val id = dec.optString("id", "").ifBlank { null }
                     AnnotationOverlay.active?.clear(id)
                     val desc = if (id == null) "清除全部标注" else "清除标注 $id"
-                    SubtitleStore.append(SubtitleStore.Kind.STATUS, desc, replaceLastIfSameKind = true)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     history.add(desc)
                 }
                 "press_key" -> {
                     val key = dec.optString("key", "")
                     val desc = "按键 $key"
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, if (reason.isNotBlank()) "$desc · $reason" else desc)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val ok = a11y.pressGlobalKey(key)
                     history.add("$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}")
                 }
                 "wait" -> {
                     val ms = dec.optLong("ms", 900L).coerceIn(300L, 3000L)
-                    SubtitleStore.append(SubtitleStore.Kind.STATUS, if (reason.isNotBlank()) "等待：${reason}" else "等待 ${ms}ms", replaceLastIfSameKind = true)
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, "等待 ${ms}ms", reason))
                     if (!sleepInterruptibly(ms)) return
                     history.add("等待 ${ms}ms ${if (reason.isNotBlank()) "· $reason" else ""}")
                     continue
                 }
                 else -> {
+                    val msg = "未知动作：$action"
+                    SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                     updateStatus(
                         Status(
                             state = STATE_ERROR,
                             task = task,
                             step = step,
                             maxSteps = maxSteps,
-                            lastError = "未知动作：$action",
+                            lastError = msg,
                         ),
                     )
                     return
@@ -578,13 +593,15 @@ object AgentRunner {
             if (!sleepInterruptibly(SETTLE_DELAY_MS)) return
         }
 
+        val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"
+        SubtitleStore.append(SubtitleStore.Kind.ERROR, limitMsg)
         updateStatus(
             Status(
                 state = STATE_ERROR,
                 task = task,
                 step = maxSteps,
                 maxSteps = maxSteps,
-                lastError = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果",
+                lastError = limitMsg,
             ),
         )
     }

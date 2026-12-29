@@ -49,6 +49,11 @@ class SettingsActivity : Activity() {
 
     // Top summary & status
     private lateinit var summaryPill: TextView
+    private lateinit var overviewModelText: TextView
+    private lateinit var overviewModelKeyBadge: TextView
+    private lateinit var overviewVoiceText: TextView
+    private lateinit var overviewVoiceKeyBadge: TextView
+    private lateinit var overviewPermText: TextView
     private lateinit var statusBanner: TextView
     private lateinit var storageHint: TextView
 
@@ -162,6 +167,7 @@ class SettingsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        SayHandTheme.applyLightSystemBars(this)
 
         val root = ScrollView(this).apply {
             setBackgroundColor(COLOR_BG)
@@ -185,45 +191,159 @@ class SettingsActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(TextView(this).apply {
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
             text = "设置"
             setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        header.addView(pillBtn("返回", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { finish() })
+        titleCol.addView(TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME} · 浅色简洁版"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+        header.addView(titleCol)
+        header.addView(pillBtn("返回", COLOR_CARD, COLOR_TEXT_PRIMARY, borderColor = COLOR_BORDER) { finish() })
         column.addView(header)
+        column.addView(spacer(14))
+
+        // Top Overview Card: Active Model, Voice, and Key Tails at a glance
+        val overviewCard = card()
+        overviewCard.addView(TextView(this).apply {
+            text = "当前配置总览"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val ovModelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        ovModelRow.addView(TextView(this).apply {
+            text = "主模型"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(dp(60), LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        overviewModelText = TextView(this).apply {
+            text = "加载中…"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        overviewModelKeyBadge = statusPill("—", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        ovModelRow.addView(overviewModelText)
+        ovModelRow.addView(overviewModelKeyBadge)
+        overviewCard.addView(ovModelRow)
+
+        overviewCard.addView(spacer(7))
+
+        val ovVoiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        ovVoiceRow.addView(TextView(this).apply {
+            text = "语音链路"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(dp(60), LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        overviewVoiceText = TextView(this).apply {
+            text = "加载中…"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        overviewVoiceKeyBadge = statusPill("—", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
+        ovVoiceRow.addView(overviewVoiceText)
+        ovVoiceRow.addView(overviewVoiceKeyBadge)
+        overviewCard.addView(ovVoiceRow)
+
+        overviewCard.addView(spacer(9))
+        overviewCard.addView(View(this).apply {
+            setBackgroundColor(COLOR_BORDER)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        })
+        overviewCard.addView(spacer(8))
+
+        val ovPermRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener { startActivity(Intent(this@SettingsActivity, PermissionGuideActivity::class.java)) }
+        }
+        overviewPermText = TextView(this).apply {
+            text = "权限检测中…"
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        ovPermRow.addView(overviewPermText)
+        ovPermRow.addView(TextView(this).apply {
+            text = "权限引导 →"
+            isSingleLine = true
+            setTextColor(COLOR_ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        })
+        overviewCard.addView(ovPermRow)
+        column.addView(overviewCard)
         column.addView(spacer(8))
 
-        // Live active combo pill
+        // Compact single-line summary pill (kept in sync with overview)
         summaryPill = TextView(this).apply {
             text = "当前：加载中…"
+            visibility = View.GONE
             setTextColor(COLOR_ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
                 setColor(COLOR_PASS_BG)
-                setStroke(dp(1), Color.parseColor("#1D4E3D"))
+                setStroke(dp(1), SayHandTheme.ACCENT_BORDER)
                 cornerRadius = dp(10).toFloat()
             }
         }
         column.addView(summaryPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        column.addView(spacer(8))
 
         statusBanner = TextView(this).apply {
             visibility = View.GONE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
                 setColor(COLOR_PASS_BG)
-                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), SayHandTheme.ACCENT_BORDER)
+                cornerRadius = dp(10).toFloat()
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4); bottomMargin = dp(4) }
             setOnClickListener { visibility = View.GONE }
         }
         column.addView(statusBanner)
-        column.addView(spacer(10))
+        column.addView(spacer(16))
+
+        column.addView(groupLabel("模型与语音"))
 
         // ===== Section 1: Main Model Picker (same presets as Mac c137339) =====
         val modelCard = card()
@@ -469,6 +589,7 @@ class SettingsActivity : Activity() {
         column.addView(spacer(12))
 
         // ===== Section 3: Audio & Preferences =====
+        column.addView(groupLabel("音频与网络"))
         val audioCard = card()
         audioCard.addView(sectionTitle("音频与偏好"))
         audioCard.addView(spacer(8))
@@ -518,31 +639,35 @@ class SettingsActivity : Activity() {
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
         column.addView(audioCard)
-        column.addView(spacer(14))
+        column.addView(spacer(16))
 
         // ===== Section 3.5: Subtitle Overlay Style & Screen Demo (Skydive Parity) =====
+        column.addView(groupLabel("悬浮字幕与标注"))
         column.addView(buildSubtitleStyleCard())
-        column.addView(spacer(14))
+        column.addView(spacer(16))
 
         // Primary Save Action
-        val saveBtn = pillBtn("保存并应用", COLOR_ACCENT, Color.parseColor("#0B0F14")) { saveSettings() }.apply {
+        val saveBtn = pillBtn("保存并应用", COLOR_ACCENT, SayHandTheme.ON_ACCENT) { saveSettings() }.apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            elevation = dp(2).toFloat()
         }
         column.addView(saveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(spacer(8))
 
         val subRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         subRow.addView(
-            pillBtn("恢复默认", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { resetDefaults() },
+            pillBtn("恢复默认", COLOR_CARD, COLOR_TEXT_PRIMARY, borderColor = COLOR_BORDER) { resetDefaults() },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
         )
         subRow.addView(
-            pillBtn("清空全部 Key", COLOR_FAIL_BG, COLOR_FAIL) { clearAllKeys() },
+            pillBtn("清空全部 Key", COLOR_FAIL_BG, COLOR_FAIL, borderColor = SayHandTheme.FAIL_BORDER) { clearAllKeys() },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         column.addView(subRow)
-        column.addView(spacer(14))
+        column.addView(spacer(18))
+
+        column.addView(groupLabel("权限、账号与高级工具"))
 
         // ===== Shortcut Row: Permission Guide =====
         val permShortcut = card().apply {
@@ -758,6 +883,7 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isResumed = true
+        updateOverviewPermRow()
         val oauthWaiting = refreshAccountViews()
         val quotaRefreshing = refreshQuotaViews()
         if (oauthWaiting || quotaRefreshing) {
@@ -1077,17 +1203,77 @@ class SettingsActivity : Activity() {
     private fun updateSummaryPill() {
         val vLabel = ModelPresets.voiceShortLabel(selectedVoicePreset)
         val vSlot = voiceKeySlot(selectedVoicePreset)
-        val vTail = vSlot?.let { keySlotMap[it] }?.takeIf { it.has && it.tail.isNotBlank() }?.tail?.let { "($it)" } ?: ""
+        val vSt = vSlot?.let { keySlotMap[it] }
+        val vFallbackSlot = when (vSlot) {
+            "voice_openai_key" -> "official_openai_key"
+            "voice_deepseek_key" -> "official_deepseek_key"
+            else -> null
+        }
+        val vFallbackSt = vFallbackSlot?.let { keySlotMap[it] }
+        val vTailRaw = when {
+            vSt?.has == true && vSt.tail.isNotBlank() -> vSt.tail
+            vFallbackSt?.has == true && vFallbackSt.tail.isNotBlank() -> "复用 ${vFallbackSt.tail}"
+            vSlot == null -> {
+                val mainSt = keySlotMap[presetKeySlot(selectedModelPreset)]
+                if (mainSt?.has == true && mainSt.tail.isNotBlank()) "复用 ${mainSt.tail}" else ""
+            }
+            else -> ""
+        }
         val isSub = selectedAuthMode == "chatgpt" || selectedModelPreset == "chatgpt_plan"
+        val mLabel = if (isSub) {
+            "ChatGPT 订阅"
+        } else {
+            ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
+        }
+        val mKeySt = keySlotMap[presetKeySlot(selectedModelPreset)]
+
+        if (::overviewModelText.isInitialized) {
+            overviewModelText.text = mLabel
+            if (isSub) {
+                val (stLabel, bBg, bFg) = chatGptBadgeStyle()
+                overviewModelKeyBadge.text = stLabel
+                overviewModelKeyBadge.setTextColor(bFg)
+                (overviewModelKeyBadge.background as? GradientDrawable)?.setColor(bBg)
+            } else if (mKeySt?.has == true) {
+                overviewModelKeyBadge.text = "Key ${mKeySt.tail.ifBlank { "已存" }}"
+                overviewModelKeyBadge.setTextColor(COLOR_ACCENT)
+                (overviewModelKeyBadge.background as? GradientDrawable)?.setColor(COLOR_PASS_BG)
+            } else {
+                overviewModelKeyBadge.text = "未存 Key"
+                overviewModelKeyBadge.setTextColor(COLOR_WARN)
+                (overviewModelKeyBadge.background as? GradientDrawable)?.setColor(COLOR_WARN_BG)
+            }
+        }
+        if (::overviewVoiceText.isInitialized) {
+            overviewVoiceText.text = vLabel
+            if (vTailRaw.isNotEmpty()) {
+                overviewVoiceKeyBadge.text = if (vTailRaw.startsWith("复用")) vTailRaw else "Key $vTailRaw"
+                overviewVoiceKeyBadge.setTextColor(COLOR_ACCENT)
+                (overviewVoiceKeyBadge.background as? GradientDrawable)?.setColor(COLOR_PASS_BG)
+            } else {
+                overviewVoiceKeyBadge.text = "未存 Key"
+                overviewVoiceKeyBadge.setTextColor(COLOR_WARN)
+                (overviewVoiceKeyBadge.background as? GradientDrawable)?.setColor(COLOR_WARN_BG)
+            }
+        }
+        updateOverviewPermRow()
+
         summaryPill.text = if (isSub) {
             val stLabel = chatGptBadgeStyle().first
-            "当前：订阅 · ChatGPT（$stLabel） · $vLabel$vTail"
+            "当前：订阅 · ChatGPT（$stLabel） · $vLabel"
         } else {
-            val mLabel = ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
-            val st = keySlotMap[presetKeySlot(selectedModelPreset)]
-            val tailLabel = if (st != null && st.has && st.tail.isNotBlank()) st.tail else "未存 Key"
-            "当前：API · $mLabel（$tailLabel） · $vLabel$vTail"
+            val tailLabel = if (mKeySt != null && mKeySt.has && mKeySt.tail.isNotBlank()) mKeySt.tail else "未存 Key"
+            "当前：API · $mLabel（$tailLabel） · $vLabel"
         }
+    }
+
+    private fun updateOverviewPermRow() {
+        if (!::overviewPermText.isInitialized) return
+        val a11yOk = SayHandAccessibilityService.statusString(this) == SayHandAccessibilityService.STATUS_ENABLED
+        val ovOk = android.provider.Settings.canDrawOverlays(this)
+        val micOk = SayHandCore.hasRecordAudioPermission(this)
+        overviewPermText.text = "无障碍${if (a11yOk) "✓" else "✗"} · 悬浮窗${if (ovOk) "✓" else "✗"} · 麦克风${if (micOk) "✓" else "✗"}"
+        overviewPermText.setTextColor(if (a11yOk && ovOk && micOk) COLOR_TEXT_MUTED else COLOR_WARN)
     }
 
     private fun chatGptBadgeStyle(): Triple<String, Int, Int> = when (lastChatGptState) {
@@ -1224,14 +1410,21 @@ class SettingsActivity : Activity() {
         try {
             val info = JSONObject(SayHandCore.nativeCoreInfo())
             val check = JSONObject(SayHandCore.nativeSelfCheck())
+            val sig = SignatureInfoHelper.current(this)
+            val secureGranted = SayHandAccessibilityService.hasWriteSecureSettings(this)
             val summary = check.optJSONObject("summary")
             diagContent.addView(TextView(this).apply {
-                text = "App v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · Rust v${info.optString("core_version")}\n" +
-                    "${info.optString("target_os")} / ${info.optString("target_arch")} · ${info.optString("tls_backend")}\n" +
+                text = "App v${sig.versionName} (code ${sig.versionCode}) · targetSdk ${sig.targetSdk}\n" +
+                    "包名：${sig.packageName}\n" +
+                    "签名：${sig.trackLabel}\n" +
+                    "SHA-256：${sig.sha256Short}…\n" +
+                    "WRITE_SECURE_SETTINGS：${if (secureGranted) "已授权（支持升级自动恢复无障碍）" else "未授权（升级后发通知提醒）"}\n" +
+                    "Rust v${info.optString("core_version")} · ${info.optString("target_os")}/${info.optString("target_arch")} · ${info.optString("tls_backend")}\n" +
                     "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
                 setTextColor(COLOR_TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.MONOSPACE
+                setLineSpacing(dp(2).toFloat(), 1f)
                 setPadding(0, 0, 0, dp(8))
             })
             if (summary != null) {
@@ -1709,23 +1902,26 @@ class SettingsActivity : Activity() {
             }
         }
         val previewLine = TextView(this).apply {
-            text = "听：帮我圈出设置图标\n答：已在右上角用紫圈标出"
+            text = "听：帮我圈出设置图标\n答：已为你标出右上角设置图标"
             setLineSpacing(dp(3).toFloat(), 1f)
-            setShadowLayer(2.5f, 0f, 1f, Color.parseColor("#CC000000"))
         }
         previewBox.addView(previewLine)
-        // Checkerboard-tinted backing so background opacity 0%..100% is unmistakably visible
+        // Subtle checkerboard backing so both white and dark translucent previews are unmistakably visible.
         val previewFrame = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#243041"))
-                setStroke(dp(1), COLOR_BORDER)
-                cornerRadius = dp(12).toFloat()
-            }
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = SayHandTheme.checkerboardDrawable(dp(8))
         }
         previewFrame.addView(previewBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         styleCard.addView(previewFrame)
+        styleCard.addView(spacer(10))
+
+        val alwaysVisibleSwitch = switchRow(
+            styleCard,
+            "常驻显示字幕框",
+            "关闭（推荐）：仅在说话转写、模型回复、需确认或报错时显示；执行步骤不刷屏",
+            cfg.alwaysVisible,
+        )
         styleCard.addView(spacer(10))
 
         val fontSizeLabel = fieldLabel("")
@@ -1737,7 +1933,7 @@ class SettingsActivity : Activity() {
             max = 100
         }
         val textHexInput = EditText(this).apply {
-            hint = "#F1F5F9"
+            hint = SubtitleStyle.DEFAULT_TEXT_COLOR_HEX
             isSingleLine = true
             setTextColor(COLOR_TEXT_PRIMARY)
             setHintTextColor(COLOR_TEXT_DIM)
@@ -1751,7 +1947,7 @@ class SettingsActivity : Activity() {
             }
         }
         val bgHexInput = EditText(this).apply {
-            hint = "#0B1018"
+            hint = SubtitleStyle.DEFAULT_BG_COLOR_HEX
             isSingleLine = true
             setTextColor(COLOR_TEXT_PRIMARY)
             setHintTextColor(COLOR_TEXT_DIM)
@@ -1770,9 +1966,11 @@ class SettingsActivity : Activity() {
 
         fun refreshPreview() {
             fontSizeLabel.text = "字体大小：${"%.1f".format(cfg.fontSizeSp)} sp"
-            opacityLabel.text = "背景透明度：${cfg.bgOpacity}%${if (cfg.bgOpacity <= 3) "（全透明）" else ""}"
+            opacityLabel.text = "背景透明度：${cfg.bgOpacity}%（窗口为保穿透上限 79%）"
             previewLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, cfg.fontSizeSp)
             previewLine.setTextColor(cfg.textColor)
+            val shadowColor = if (cfg.isLightBackground) Color.parseColor("#88FFFFFF") else Color.parseColor("#CC000000")
+            previewLine.setShadowLayer(if (cfg.bgOpacity <= 10) 3.5f else 1.5f, 0f, 1f, shadowColor)
             (previewBox.background as? GradientDrawable)?.apply {
                 setColor(cfg.bgArgb)
                 setStroke(if (cfg.bgOpacity <= 3) 0 else dp(1), cfg.borderArgb)
@@ -1800,8 +1998,13 @@ class SettingsActivity : Activity() {
                 opacitySeek.progress = cfg.bgOpacity
                 textHexInput.setText(cfg.textColorHex)
                 bgHexInput.setText(cfg.bgColorHex)
+                alwaysVisibleSwitch.isChecked = cfg.alwaysVisible
             }
             refreshPreview()
+        }
+
+        alwaysVisibleSwitch.setOnCheckedChangeListener { _, checked ->
+            commitStyle(cfg.copy(alwaysVisible = checked))
         }
 
         fontSizeSeek.progress = ((cfg.fontSizeSp - SubtitleStyle.MIN_FONT_SIZE_SP) * 2).toInt()
@@ -2128,6 +2331,14 @@ class SettingsActivity : Activity() {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
+    private fun groupLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(COLOR_TEXT_DIM)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setPadding(dp(4), 0, dp(4), dp(8))
+    }
+
     private fun statusPill(label: String, bg: Int, fg: Int): TextView = TextView(this).apply {
         text = label
         setTextColor(fg)
@@ -2151,17 +2362,20 @@ class SettingsActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun pillBtn(label: String, bg: Int, fg: Int, onClick: () -> Unit): Button = Button(this).apply {
+    private fun pillBtn(label: String, bg: Int, fg: Int, borderColor: Int = Color.TRANSPARENT, onClick: () -> Unit): Button = Button(this).apply {
         text = label
         isAllCaps = false
         setTextColor(fg)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        minHeight = dp(36)
-        minimumHeight = dp(36)
-        setPadding(dp(10), dp(8), dp(10), dp(8))
+        minHeight = dp(38)
+        minimumHeight = dp(38)
+        setPadding(dp(12), dp(8), dp(12), dp(8))
         background = GradientDrawable().apply {
             setColor(bg)
+            if (borderColor != Color.TRANSPARENT) {
+                setStroke(dp(1), borderColor)
+            }
             cornerRadius = dp(10).toFloat()
         }
         setOnClickListener { onClick() }
@@ -2182,22 +2396,22 @@ class SettingsActivity : Activity() {
         private const val URL_OPENAI_BILLING = "https://platform.openai.com/settings/organization/billing/overview"
         private const val URL_DEEPSEEK_USAGE = "https://platform.deepseek.com/usage"
 
-        private val COLOR_BG = Color.parseColor("#0B0F14")
-        private val COLOR_CARD = Color.parseColor("#131A24")
-        private val COLOR_ACTIVE_CARD = Color.parseColor("#102122")
-        private val COLOR_INPUT_BG = Color.parseColor("#0D131C")
-        private val COLOR_BORDER = Color.parseColor("#243041")
-        private val COLOR_CHIP_BG = Color.parseColor("#1E293B")
-        private val COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#94A3B8")
-        private val COLOR_TEXT_DIM = Color.parseColor("#64748B")
-        private val COLOR_ACCENT = Color.parseColor("#34D399")
-        private val COLOR_ACCENT_BG = Color.parseColor("#0D2B22")
-        private val COLOR_PASS_BG = Color.parseColor("#0D2B22")
-        private val COLOR_PENDING = Color.parseColor("#60A5FA")
-        private val COLOR_WARN = Color.parseColor("#FBBF24")
-        private val COLOR_WARN_BG = Color.parseColor("#2E2411")
-        private val COLOR_FAIL = Color.parseColor("#FB7185")
-        private val COLOR_FAIL_BG = Color.parseColor("#33151B")
+        private val COLOR_BG = SayHandTheme.BG
+        private val COLOR_CARD = SayHandTheme.CARD
+        private val COLOR_ACTIVE_CARD = SayHandTheme.ACTIVE_CARD
+        private val COLOR_INPUT_BG = SayHandTheme.INPUT_BG
+        private val COLOR_BORDER = SayHandTheme.BORDER
+        private val COLOR_CHIP_BG = SayHandTheme.SUBTLE
+        private val COLOR_TEXT_PRIMARY = SayHandTheme.TEXT_PRIMARY
+        private val COLOR_TEXT_MUTED = SayHandTheme.TEXT_MUTED
+        private val COLOR_TEXT_DIM = SayHandTheme.TEXT_DIM
+        private val COLOR_ACCENT = SayHandTheme.ACCENT
+        private val COLOR_ACCENT_BG = SayHandTheme.ACCENT_BG
+        private val COLOR_PASS_BG = SayHandTheme.ACCENT_BG
+        private val COLOR_PENDING = SayHandTheme.INFO
+        private val COLOR_WARN = SayHandTheme.WARN
+        private val COLOR_WARN_BG = SayHandTheme.WARN_BG
+        private val COLOR_FAIL = SayHandTheme.FAIL
+        private val COLOR_FAIL_BG = SayHandTheme.FAIL_BG
     }
 }
