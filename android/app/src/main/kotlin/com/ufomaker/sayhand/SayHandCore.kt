@@ -147,6 +147,7 @@ object SayHandCore {
     private const val TAG = "SayHandCore"
     private const val PREFS_BOOTSTRAP = "sayhand_bootstrap"
     private const val KEY_DEFAULTS_SEEDED_V1 = "preset_defaults_v1_seeded"
+    private const val KEY_MINICPM_SEEDED_V1 = "preset_defaults_minicpm_v1_seeded"
     private val initLock = Any()
 
     /**
@@ -172,7 +173,11 @@ object SayHandCore {
         }
 
         val prefs = context.getSharedPreferences(PREFS_BOOTSTRAP, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_DEFAULTS_SEEDED_V1, false)) {
+        val v1Done = prefs.getBoolean(KEY_DEFAULTS_SEEDED_V1, false)
+        val miniCpmDone = prefs.getBoolean(KEY_MINICPM_SEEDED_V1, false)
+        val needV1 = !v1Done
+        val needMiniCpm = defaultMiniCpmKey.isNotEmpty() && !miniCpmDone
+        if (!needV1 && !needMiniCpm) {
             return
         }
 
@@ -187,29 +192,34 @@ object SayHandCore {
             val curXiaomaUrl = current.optString("xiaoma_url", "").trim()
 
             val patch = JSONObject()
-            if (defaultXiaomaUrl.isNotEmpty()) {
-                if (curXiaomaUrl.isEmpty()) {
-                    patch.put("xiaoma_url", defaultXiaomaUrl)
-                }
-                if (curProviderUrl.isEmpty()) {
-                    patch.put("provider_url", defaultXiaomaUrl)
-                    if (curProviderModel.isEmpty() || curProviderModel == "gpt-6.1-terra") {
-                        patch.put("provider_model", "codex/gpt-6.1-terra")
+            if (needV1) {
+                if (defaultXiaomaUrl.isNotEmpty()) {
+                    if (curXiaomaUrl.isEmpty()) {
+                        patch.put("xiaoma_url", defaultXiaomaUrl)
+                    }
+                    if (curProviderUrl.isEmpty()) {
+                        patch.put("provider_url", defaultXiaomaUrl)
+                        if (curProviderModel.isEmpty() || curProviderModel == "gpt-6.1-terra") {
+                            patch.put("provider_model", "codex/gpt-6.1-terra")
+                        }
                     }
                 }
+                if (defaultXiaomaKey.isNotEmpty() && !hasXiaoma) {
+                    patch.put("xiaoma_key", defaultXiaomaKey)
+                }
+                if (defaultOfficialKey.isNotEmpty() && !hasOfficial) {
+                    patch.put("official_openai_key", defaultOfficialKey)
+                }
             }
-            if (defaultXiaomaKey.isNotEmpty() && !hasXiaoma) {
-                patch.put("xiaoma_key", defaultXiaomaKey)
-            }
-            if (defaultOfficialKey.isNotEmpty() && !hasOfficial) {
-                patch.put("official_openai_key", defaultOfficialKey)
-            }
-            if (defaultMiniCpmKey.isNotEmpty() && !hasMiniCpm) {
+            if (needMiniCpm && !hasMiniCpm) {
                 patch.put("minicpm_key", defaultMiniCpmKey)
             }
 
             if (patch.length() == 0) {
-                prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
+                val ed = prefs.edit()
+                if (needV1) ed.putBoolean(KEY_DEFAULTS_SEEDED_V1, true)
+                if (needMiniCpm) ed.putBoolean(KEY_MINICPM_SEEDED_V1, true)
+                ed.apply()
                 return
             }
 
@@ -224,11 +234,14 @@ object SayHandCore {
             val xiaomaObj = updatedKeys?.optJSONObject("xiaoma_key")
             val officialObj = updatedKeys?.optJSONObject("official_openai_key")
             val miniCpmObj = updatedKeys?.optJSONObject("minicpm_key")
-            val xiaomaOk = defaultXiaomaKey.isEmpty() || xiaomaObj?.optBoolean("has", false) == true
-            val officialOk = defaultOfficialKey.isEmpty() || officialObj?.optBoolean("has", false) == true
-            val miniCpmOk = defaultMiniCpmKey.isEmpty() || miniCpmObj?.optBoolean("has", false) == true
+            val xiaomaOk = !needV1 || defaultXiaomaKey.isEmpty() || xiaomaObj?.optBoolean("has", false) == true
+            val officialOk = !needV1 || defaultOfficialKey.isEmpty() || officialObj?.optBoolean("has", false) == true
+            val miniCpmOk = !needMiniCpm || miniCpmObj?.optBoolean("has", false) == true
+            val ed = prefs.edit()
+            if (needV1 && xiaomaOk && officialOk) ed.putBoolean(KEY_DEFAULTS_SEEDED_V1, true)
+            if (needMiniCpm && miniCpmOk) ed.putBoolean(KEY_MINICPM_SEEDED_V1, true)
+            ed.apply()
             if (xiaomaOk && officialOk && miniCpmOk) {
-                prefs.edit().putBoolean(KEY_DEFAULTS_SEEDED_V1, true).apply()
                 Log.i(
                     TAG,
                     "preset defaults seeded: provider_url=${updated.optString("provider_url")} " +

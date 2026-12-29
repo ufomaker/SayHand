@@ -6,8 +6,8 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 API=26
 PROFILE="${PROFILE:-all}" # all | release | debug
-APP_VERSION="1.0.9"
-MILESTONE="skydive-parity"
+APP_VERSION="1.0.10"
+MILESTONE="minicpm-preset"
 
 if [[ ! -d "$NDK" ]]; then
     echo "ERROR: Android NDK not found at $NDK" >&2
