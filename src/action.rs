@@ -1,7 +1,9 @@
 //! What the model may ask for, and how to read it while its arguments are still streaming in.
 use crate::annotate::{self, Look, Stay};
+use crate::frame::Settle;
 use crate::prompts::{Case, Prompts};
 use serde_json::{Map, Value, json};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaitFor {
@@ -89,7 +91,7 @@ pub enum Action {
     Erase { id: String, only: bool },
     Restyle { id: String, look: Look },
     /// Put a text back that is gone, because the user asks what it said.
-    ShowAgain { id: String },
+    ShowAgain { id: String, only: bool },
     Done,
 }
 
@@ -161,6 +163,10 @@ pub fn how_to_write(name: &str, tools: &Value) -> String {
 /// Longer waits are for `wait`, which looks at the screen meanwhile.
 const LONGEST_PAUSE: u64 = 60_000;
 
+pub fn beside(p: (i32, i32), (w, h): (u32, u32)) -> bool {
+    p.0 < 0 || p.1 < 0 || p.0 > w as i32 || p.1 > h as i32
+}
+
 impl Action {
     /// Build the action once every field it needs is complete; `note` may still be on its way.
     pub fn from_fields(name: &str, f: &Map<String, Value>) -> Option<Self> {
@@ -225,7 +231,7 @@ impl Action {
             "move_mark" => Self::MoveMark { id: s("id")?, x: n("x")?, y: n("y")? },
             "erase" => Self::Erase { id: s("id")?, only: f.get("only").and_then(Value::as_bool).unwrap_or(false) },
             "restyle" => Self::Restyle { id: s("id")?, look: look("plate")? },
-            "show_again" => Self::ShowAgain { id: s("id")? },
+            "show_again" => Self::ShowAgain { id: s("id")?, only: f.get("only").and_then(Value::as_bool).unwrap_or(false) },
             "done" => Self::Done,
             _ => return None,
         })
@@ -281,11 +287,7 @@ impl Action {
     /// The same, but at another place. Where something is dragged to stays.
     pub fn moved_to(self, p: (i32, i32)) -> Self {
         let was = self.point();
-        if let Self::Drag { to, .. } = self {
-            Self::Drag { x: p.0, y: p.1, to }
-        } else {
-            self.with_points(|q| if Some(q) == was { p } else { q })
-        }
+        if let Self::Drag { to, .. } = self { Self::Drag { x: p.0, y: p.1, to } } else { self.with_points(|q| if Some(q) == was { p } else { q }) }
     }
 
     /// Done with mouse or keyboard, or time that has to go by before the next step or the next picture.
@@ -302,6 +304,17 @@ impl Action {
             }
             _ => None,
         }
+    }
+
+    /// Every place on the screen it goes to.
+    pub fn places(&self) -> impl Iterator<Item = (i32, i32)> {
+        let to = if let Self::Drag { to, .. } = self { Some(*to) } else { None };
+        self.point().into_iter().chain(to)
+    }
+
+    /// The first place it goes to that is not on a picture of this size. The edge itself is still on it.
+    pub fn beside(&self, size: (u32, u32)) -> Option<(i32, i32)> {
+        self.places().find(|p| beside(*p, size))
     }
 
     /// The same step with its points put somewhere else.
@@ -366,7 +379,7 @@ impl Action {
             Self::SwitchDisplay { screen } => format!("切换到屏幕 {screen}"),
             Self::LookBack { .. } => "查看之前的画面".into(),
             Self::PastDays { .. } => "查看使用记录".into(),
-            Self::Remember => "记住偏好".into(),
+            Self::Remember => "修改自定义指令".into(),
             Self::LookCloser { part: None } => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
             Self::Watch { .. } => "留意一处的变化".into(),
@@ -426,7 +439,7 @@ impl Action {
             Self::MoveMark { id, x, y } => format!("move_mark({id:?}, {x}, {y})"),
             Self::Erase { id, .. } => format!("erase({id:?})"),
             Self::Restyle { id, .. } => format!("restyle({id:?})"),
-            Self::ShowAgain { id } => format!("show_again({id:?})"),
+            Self::ShowAgain { id, .. } => format!("show_again({id:?})"),
             Self::Done => "done".into(),
         }
     }
@@ -534,6 +547,13 @@ pub fn fields(s: &str) -> Fields {
     }
 }
 
+/// How long is waited for what a step opens or loads, in seconds, wherever a text says so.
+fn how_long(about: &str, short: bool) -> String {
+    let s = Settle::after_a_step(Duration::ZERO, short);
+    let seconds = |d: Duration| ((d.as_millis() as f64 / 100.0).round() / 10.0).to_string();
+    about.replace("{first}", &seconds(s.first)).replace("{most}", &seconds(s.max))
+}
+
 /// What each function is for is written in tools.toml. For marks and answers the points or the text come last, so drawing and writing can
 /// start while they arrive.
 pub fn tools(p: &Prompts, case: Case) -> Value {
@@ -562,9 +582,10 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         json!({"type": "function", "name": name, "description": p.tool(name), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    let steps: Vec<Value> = STEPS.iter().filter(|&&name| name != WATCH || case.film).map(|&name| {
+    let mut steps: Vec<Value> = STEPS.iter().filter(|&&name| name != WATCH || case.film).map(|&name| {
         let fields = match name {
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
+            // what is looked at before every press has to have a name
             "drag" if case.precise => json!({"target": {"type": ["string", "null"], "description": p.tool("grabbed")}, "x": int, "y": int, "to_x": int, "to_y": int}),
             "hold" if case.precise => json!({"keys": string, "target": {"type": ["string", "null"], "description": p.tool("grabbed")}}),
             "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
@@ -584,9 +605,13 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         props.extend(fields.as_object().expect("object").clone());
         let required: Vec<_> = props.keys().cloned().collect();
         // the function `wait` can wait for more than the step can
-        let about = p.tool(if name == "wait" { "act_wait" } else { name });
+        let about = if name == "wait" { how_long(p.tool("act_wait"), case.short_wait) } else { p.tool(name).into() };
         json!({"type": "object", "description": about, "properties": props, "required": required, "additionalProperties": false})
     }).collect();
+    if case.wipe_step {
+        // the marks go first, so it is offered first
+        steps.insert(0, json!({"type": "object", "description": p.tool("act_erase"), "properties": {"do": {"type": "string", "enum": ["erase"]}, "id": mark}, "required": ["do", "id"], "additionalProperties": false}));
+    }
     let mut act = f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}));
     if case.film {
         act["description"] = json!(format!("{}{}", p.tool(ACT), p.tool("act_film")));
@@ -616,6 +641,9 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         f("erase", json!({"id": mark})),
         f("wait", json!({"for": {"type": "string", "enum": ["user", "step", "screen"]}})),
     ]);
+    if case.wipe_step {
+        all.retain(|f| f["name"] != "erase");
+    }
     if case.screens {
         all.push(f("switch_display", json!({"screen": int})));
     }
@@ -685,7 +713,8 @@ pub fn quick_tools(p: &Prompts, marks: bool, past: bool) -> Value {
             "only": {"type": "boolean", "description": p.tool("quick_erase_only")}})));
     }
     if past {
-        all.push(f("show_again", json!({"id": {"type": "string", "description": p.tool("quick_show_again_id")}})));
+        all.push(f("show_again", json!({"id": {"type": "string", "description": p.tool("quick_show_again_id")},
+            "only": {"type": "boolean", "description": p.tool("quick_show_again_only")}})));
     }
     all.push(f("wait", json!({"for": {"type": "string", "enum": ["user"]}})));
     json!(all)
@@ -756,6 +785,18 @@ mod tests {
         assert_eq!((of("remember"), of("past_days")), (0, 2));
         assert_eq!(wish_tools(p)[0]["parameters"]["required"], json!(["remove", "add"]));
         assert!(["remember", "past_days", "change"].iter().all(|n| !p.tool(n).is_empty()));
+    }
+
+    #[test]
+    fn the_model_is_told_how_long_is_waited() {
+        use crate::prompts::Prompts;
+        let text = "{first} 秒，最多 {most} 秒";
+        assert_eq!((how_long(text, false), how_long(text, true)), ("1.5 秒，最多 2.5 秒".into(), "0.8 秒，最多 1 秒".into()));
+        assert_eq!(how_long("大约 1.5 秒", true), "大约 1.5 秒", "whoever has written it anew keeps the own words");
+        for short in [false, true] {
+            let all = tools(&Prompts::default(), Case { short_wait: short, ..Case::default() }).to_string();
+            assert!(!all.contains("{first}") && !all.contains("{most}") && all.contains(if short { "大约 0.8 秒" } else { "大约 1.5 秒" }));
+        }
     }
 
     #[test]
@@ -839,6 +880,8 @@ mod tests {
         assert!(e.is_mark() && e.private() && a.private(), "text on the screen stays out of the log file");
         assert_eq!(f("erase", r#"{"id":"all"}"#), Action::Erase { id: "all".into(), only: false });
         assert_eq!(f("erase", r#"{"id":"all","only":true}"#).label(), "清除全部标注");
+        assert_eq!(f("show_again", r#"{"id":"r3","only":true}"#), Action::ShowAgain { id: "r3".into(), only: true });
+        assert_eq!(f("show_again", r#"{"id":"r3"}"#), Action::ShowAgain { id: "r3".into(), only: false }, "whoever does not say so is not believed to have read it all");
         assert!(f("restyle", r#"{"id":"all","size":"large","color":"red","plate":"auto"}"#).is_mark());
         let m = f("move_mark", r#"{"id":"r1","x":5,"y":6}"#);
         assert!(m.is_mark() && m.point().is_none() && m.describe() == "move_mark(\"r1\", 5, 6)", "not a step of the mouse");
@@ -857,6 +900,11 @@ mod tests {
         for n in ["reply", "draw", "label", "edit_text", "move_mark", "erase", "restyle"] {
             assert!(names(false).contains(&n.into()), "{n}");
         }
+        // where wiping is a step, it is no function of its own, and it comes first
+        let wiping = tools(p, Case { wipe_step: true, ..case(false) });
+        assert!(wiping.as_array().unwrap().iter().all(|t| t["name"] != "erase") && wiping.as_array().unwrap().len() == names(false).len() - 1);
+        let first = &wiping[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][0];
+        assert_eq!((&first["properties"]["do"]["enum"][0], &first["required"]), (&json!("erase"), &json!(["do", "id"])));
         let quick = |m, r| quick_tools(p, m, r).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(quick(false, false), ["open_app", "wait"], "nothing to wipe and nothing to repeat");
         assert_eq!(quick(true, true), ["open_app", "erase", "show_again", "wait"]);
@@ -892,6 +940,11 @@ mod tests {
         assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "x", "y"]) && needs(false, i) == json!(["do", "target", "x", "y"])));
         assert_eq!(needs(true, 3), json!(["do", "x", "y"]));
         described(&tools(d, Case { parts: true, twice: true, ..case(true) }));
+        // what is looked at before every press needs a name, also where something is dragged from; otherwise nobody is asked for it
+        let precise = |on, i: usize| tools(d, Case { parts: true, precise: on, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
+        assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
+        assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
+        described(&tools(d, Case { parts: true, precise: true, ..case(true) }));
         let p = d;
         assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));
         // the part that takes longest comes last

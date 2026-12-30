@@ -37,10 +37,20 @@ impl Key {
         Ok(Self(s.into()))
     }
 
+    /// For a service that wants none, as on a computer at home. Some still want to be sent something.
+    pub fn none() -> Self {
+        Self("no-key".into())
+    }
+
     pub fn bearer(&self) -> HeaderValue {
         let mut v = HeaderValue::from_str(&format!("Bearer {}", self.0)).expect("key has invalid characters");
         v.set_sensitive(true);
         v
+    }
+
+    /// Enough of it for the user to know which one it is, and of no use to anybody else.
+    pub fn tail(&self) -> &str {
+        if self.0.len() < 12 { "" } else { &self.0[self.0.len() - 4..] }
     }
 
     /// Strip the key, and anything that looks like one, from text that came back from outside.
@@ -60,6 +70,10 @@ pub struct Safe(PathBuf);
 
 impl Safe {
     pub fn usual() -> Option<Self> {
+        if cfg!(test) {
+            // what is really there belongs to whoever runs the tests
+            return Some(Self(std::env::temp_dir().join(format!("sayhand-test-user-{}", std::process::id()))));
+        }
         #[cfg(target_os = "android")]
         {
             let dir = crate::android::self_check::files_dir();
@@ -72,11 +86,6 @@ impl Safe {
         }
     }
 
-    #[cfg(test)]
-    pub fn new_for_test(dir: PathBuf) -> Self {
-        Self(dir)
-    }
-
     /// Other things that belong to the user and not to one version of the program are here as well.
     pub fn folder(&self) -> &Path {
         &self.0
@@ -86,16 +95,35 @@ impl Safe {
         self.0.join(format!("{name}.dat"))
     }
 
-    /// Empty: the user does not want this key any more, wherever else it is.
-    pub fn get(&self, name: &str) -> Option<String> {
+    fn read(&self, name: &str) -> Option<String> {
         let sealed = std::fs::read(self.file(name)).ok()?;
         String::from_utf8(crate::wincrypt::unseal(&sealed).ok()?).ok()
     }
 
+    /// Empty: the user does not want this key any more, wherever else it is.
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.read(name).map(|s| s.split('\n').next().unwrap_or_default().into())
+    }
+
+    /// The only place this key may be sent to, if that was written down when it was entered.
+    pub fn only_for(&self, name: &str) -> Option<String> {
+        self.read(name)?.split_once('\n').map(|(_, place)| place.into())
+    }
+
     pub fn put(&self, name: &str, key: &str) -> Result<()> {
+        self.write(name, key.trim())
+    }
+
+    /// A key that belongs to one place, see `services::place`. The address stands in the settings, which anybody can change; this cannot be
+    /// changed without entering the key again.
+    pub fn put_for(&self, name: &str, key: &str, place: &str) -> Result<()> {
+        self.write(name, &format!("{}\n{place}", key.trim()))
+    }
+
+    fn write(&self, name: &str, text: &str) -> Result<()> {
         std::fs::create_dir_all(&self.0)?;
         let part = self.file(name).with_extension("part");
-        std::fs::write(&part, crate::wincrypt::seal(key.trim().as_bytes())?)?;
+        std::fs::write(&part, crate::wincrypt::seal(text.as_bytes())?)?;
         std::fs::rename(&part, self.file(name)).with_context(|| format!("无法写入 {}", self.file(name).display()))
     }
 
@@ -137,6 +165,7 @@ mod tests {
     #[test]
     fn whatever_else_was_on_the_clipboard_is_no_key() {
         assert!(Key::from("K", " abc-123\r\n").is_ok_and(|k| k.0 == "abc-123"));
+        assert_eq!(["sk-0123456789", "sk-01234567"].map(|k| Key::fake(k).tail().to_string()), ["6789", ""], "never most of it");
         for s in ["", " ", "粘贴 key", "a b", "a\nb"] {
             let e = Key::from("K", s).err().unwrap().to_string();
             assert!(e.contains('K') && (s.trim().is_empty() || !e.contains(s)), "{e}");
@@ -166,6 +195,9 @@ mod tests {
         assert!(!std::fs::read(safe.file("K")).unwrap().windows(7).any(|w| w == b"entered"));
         safe.put("K", "").unwrap();
         assert_eq!(safe.get("K").as_deref(), Some(""), "cut, which is more than never entered");
+        assert_eq!(safe.only_for("K"), None);
+        safe.put_for("K", " sk-entered-here ", "https://a.example").unwrap();
+        assert_eq!((safe.get("K").as_deref(), safe.only_for("K").as_deref()), (Some("sk-entered-here"), Some("https://a.example")));
         std::fs::remove_dir_all(&safe.0).unwrap();
     }
 

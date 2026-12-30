@@ -46,3 +46,10 @@ pub fn list() -> Vec<Display> {
         primary: true,
     }]
 }
+
+pub fn front(displays: &[Display]) -> crate::displays::Front {
+    let on = (!displays.is_empty()).then_some(0);
+    let fg = crate::android::input::foreground_id();
+    let ours = crate::android::input::is_own_app_foreground();
+    crate::displays::Front { window: fg, on, ours, mouse: on }
+}

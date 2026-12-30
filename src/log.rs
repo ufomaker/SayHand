@@ -18,6 +18,47 @@ const PART: u64 = 16 << 20;
 /// How often a long run looks for old files again.
 const TIDY: Duration = Duration::from_secs(6 * 3600);
 
+/// Beside the logs: where the program has crashed.
+const CRASHES: &str = "crashes.jsonl";
+/// More than this about crashes helps nobody.
+const CRASHES_MOST: u64 = 1 << 20;
+static CRASHES_IN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// From now on every crash of any thread is written into this folder, and on the disk, before anything else happens. Nobody sees what a
+/// program without a terminal prints. What happens otherwise stays as it is.
+fn keep_crashes(dir: &Path) {
+    let Ok(mut to) = CRASHES_IN.lock() else { return };
+    let first = to.replace(dir.join(CRASHES)).is_none();
+    drop(to);
+    if !first {
+        return;
+    }
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let text = p.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.payload().downcast_ref::<String>().map(|s| no_contents(s)));
+        crashed(&text.unwrap_or_default(), p.location().map(|l| l.to_string()));
+        before(p);
+    }));
+}
+
+fn crashed(what: &str, place: Option<String>) {
+    let thread = std::thread::current();
+    let v = json!({"at": chrono::Local::now().format("%FT%T%.3f").to_string(), "version": env!("CARGO_PKG_VERSION"), "thread": thread.name(), "place": place, "what": what});
+    let Some(path) = CRASHES_IN.try_lock().ok().and_then(|p| p.clone()) else { return };
+    let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > CRASHES_MOST);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!full).truncate(full).open(&path) {
+        let _ = f.write_all(format!("{v}\n").as_bytes()).and_then(|()| f.sync_all());
+    }
+}
+
+/// What a crash says was put together while running, so it may quote what the user has said or what is on the screen: only the part that
+/// is the same every time stays, or numbers.
+fn no_contents(s: &str) -> String {
+    let only_numbers = ["index out of bounds", "range ", "slice index "].iter().any(|p| s.starts_with(p));
+    let end = [": ", "; it is inside", " of `", "\n", "\"", "“"].iter().filter(|p| !(only_numbers && **p == ": ")).filter_map(|p| s.find(p)).min().unwrap_or(s.len());
+    s[..end].chars().filter(char::is_ascii).take(200).collect()
+}
+
 struct Out {
     file: File,
     dir: PathBuf,
@@ -91,6 +132,7 @@ impl Log {
     /// As the settings say.
     pub fn start(cfg: &config::Log) -> Result<Self> {
         let log = Self { thoughts: cfg.thoughts, ..Self::open(Path::new(&cfg.dir), cfg.text)? };
+        keep_crashes(Path::new(&cfg.dir));
         let mut o = log.out.lock().unwrap();
         (o.keep_days, o.max_total) = (cfg.keep_days, cfg.max_total_mb << 20);
         if o.max_total > 0 {
@@ -214,6 +256,36 @@ mod tests {
         let mut n: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         n.sort();
         n
+    }
+
+    #[test]
+    fn a_crash_is_on_record() {
+        let d = folder("crash");
+        keep_crashes(&d);
+        let spoken = "打开记事本";
+        let crash = |name: &str, f: fn(&str)| {
+            let _ = std::thread::Builder::new().name(name.into()).spawn(move || f(spoken)).unwrap().join();
+        };
+        crash("on purpose", |_| panic!("said here"));
+        crash("in the middle of a letter", |s| println!("{}", &s[1..]));
+        crash("an error", |s| Err::<(), _>(s.to_string()).expect("no answer"));
+        crash("put together", |s| panic!("cannot do “{s}”"));
+        crash("numbers", |s| println!("{}", s.as_bytes()[s.len() + 85]));
+        let all = std::fs::read_to_string(d.join(CRASHES)).unwrap();
+        // other tests may crash on purpose at the same time
+        let of = |name: &str| all.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|v| v["thread"] == name).unwrap_or_else(|| panic!("{name}: {all}"));
+        let first = of("on purpose");
+        assert_eq!((&first["what"], &first["version"]), (&json!("said here"), &json!(env!("CARGO_PKG_VERSION"))));
+        assert!(first["place"].as_str().unwrap().contains("log.rs:") && first["at"].is_string(), "{first}");
+        assert_eq!(of("an error")["what"], "no answer");
+        assert_eq!(of("put together")["what"], "cannot do ");
+        assert!(of("in the middle of a letter")["what"].as_str().unwrap().contains("char boundary"), "{all}");
+        assert_eq!(of("numbers")["what"], "index out of bounds: the len is 15 but the index is 100");
+        assert!(!all.contains("打") && !all.contains("记事本"), "nothing of what was said: {all}");
+        // it does not grow for ever
+        std::fs::write(d.join(CRASHES), vec![b'x'; CRASHES_MOST as usize + 1]).unwrap();
+        crash("after many", |_| panic!("once more"));
+        assert!(std::fs::metadata(d.join(CRASHES)).unwrap().len() < 10_000);
     }
 
     #[test]

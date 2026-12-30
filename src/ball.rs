@@ -4,31 +4,20 @@
 //! only while no work can go on, and there is no hook, the ball takes the clicks itself.
 //! All sizes are in units: pixels at 100 % scaling.
 use crate::annotate::{Draw, Measure, Rgb};
-#[cfg(windows)]
 use crate::annotate_window::{D2, Dib};
-#[cfg(not(windows))]
-use crate::annotate_window::D2;
 use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
-use crate::quota::BallQuota;
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
 use anyhow::{Context, Result};
-#[cfg(windows)]
 use std::cell::Cell;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
-#[cfg(windows)]
 use windows::Win32::Foundation::*;
-#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::DwmFlush;
-#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
-#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
-#[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
 /// Height of the white strip, and how far below the edge it is.
@@ -60,8 +49,6 @@ const LONG: f32 = 392.0;
 const SIDE: f32 = 45.0;
 const ROWS: u32 = 5;
 const FONT: f32 = 14.0;
-const QUOTA_FONT: f32 = 12.0;
-const QUOTA_ACTIVE_FONT: f32 = 10.5;
 /// Free space for the shadow.
 const SHADOW: f32 = 44.0;
 /// More of a text than this is not shown.
@@ -72,13 +59,11 @@ const SOFT: Rgb = Rgb(241, 242, 244);
 const DARK: Rgb = Rgb(44, 48, 58);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const SUB: Rgb = Rgb(100, 103, 113);
-const WARN: Rgb = Rgb(179, 38, 30);
 const SHADE: Rgb = Rgb(24, 28, 38);
 const SLATE: Rgb = Rgb(74, 79, 91);
 
-/// How long a few words stay, the mark that something is done, and how to begin.
+/// How long a few words stay, and how to begin.
 const NOTE_STAYS: Duration = Duration::from_secs(5);
-const DONE_STAYS: Duration = Duration::from_millis(1100);
 const TROUBLE_STAYS: Duration = Duration::from_secs(12);
 const HINT_STAYS: Duration = Duration::from_millis(3600);
 /// The button shows that it was pressed, then it says that it is over.
@@ -124,7 +109,6 @@ pub enum Wish {
 enum Right {
     Nothing,
     Stop,
-    Check,
     Answer,
     Mend(String),
 }
@@ -148,27 +132,20 @@ struct Look {
     /// There is a button that opens the microphone.
     mic: bool,
     typing: Option<Room>,
-    /// Compact remaining balance / budget estimate shown cleanly on the pill.
-    quota: Option<BallQuota>,
 }
 
 impl Look {
     fn ball(pose: Pose) -> Self {
-        Self { text: String::new(), note: String::new(), right: Right::Nothing, pose, mic: false, typing: None, quota: None }
+        Self { text: String::new(), note: String::new(), right: Right::Nothing, pose, mic: false, typing: None }
     }
 
     fn words(text: &str, right: Right, pose: Pose) -> Self {
         Self { text: text.into(), right, ..Self::ball(pose) }
     }
 
-    /// Nothing active is being said or typed (ignoring passive quota readout).
-    fn quiet(&self) -> bool {
-        self.text.is_empty() && self.note.is_empty() && self.typing.is_none()
-    }
-
     /// The ball stands alone, without anything white behind it.
     fn bare(&self) -> bool {
-        self.quiet() && self.quota.is_none()
+        self.text.is_empty() && self.note.is_empty() && self.typing.is_none()
     }
 }
 
@@ -177,13 +154,9 @@ struct State {
     face: Face,
     engine: Engine,
     note: Option<(String, Instant)>,
-    done: Option<Instant>,
     hint: Option<(String, Instant)>,
     trouble: Option<(Trouble, Instant)>,
     typing: Option<Room>,
-    quota: Option<BallQuota>,
-    /// What the last task was called.
-    last: String,
     /// When the user stopped it, and what was to be seen then.
     stopped: Option<(Instant, Look)>,
     /// The user does not want to see it as long as nothing goes on.
@@ -207,12 +180,8 @@ impl State {
         if let Some((text, _)) = self.note.as_ref().filter(|n| look.note.is_empty() && fresh(n.1, NOTE_STAYS)) {
             look.note = text.clone();
         }
-        // Attach passive quota readout only when there is no typing box or modal note competing for space.
-        if look.typing.is_none() && look.note.is_empty() {
-            look.quota = self.quota.clone();
-        }
-        // whoever is listened to can see it, always (idle quota alone never forces a hidden ball open)
-        (!self.hidden || !look.quiet() || f.mic).then_some(look)
+        // whoever is listened to can see it, always
+        (!self.hidden || !look.bare() || f.mic).then_some(look)
     }
 
     fn at_work(&self, now: Instant) -> Look {
@@ -227,12 +196,8 @@ impl State {
             return Look::words(t("语音未连接", "Voice is offline"), Right::Mend(t("连接", "Connect").into()), Pose::Off);
         }
         if let Some(b) = f.bar.as_ref().filter(|b| b.stop || !f.live) {
-            let pose = if f.hears { Pose::Hear } else if f.paused { Pose::Off } else if b.moves { Pose::Think } else { Pose::Rest };
-            let look = Look::words(short(&b.text), if b.stop || f.mic { Right::Stop } else { Right::Nothing }, pose);
-            return Look { note: if f.paused && f.named { t("刚才被你打断了，先别动键盘鼠标。", "You interrupted this. Leave the mouse and keyboard for a moment.").into() } else { String::new() }, ..look };
-        }
-        if self.done.is_some_and(|d| now.saturating_duration_since(d) < DONE_STAYS) {
-            return Look::words(if self.last.is_empty() { t("已完成", "Done") } else { &self.last }, Right::Check, Pose::Rest);
+            let pose = if f.hears { Pose::Hear } else if b.moves { Pose::Think } else { Pose::Rest };
+            return Look::words(short(&b.text), if b.stop || f.mic { Right::Stop } else { Right::Nothing }, pose);
         }
         if let Some((text, _)) = self.hint.as_ref().filter(|h| now.saturating_duration_since(h.1) < HINT_STAYS) {
             return Look::words(text, Right::Nothing, Pose::Rest);
@@ -250,17 +215,12 @@ impl State {
     fn next(&self, now: Instant) -> Option<Duration> {
         let left = |since: Option<Instant>, stays: Duration| since.and_then(|s| (s + stays).checked_duration_since(now));
         let stopped = self.stopped.as_ref().map(|s| s.0);
-        [left(stopped, PRESSED_FOR), left(stopped, STOPPED_STAYS), left(self.note.as_ref().map(|n| n.1), NOTE_STAYS), left(self.done, DONE_STAYS), left(self.trouble.map(|x| x.1), TROUBLE_STAYS), left(self.hint.as_ref().map(|h| h.1), HINT_STAYS)].into_iter().flatten().min()
+        [left(stopped, PRESSED_FOR), left(stopped, STOPPED_STAYS), left(self.note.as_ref().map(|n| n.1), NOTE_STAYS), left(self.trouble.map(|x| x.1), TROUBLE_STAYS), left(self.hint.as_ref().map(|h| h.1), HINT_STAYS)].into_iter().flatten().min()
     }
 
     fn told(&mut self, f: Front) {
         match f {
             Front::Face(face) => {
-                if let Some(b) = face.bar.as_ref().filter(|b| b.stop && face.named) {
-                    self.last = b.text.clone();
-                } else if face.bar.as_ref().is_some_and(|b| b.stop) && self.face.bar.is_none() {
-                    self.last.clear();
-                }
                 let (old, now) = (&self.face, Instant::now());
                 if face.mic && !old.mic || face.bar.is_some() && old.bar.is_none() || face.question.is_some() {
                     // it goes on already
@@ -276,7 +236,6 @@ impl State {
                 self.face = face;
             }
             Front::Trouble(x) => self.trouble = x.map(|x| (x, Instant::now())),
-            Front::Done => self.done = Some(Instant::now()),
             Front::Note(text) => self.note = Some((text, Instant::now())),
         }
     }
@@ -333,10 +292,6 @@ struct Layout {
     note: String,
     /// Left, top, width, height.
     note_at: [f32; 4],
-    /// Optional compact quota readout (idle beside ball, or subtle second line under status).
-    quota: Option<BallQuota>,
-    quota_at: [f32; 4],
-    quota_font: f32,
     /// The button that opens the microphone, if there is one; and the middle of the little cross, whether or not that is to be seen.
     mic: Option<[f32; 4]>,
     cross: (f32, f32),
@@ -349,24 +304,9 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     if let Some(r) = &l.typing {
         let (w, h) = (if r.long { LONG } else { SHORT }, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
         let mic = l.mic.then_some([w - 7.0 - MIC, h - 7.0 - MIC, MIC, MIC]);
-        return Layout {
-            w,
-            h,
-            top: TOP,
-            text: String::new(),
-            text_w: 0.0,
-            note: String::new(),
-            note_at: [0.0; 4],
-            quota: None,
-            quota_at: [0.0; 4],
-            quota_font: QUOTA_FONT,
-            mic,
-            cross: (w + CROSS_AT.0, CROSS_AT.1),
-            buttons: vec![],
-        };
+        return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: String::new(), note_at: [0.0; 4], mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
     }
     let wide = |s: &str| m.text(s, FONT * k, 1e4).0 / k;
-    let qwide = |s: &str, f: f32| m.text(s, f * k, 1e4);
     let (mut text, mut note) = (l.text.clone(), l.note.clone());
     // what the user has to agree to is never cut off
     if l.right == Right::Answer && wide(&text) > WIDE {
@@ -382,14 +322,13 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     let end = WORDS + text_w;
     let (yes, no) = (t("确认", "Yes"), t("取消", "No"));
     let mut buttons = vec![];
-    let right_pad = match &l.right {
-        _ if text.is_empty() => 18.0,
-        Right::Nothing => 18.0,
-        Right::Stop | Right::Check => 50.0,
-        Right::Answer => 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
-        Right::Mend(b) => 14.0 + wide(b) + 26.0 + 6.0,
+    let mut w = match &l.right {
+        _ if text.is_empty() => HIGH,
+        Right::Nothing => end + 18.0,
+        Right::Stop => end + 50.0,
+        Right::Answer => end + 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
+        Right::Mend(b) => end + 14.0 + wide(b) + 26.0 + 6.0,
     };
-    let mut w = if text.is_empty() { HIGH } else { end + right_pad };
     let (mut h, mut note_at) = (HIGH, [0.0; 4]);
     if !note.is_empty() {
         let (nw, nh) = m.text(&note, FONT * k, NOTE_WIDE * k);
@@ -398,51 +337,20 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
         h = (y + nh + 11.0).max(HIGH);
         note_at = [WORDS, y, nw + 1.0, nh];
     }
-    let mut quota = None;
-    let mut quota_at = [0.0; 4];
-    let mut quota_font = QUOTA_FONT;
-    if note.is_empty()
-        && let Some(q) = &l.quota
-    {
-        if text.is_empty() {
-            quota_font = QUOTA_FONT;
-            let (qw, qh) = qwide(&q.text, quota_font);
-            let (qw, qh) = (qw / k, qh / k);
-            w = w.max(WORDS + qw + 18.0);
-            quota_at = [WORDS, (HIGH - qh) / 2.0, qw + 2.0, qh];
-            quota = Some(q.clone());
-        } else {
-            quota_font = QUOTA_ACTIVE_FONT;
-            let (qw, qh) = qwide(&q.text, quota_font);
-            let (qw, qh) = (qw / k, qh / k);
-            let row_pad = match &l.right {
-                Right::Nothing => 18.0,
-                Right::Stop | Right::Check => 50.0,
-                Right::Answer => 14.0 + 54.0 + 6.0 + 54.0 + 6.0,
-                Right::Mend(b) => 14.0 + wide(b) + 26.0 + 6.0,
-            };
-            w = w.max(WORDS + qw + row_pad);
-            h = HIGH.max(26.0 + qh + 7.5);
-            quota_at = [WORDS, 26.0, qw + 2.0, qh];
-            quota = Some(q.clone());
-        }
-    }
     match &l.right {
-        Right::Stop => buttons.push((Press::Stop, [w - HIGH, 0.0, HIGH, h], String::new())),
+        Right::Stop => buttons.push((Press::Stop, [w - HIGH, 0.0, HIGH, HIGH], String::new())),
         Right::Answer => {
-            let by = ((h - 32.0) / 2.0).round();
-            buttons.push((Press::Yes, [w - 60.0, by, 54.0, 32.0], yes.into()));
-            buttons.push((Press::No, [w - 120.0, by, 54.0, 32.0], no.into()));
+            buttons.push((Press::Yes, [w - 60.0, 6.0, 54.0, 32.0], yes.into()));
+            buttons.push((Press::No, [w - 120.0, 6.0, 54.0, 32.0], no.into()));
         }
         Right::Mend(b) => {
             let bw = wide(b) + 26.0;
-            let by = ((h - 32.0) / 2.0).round();
-            buttons.push((Press::Mend, [w - bw - 6.0, by, bw, 32.0], b.clone()));
+            buttons.push((Press::Mend, [w - bw - 6.0, 6.0, bw, 32.0], b.clone()));
         }
-        Right::Nothing | Right::Check => {}
+        Right::Nothing => {}
     }
     let cross = (w + if l.bare() { CROSS_ALONE } else { CROSS_AT.0 }, CROSS_AT.1);
-    Layout { w, h, top: TOP, text, text_w, note, note_at, quota, quota_at, quota_font, mic: None, cross, buttons }
+    Layout { w, h, top: TOP, text, text_w, note, note_at, mic: None, cross, buttons }
 }
 
 impl Layout {
@@ -713,29 +621,23 @@ impl Pictures {
 
 /// Words as a picture. Drawn on white, where they will stand, or on the color of the button.
 fn words(d2: &mut D2, text: &str, w: f32, h: f32, color: Rgb, k: f32, center: bool, on: Rgb) -> Result<Picture> {
-    words_sized(d2, text, w, h, FONT, color, k, center, on)
-}
-
-fn words_sized(d2: &mut D2, text: &str, w: f32, h: f32, font: f32, color: Rgb, k: f32, center: bool, on: Rgb) -> Result<Picture> {
     let area = [0.0, 0.0, (w * k).ceil().max(1.0), (h * k).ceil().max(1.0)];
-    let l = d2.layer(&[Draw::Text { area, text: text.into(), font: font * k, pad: (0.0, 0.0), center, color, plate: Some(on), alpha: 1.0 }], area)?;
+    let l = d2.layer(&[Draw::Text { area, text: text.into(), font: FONT * k, pad: (0.0, 0.0), center, color, plate: Some(on), alpha: 1.0 }], area)?;
     Ok(Picture { w: l.w as usize, h: l.h as usize, px: l.px })
 }
 
 // ---- windows ----
 
-#[cfg(windows)]
 thread_local! {
     /// Where the user has pressed, while the ball takes clicks itself, and whether with the right button.
     static PRESSED: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
 }
 
-#[cfg(windows)]
 extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_LBUTTONDOWN | WM_RBUTTONUP => {
-            let mut p = POINT::default();
-            if unsafe { GetCursorPos(&mut p) }.is_ok() {
+            let mut p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+            if unsafe { ClientToScreen(h, &mut p) }.as_bool() {
                 PRESSED.set(Some((p.x, p.y, m == WM_RBUTTONUP)));
             }
             LRESULT(0)
@@ -746,7 +648,6 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// A window that shows a picture of ours, and nothing where that is clear.
-#[cfg(windows)]
 struct Glass {
     hwnd: HWND,
     dib: Option<Dib>,
@@ -754,40 +655,6 @@ struct Glass {
     takes: bool,
 }
 
-#[cfg(target_os = "macos")]
-struct Glass(crate::macos::ball::Glass, bool, bool);
-
-#[cfg(target_os = "macos")]
-impl Glass {
-    fn new(name: &str) -> Result<Self> {
-        Ok(Self(crate::macos::ball::Glass::new(name)?, false, false))
-    }
-
-    fn take_clicks(&mut self, yes: bool) {
-        self.1 = yes;
-        self.0.take_clicks(yes);
-    }
-
-    fn take_pressed(&self) -> Option<(i32, i32, bool)> {
-        self.0.take_pressed()
-    }
-
-    fn show(&mut self, p: &Picture, at: (i32, i32), alpha: f32) -> Result<()> {
-        self.2 = true;
-        self.0.show(&p.px, p.w, p.h, at, alpha)
-    }
-
-    fn shift(&self, at: (i32, i32)) {
-        self.0.shift(at);
-    }
-
-    fn hide(&mut self) {
-        self.2 = false;
-        self.0.hide();
-    }
-}
-
-#[cfg(windows)]
 impl Glass {
     fn new(class: PCWSTR) -> Result<Self> {
         unsafe {
@@ -843,29 +710,9 @@ impl Glass {
     }
 }
 
-#[cfg(windows)]
 impl Drop for Glass {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
-    }
-}
-
-impl Glass {
-    #[cfg(windows)]
-    fn is_shown(&self) -> bool {
-        self.shown
-    }
-    #[cfg(target_os = "macos")]
-    fn is_shown(&self) -> bool {
-        self.2
-    }
-    #[cfg(windows)]
-    fn is_taking(&self) -> bool {
-        self.takes
-    }
-    #[cfg(target_os = "macos")]
-    fn is_taking(&self) -> bool {
-        self.1
     }
 }
 
@@ -894,11 +741,7 @@ impl Flight {
     fn new(size: f32, rest: Duration) -> Result<Self> {
         let now = Instant::now();
         // the window with our marks goes right under the one of this class
-        #[cfg(windows)]
-        let glass = Glass::new(w!("sayhand pointer"))?;
-        #[cfg(target_os = "macos")]
-        let glass = Glass::new("sayhand pointer")?;
-        Ok(Self { glass, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, size, plain: None })
+        Ok(Self { glass: Glass::new(w!("sayhand pointer"))?, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, size, plain: None })
     }
 
     /// It is not in the ball.
@@ -969,7 +812,7 @@ impl Flight {
         let whole = (side * (FRAME / self.size).max(1.0) + 2.0 * more).ceil() as usize + 2;
         let corner = ((at.0 - tip * grown - more).floor(), (at.1 - tip * grown - more).floor());
         let place = (corner.0 as i32, corner.1 as i32);
-        if tap.is_none() && t == 0.0 && self.plain == Some(k) && self.glass.is_shown() {
+        if tap.is_none() && t == 0.0 && self.plain == Some(k) && self.glass.shown {
             self.glass.shift(place);
             return false;
         }
@@ -1007,8 +850,6 @@ enum Cmd {
     Room(Room),
     Typed(Option<String>),
     Hide(bool),
-    /// Compact quota readout shown on the pill.
-    Quota(Option<BallQuota>),
     /// It comes from here on the desktop, so large: middle and side of its picture.
     From((f32, f32), f32),
     Quit,
@@ -1078,11 +919,6 @@ impl Ball {
         let _ = self.0.send(Cmd::Hide(yes));
     }
 
-    /// Update the compact quota/budget readout displayed on the floating ball.
-    pub fn quota(&self, q: Option<BallQuota>) {
-        let _ = self.0.send(Cmd::Quota(q));
-    }
-
     /// Fly to the place at the top from a window that shows it large: middle and side of the picture there, in pixels.
     pub fn from(&self, mid: (f32, f32), side: f32) {
         let _ = self.0.send(Cmd::From(mid, side));
@@ -1140,27 +976,19 @@ struct Stage {
 impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
-        #[cfg(target_os = "macos")]
-        let inset = crate::macos::ui_bridge::display_top_inset((x0 + x1) / 2, y0 + 10);
-        #[cfg(not(target_os = "macos"))]
-        let inset = 0;
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, quota: None, last: String::new(), stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
-        #[cfg(windows)]
-        let glass = Glass::new(w!("sayhand ball"))?;
-        #[cfg(target_os = "macos")]
-        let glass = Glass::new("sayhand ball")?;
         Ok(Self {
             own,
             wish,
             buttons,
             d2,
-            glass,
+            glass: Glass::new(w!("sayhand ball"))?,
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
             state,
-            screen: [x0, y0 + inset, x1 - x0, (y1 - y0 - inset).max(1)],
+            screen: [x0, y0, x1 - x0, y1 - y0],
             k,
             pictures: Pictures::new(k, FLYING)?,
             look: None,
@@ -1188,18 +1016,11 @@ impl Stage {
     }
 
     fn serve(mut self, rx: Receiver<Cmd>) {
-        let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
             let now = Instant::now();
             let (quick, lively) = (self.hurries(now), self.moves(now));
             // the last picture of a movement is drawn at once; breathing needs fewer pictures; without anything that moves it only looks now and then whether the mouse is on it
-            let wait = if quick || (!self.rests && !lively) {
-                Duration::ZERO
-            } else if lively {
-                Duration::from_millis(33).saturating_sub(last_draw.elapsed())
-            } else {
-                self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.is_taking() { 60 } else if self.glass.is_shown() { 80 } else { 250 }))
-            };
+            let wait = if quick || !self.rests { Duration::ZERO } else if lively { Duration::from_millis(33) } else { self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.takes { 60 } else if self.glass.shown { 80 } else { 250 })) };
             let mut next = match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1212,42 +1033,26 @@ impl Stage {
                 self.on(c);
                 next = rx.try_recv().ok();
             }
-            #[cfg(windows)]
-            {
-                let mut m = MSG::default();
-                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
-                    unsafe { DispatchMessageW(&m) };
-                }
-                if let Some((x, y, right)) = PRESSED.take()
-                    && let Some(p) = self.buttons.at(x, y)
-                {
-                    self.on(Cmd::Pressed(if right { Press::Menu } else { p }));
+            let mut m = MSG::default();
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+            if let Some((x, y, right)) = PRESSED.take() {
+                match self.buttons.at(x, y) {
+                    Some(p) => self.on(Cmd::Pressed(if right { Press::Menu } else { p })),
+                    // only its shadow is there
+                    None if !right => self.stop_typing(),
+                    None => {}
                 }
             }
-            #[cfg(target_os = "macos")]
-            if let Some((x, y, right)) = self.glass.take_pressed()
-                && let Some(p) = self.buttons.at(x, y)
-            {
-                self.on(Cmd::Pressed(if right { Press::Menu } else { p }));
-            }
-            let prev_look = self.look.clone();
             self.settle();
             self.hover();
-            let now = Instant::now();
-            let (quick_now, lively_now) = (self.hurries(now), self.moves(now));
-            let changed = self.look != prev_look || self.rests;
-            if quick_now || !lively_now || changed || last_draw.elapsed() >= Duration::from_millis(33) {
-                self.draw();
-                last_draw = Instant::now();
-            }
-            if quick_now {
+            self.draw();
+            if quick {
                 // one picture for each the screen shows
-                #[cfg(windows)]
                 if unsafe { DwmFlush() }.is_err() {
                     std::thread::sleep(Duration::from_millis(16));
                 }
-                #[cfg(not(windows))]
-                std::thread::sleep(Duration::from_millis(16));
             }
         }
     }
@@ -1308,6 +1113,11 @@ impl Stage {
             }
             Cmd::Hint(text) => self.state.hint = Some((text, now)),
             Cmd::Pressed(Press::Ball) => self.type_now(),
+            Cmd::Pressed(Press::Field) => {
+                if let Some(b) = &self.typing {
+                    b.focus();
+                }
+            }
             Cmd::Pressed(Press::Stop) => {
                 self.stop_typing();
                 self.state.stop(now);
@@ -1319,9 +1129,6 @@ impl Stage {
                 if yes {
                     self.state.stopped = None;
                 }
-            }
-            Cmd::Quota(q) => {
-                self.state.quota = q;
             }
             Cmd::From(mid, side) => {
                 // as large as it is there, so that nobody sees a difference
@@ -1388,11 +1195,6 @@ impl Stage {
 
     /// Onto another display, or one that has changed.
     fn move_to(&mut self, screen: [i32; 4], k: f32) {
-        #[cfg(target_os = "macos")]
-        let screen = {
-            let inset = crate::macos::ui_bridge::display_top_inset(screen[0] + screen[2] / 2, screen[1] + 10);
-            [screen[0], screen[1] + inset, screen[2], (screen[3] - inset).max(1)]
-        };
         if screen == self.screen && k == self.k {
             return;
         }
@@ -1422,16 +1224,8 @@ impl Stage {
     /// The little cross is there while the mouse is on the ball or on what stands beside it.
     fn hover(&mut self) {
         let may = self.look.is_some() && self.comes.is_none() && (self.state.typing.is_some() || self.state.idle());
-        #[cfg(windows)]
-        let over = {
-            let mut p = POINT::default();
-            may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y))
-        };
-        #[cfg(not(windows))]
-        let over = {
-            let (px, py) = crate::input::real_pointer().0;
-            may && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&px) && (*y0..*y1).contains(&py))
-        };
+        let mut p = POINT::default();
+        let over = may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
         if over != std::mem::replace(&mut self.over, over) {
             self.cross.go(if over { 1.0 } else { 0.0 }, Instant::now());
             self.rests = false;
@@ -1468,13 +1262,14 @@ impl Stage {
             }
             return;
         };
-        self.glass.take_clicks(self.state.engine != Engine::On);
+        // the hook finds out what is pressed, but it is only there while the work is; and while the user types it leaves the strip alone, so
+        // what is pressed beside the text would go through to the window behind
+        self.glass.take_clicks(self.state.engine != Engine::On || look.typing.is_some());
         if self.look.as_ref() == Some(&look) {
             return;
         }
         let l = layout(&look, &self.d2, self.k);
-        let same_words = self.look.is_some()
-            && (&l.text, &l.note, &l.quota, &l.quota_at, &l.buttons) == (&self.layout.text, &self.layout.note, &self.layout.quota, &self.layout.quota_at, &self.layout.buttons);
+        let same_words = self.look.is_some() && (&l.text, &l.note, &l.buttons) == (&self.layout.text, &self.layout.note, &self.layout.buttons);
         self.wide.go(l.w, now);
         self.high.go(l.h, now);
         self.top.go(l.top, now);
@@ -1503,17 +1298,11 @@ impl Stage {
         let (k, mut all) = (self.k, vec![]);
         let line = self.d2.text("字", FONT * k, 1e4).1 / k;
         if !l.text.is_empty() {
-            let ty = if l.quota.is_some() { 5.5 } else { (HIGH - line) / 2.0 };
-            all.push((words(&mut self.d2, &l.text, l.text_w + 1.0, line, INK, k, false, WHITE)?, [WORDS, ty]));
+            all.push((words(&mut self.d2, &l.text, l.text_w + 1.0, line, INK, k, false, WHITE)?, [WORDS, (HIGH - line) / 2.0]));
         }
         if !l.note.is_empty() {
             let [x, y, w, h] = l.note_at;
             all.push((words(&mut self.d2, &l.note, w, h, if l.text.is_empty() { INK } else { SUB }, k, false, WHITE)?, [x, y]));
-        }
-        if let Some(q) = &l.quota {
-            let [x, y, w, h] = l.quota_at;
-            let color = if q.warn { WARN } else { SUB };
-            all.push((words_sized(&mut self.d2, &q.text, w, h, l.quota_font, color, k, false, WHITE)?, [x, y]));
         }
         for (p, [x, y, w, h], text) in l.buttons.iter().filter(|b| !b.2.is_empty()) {
             let (color, on) = if *p == Press::No { (INK, SOFT) } else { (WHITE, DARK) };
@@ -1607,12 +1396,6 @@ impl Stage {
                 p.round([bx, by, bw, bh], bh / 2.0, if *press == Press::No { SOFT } else { DARK }, white * ink);
             }
         }
-        if look.right == Right::Check {
-            let (cx, cy) = (x + (w - HIGH / 2.0) * k, y + HIGH / 2.0 * k);
-            let at = |dx: f32, dy: f32| (cx + dx * k, cy + dy * k);
-            p.line(at(-5.5, 0.5), at(-1.5, 4.5), 2.0 * k, INK, ink);
-            p.line(at(-1.5, 4.5), at(5.5, -4.0), 2.0 * k, INK, ink);
-        }
         if let Some([mx, my, side, _]) = self.layout.mic {
             let mid = (x + (mx + shift + side / 2.0) * k, y + (my + h - self.layout.h + side / 2.0) * k);
             let r = side / 2.0 * k;
@@ -1629,7 +1412,7 @@ impl Stage {
         let stir = if self.out && look.pose == Pose::Think { 0.0 } else { self.stir.at(now) };
         let size = 1.0 + 0.035 * stir * (std::f32::consts::PI * (now - self.born).as_secs_f32() / self.breath).sin() - 0.09 * self.state.start(now);
         let side = self.pictures.ball.w as f32;
-        let mid = (x + (LEFT + MID * FRAME) * k, y + h / 2.0 * k);
+        let mid = (x + (LEFT + MID * FRAME) * k, y + HIGH / 2.0 * k);
         let mut at = (mid.0 - (ROOM + MID * FRAME) * k * size, mid.1 - (ROOM + MID * FRAME) * k * size);
         if size == 1.0 {
             at = (at.0.round(), at.1.round());
@@ -1686,7 +1469,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, quota: None, last: String::new(), stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -1714,8 +1497,8 @@ mod tests {
         assert_eq!(look(Face::default()), Look::ball(Pose::Off), "and it is grey while that is paused");
         let l = look(Face { bar: bar("执行中", true, true), ..live.clone() });
         assert_eq!((l.text.as_str(), &l.right, l.pose), ("执行中", &Right::Stop, Pose::Think));
-        let l = look(Face { bar: bar("比较显卡价格", true, false), paused: true, named: true, ..live.clone() });
-        assert!(l.text == "比较显卡价格" && l.pose == Pose::Off && !l.note.is_empty(), "interrupted, the task stays");
+        let l = look(Face { bar: bar("比较显卡价格", true, false), ..live.clone() });
+        assert!(l.text == "比较显卡价格" && l.pose == Pose::Rest && l.note.is_empty(), "while the user does something themselves the task stays, and nobody complains");
         assert_eq!(look(Face { bar: bar("正在转写", false, true), up: true, open: true, ..Default::default() }).text, "识别中");
         let l = look(Face { question: Some("发送给王明？".into()), bar: bar("执行中", true, false), ..live.clone() });
         assert_eq!((l.text.as_str(), l.right), ("发送给王明？", Right::Answer));
@@ -1723,130 +1506,21 @@ mod tests {
     }
 
     #[test]
-    fn done_and_notes_go_away_by_themselves() {
+    fn notes_go_away_by_themselves_and_the_end_of_a_task_says_nothing() {
         let now = Instant::now();
-        let mut s = state(Face { open: true, up: true, bar: bar("整理照片", true, true), named: true, ..Default::default() });
-        s.told(Front::Face(s.face.clone()));
-        s.told(Front::Done);
-        s.told(Front::Face(Face { open: true, up: true, ..Default::default() }));
-        let l = s.look(now).unwrap();
-        assert_eq!((l.text.as_str(), l.right), ("整理照片", Right::Check));
-        assert!(s.next(now).is_some_and(|d| d <= DONE_STAYS + Duration::from_millis(50)));
-        assert!(s.look(now + DONE_STAYS * 2).unwrap().bare());
+        let work = |face: Face| Face { bar: bar("整理照片", true, true), ..face };
+        for (face, after) in [(Face { open: true, up: true, ..Default::default() }, Look::ball(Pose::Rest)), (Face { live: true, open: true, up: true, mic: true, ..Default::default() }, Look::words("聆听中", Right::Stop, Pose::Rest))] {
+            let mut s = state(work(face.clone()));
+            s.told(Front::Face(face));
+            assert_eq!(s.look(now), Some(after));
+        }
+        let mut s = state(Face { open: true, up: true, ..Default::default() });
         s.told(Front::Note("麦克风已静音".into()));
-        assert_eq!(s.look(now + DONE_STAYS * 2).unwrap().note, "麦克风已静音");
+        assert_eq!(s.look(now).unwrap().note, "麦克风已静音");
+        assert!(s.next(now).is_some_and(|d| d <= NOTE_STAYS + Duration::from_millis(50)));
         assert!(s.look(now + NOTE_STAYS * 2).unwrap().bare());
         s.engine = Engine::Off;
         assert_eq!(s.look(now), None);
-    }
-
-    #[test]
-    fn quota_renders_on_idle_and_active_without_blocking_buttons() {
-        let now = Instant::now();
-        let q = BallQuota { text: "估算余 $18.42".into(), warn: false };
-
-        // Idle ball shows compact quota beside ball, still obeys hidden=true
-        let mut s = state(Face { open: true, up: true, ..Default::default() });
-        s.quota = Some(q.clone());
-        let l = s.look(now).unwrap();
-        assert!(!l.bare() && l.quiet());
-        let lay = layout(&l, &Even, 1.0);
-        assert!(lay.w > HIGH && lay.quota.as_ref() == Some(&q));
-        let areas = lay.areas([0, 0, 1920, 1080], 1.0, false, false);
-        assert!(areas.iter().any(|(p, _)| *p == Press::Ball));
-        s.hidden = true;
-        assert_eq!(s.look(now), None, "hidden idle ball stays hidden even with quota");
-
-        // Active bar shows subtle second line without obstructing Stop button
-        s.hidden = false;
-        s.face = Face { live: true, open: true, up: true, mic: true, ..Default::default() };
-        let l_active = s.look(now).unwrap();
-        let lay_active = layout(&l_active, &Even, 1.0);
-        assert!(lay_active.quota.is_some());
-        assert!(lay_active.h >= HIGH);
-        assert!(lay_active.quota_at[0] + lay_active.quota_at[2] < lay_active.w - HIGH + 1.0, "quota must not overlap Stop button");
-        let areas_active = lay_active.areas([0, 0, 1920, 1080], 1.0, false, false);
-        assert!(areas_active.iter().any(|(p, _)| *p == Press::Stop));
-
-        // Typing suppresses quota
-        s.typing = Some(Room { long: false, rows: 1, row: 19 });
-        assert_eq!(s.look(now).unwrap().quota, None);
-
-        // Modal note suppresses quota
-        s.typing = None;
-        s.told(Front::Note("已暂停".into()));
-        assert_eq!(s.look(now).unwrap().quota, None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore]
-    fn render_ball_quota_preview_png() {
-        let out_dir = std::path::PathBuf::from(
-            "/Users/aplier/.gemini/antigravity/brain/40104198-da2a-49cd-8e0c-928768d90bf4/scratch",
-        );
-        let _ = std::fs::create_dir_all(&out_dir);
-        let (tx, _rx) = channel();
-        let mut stage = Stage::new(StopButton::default(), tx, Box::new(|_| ())).unwrap();
-        stage.k = 2.0;
-        stage.pictures = Pictures::new(2.0, FLYING).unwrap();
-        stage.screen = [0, 0, 1400, 300];
-        stage.state.engine = Engine::On;
-        stage.state.quota = Some(BallQuota { text: "预算估算余 $18.42 · 19:05".into(), warn: false });
-        stage.top.jump(TOP);
-        stage.white.jump(1.0);
-        stage.ink.jump(1.0);
-
-        let now = Instant::now();
-        // Idle pill
-        stage.state.face = Face { open: true, up: true, ..Default::default() };
-        stage.settle();
-        stage.top.jump(TOP);
-        stage.wide.jump(stage.layout.w);
-        stage.high.jump(stage.layout.h);
-        stage.white.jump(1.0);
-        stage.ink.jump(1.0);
-        let l1 = stage.look.clone().unwrap();
-        let (p1, _) = stage.picture(&l1, now);
-        crate::frame::Frame::new(p1.w as u32, p1.h as u32, p1.px).save(&out_dir.join("quota-ball-idle.png")).unwrap();
-
-        // Active listening pill + quota
-        stage.state.face = Face { live: true, open: true, up: true, mic: true, ..Default::default() };
-        stage.settle();
-        stage.top.jump(TOP);
-        stage.wide.jump(stage.layout.w);
-        stage.high.jump(stage.layout.h);
-        stage.white.jump(1.0);
-        stage.ink.jump(1.0);
-        let l2 = stage.look.clone().unwrap();
-        let (p2, _) = stage.picture(&l2, now);
-        crate::frame::Frame::new(p2.w as u32, p2.h as u32, p2.px).save(&out_dir.join("quota-ball-active.png")).unwrap();
-
-        // Over-budget warning pill
-        stage.state.face = Face { open: true, up: true, ..Default::default() };
-        stage.state.quota = Some(BallQuota { text: "预算估算超支 $2.50 · 19:05".into(), warn: true });
-        stage.settle();
-        stage.top.jump(TOP);
-        stage.wide.jump(stage.layout.w);
-        stage.high.jump(stage.layout.h);
-        stage.white.jump(1.0);
-        stage.ink.jump(1.0);
-        let l3 = stage.look.clone().unwrap();
-        let (p3, _) = stage.picture(&l3, now);
-        crate::frame::Frame::new(p3.w as u32, p3.h as u32, p3.px).save(&out_dir.join("quota-ball-warn.png")).unwrap();
-
-        // No-budget OpenAI unavailable real balance pill
-        stage.state.face = Face { open: true, up: true, ..Default::default() };
-        stage.state.quota = Some(BallQuota { text: "余额无法获取 · 官用 $4.50 · 19:05".into(), warn: false });
-        stage.settle();
-        stage.top.jump(TOP);
-        stage.wide.jump(stage.layout.w);
-        stage.high.jump(stage.layout.h);
-        stage.white.jump(1.0);
-        stage.ink.jump(1.0);
-        let l4 = stage.look.clone().unwrap();
-        let (p4, _) = stage.picture(&l4, now);
-        crate::frame::Frame::new(p4.w as u32, p4.h as u32, p4.px).save(&out_dir.join("quota-ball-unavail.png")).unwrap();
     }
 
     #[test]
@@ -1961,7 +1635,6 @@ mod tests {
     }
 
     /// Every state on a light and a dark desktop, to look at: target/ball-<scaling>.png
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn every_state_as_a_picture() {
@@ -1978,8 +1651,8 @@ mod tests {
                 ("hears", Face { hears: true, ..live.clone() }),
                 ("writes", Face { bar: bar("正在转写", false, true), ..held.clone() }),
                 ("works", Face { bar: bar("执行中", true, true), ..live.clone() }),
-                ("task", Face { bar: bar("查找决策模型排行榜", true, true), named: true, ..live.clone() }),
-                ("interrupted", Face { bar: bar("查找决策模型排行榜", true, false), named: true, paused: true, ..live.clone() }),
+                ("task", Face { bar: bar("查找决策模型排行榜", true, true), ..live.clone() }),
+                ("taken over", Face { bar: bar("查找决策模型排行榜", true, false), ..live.clone() }),
                 ("waits", Face { bar: bar("等待用户操作", true, false), ..live.clone() }),
                 ("asks", Face { question: Some("清空回收站？".into()), ..live.clone() }),
                 ("asks at length", Face { question: Some("把这封有三个附件的邮件发送给王明、李雷和韩梅梅，并抄送给整个部门".into()), ..live.clone() }),
@@ -1992,7 +1665,7 @@ mod tests {
                 let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {})).unwrap();
                 s.move_to([0, 0, (460.0 * k) as i32, (110.0 * k) as i32], k);
                 let (cw, ch) = ((460.0 * k) as u32, (110.0 * k) as u32);
-                let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 8));
+                let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 7));
                 let mut row = 0;
                 let mut take = |s: &mut Stage| {
                     s.settle();
@@ -2025,9 +1698,6 @@ mod tests {
                     s.out = false;
                 }
                 s.on(Cmd::Told(Front::Face(live.clone())));
-                s.on(Cmd::Told(Front::Done));
-                take(&mut s);
-                s.state.done = None;
                 s.on(Cmd::Told(Front::Note("找到 3 个排行榜，都打开了。".into())));
                 take(&mut s);
                 s.state.note = None;
@@ -2056,7 +1726,6 @@ mod tests {
 
     /// With real windows, so it has to be started on a desktop of its own; it does nothing on the one the user sees. There Windows refuses the
     /// focus, and takes two seconds each time.
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn what_is_typed_beside_the_ball_arrives() {
@@ -2102,7 +1771,11 @@ mod tests {
         };
         let short = size(e);
         let typed = |n: usize| {
+            let there = || unsafe { SendMessageW(e, WM_GETTEXTLENGTH, None, None) }.0 as usize;
+            let all = there() + n;
             (0..n).for_each(|_| send(e, WM_CHAR, '字' as usize));
+            // the two seconds for the focus come first
+            assert!(until(&|| (there() == all).then(HWND::default)).is_some());
             std::thread::sleep(Duration::from_millis(400));
             size(e)
         };
@@ -2124,7 +1797,99 @@ mod tests {
         ball.quit();
     }
 
-    #[cfg(windows)]
+    /// While the user types, a press on the ball or the edge of the strip went through to the window behind: the menu of the desktop opened, and
+    /// the line was gone. Also with real windows on a desktop of its own.
+    #[test]
+    #[ignore]
+    fn what_is_pressed_beside_the_line_stays_with_us() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut name = [0u16; 64];
+        unsafe {
+            let d = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(name.as_mut_ptr().cast()), 128, None).unwrap();
+        }
+        assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
+        let ((tx, rx), buttons) = (channel(), StopButton::default());
+        let ball = Ball::start(buttons.clone(), move |w| drop(tx.send(w))).unwrap();
+        ball.engine(Engine::Starting);
+        ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
+        let wait = || std::thread::sleep(Duration::from_millis(1200));
+        wait();
+        let glass = unsafe { FindWindowW(w!("sayhand ball"), None) }.unwrap();
+        let through = || unsafe { GetWindowLongW(glass, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0;
+        let edit = || unsafe { FindWindowExW(FindWindowW(w!("sayhand line"), None).ok(), None, w!("EDIT"), None) }.ok();
+        let rect = |h| unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).unwrap();
+            r
+        };
+        let post = |h, m, c: usize, x: i32, y: i32| unsafe { PostMessageW(Some(h), m, WPARAM(c), LPARAM((y << 16 | x & 0xFFFF) as isize)) }.unwrap();
+        // a press at this place of the desktop, on the window that gets it there
+        let press = |x: i32, y: i32, right: bool| {
+            let (h, mut p) = (unsafe { WindowFromPoint(POINT { x, y }) }, POINT { x, y });
+            let _ = unsafe { ScreenToClient(h, &mut p) };
+            for m in if right { [WM_RBUTTONDOWN, WM_RBUTTONUP] } else { [WM_LBUTTONDOWN, WM_LBUTTONUP] } {
+                post(h, m, 0, p.x, p.y);
+            }
+            h
+        };
+        assert!(through() && buttons.at(rect(glass).left, 0).is_none(), "else the hook is all there is");
+        ball.pressed(Press::Ball);
+        wait();
+        let (e, k) = (edit().expect("the line opens"), rect(glass));
+        let r = rect(e);
+        let mid = (r.top + r.bottom) / 2;
+        assert!(!through() && crate::type_box::is_open());
+        for c in "写到一半".encode_utf16() {
+            post(e, WM_CHAR, c as usize, 1, 0);
+        }
+        // the ball at the left, and the edge above and below the text
+        let edge = (r.left - 25, mid);
+        assert!(k.left < edge.0 && buttons.at(edge.0, edge.1) == Some(Press::Field));
+        for (x, y) in [edge, (r.left + 20, r.top - 5), (r.left + 20, r.bottom + 5)] {
+            assert_eq!(press(x, y, true), glass, "nothing behind it gets the press");
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Wish::Press(Press::Menu)));
+        }
+        // the menu takes the focus, and the line waits for it
+        let line = unsafe { FindWindowW(w!("sayhand line"), None) }.unwrap();
+        let typed = || {
+            let mut b = [0u16; 32];
+            let n = unsafe { SendMessageW(e, WM_GETTEXT, Some(WPARAM(32)), Some(LPARAM(b.as_mut_ptr() as isize))) }.0;
+            String::from_utf16_lossy(&b[..n as usize])
+        };
+        crate::type_box::menu_opens();
+        post(line, WM_ACTIVATE, WA_INACTIVE as usize, 0, 0);
+        wait();
+        assert!(edit() == Some(e) && typed() == "写到一半");
+        // in the text itself Windows opens its own, with everything one expects there
+        assert_eq!(press(r.left + 10, mid, true), e);
+        wait();
+        let menu = unsafe { FindWindowW(w!("#32768"), None) }.expect("the menu of the field");
+        let names: Vec<String> = unsafe {
+            let m = HMENU(SendMessageW(menu, 0x01E1, None, None).0 as *mut _);
+            let name = |i| {
+                let mut b = [0u16; 64];
+                let n = GetMenuStringW(m, i, Some(&mut b), MF_BYPOSITION);
+                String::from_utf16_lossy(&b[..n as usize])
+            };
+            (0..GetMenuItemCount(Some(m)) as u32).map(name).collect()
+        };
+        println!("{names:?}");
+        assert!(names.iter().any(|n| n.contains("&P")), "paste: {names:?}");
+        let at = rect(menu);
+        assert!(crate::type_box::menu_at(at.left + 20, at.bottom - 10) && !crate::type_box::menu_at(edge.0, edge.1));
+        post(e, WM_CANCELMODE, 0, 0, 0);
+        wait();
+        // something was picked in ours: the user goes there
+        crate::type_box::menu_closed(HWND::default(), true);
+        wait();
+        assert!(edit().is_none() && !crate::type_box::is_open() && through());
+        assert!(rx.try_recv().is_err(), "and what was half written is not sent");
+        ball.quit();
+    }
+
     #[test]
     fn the_pointer_leaves_the_ball_and_comes_back() {
         std::thread::spawn(|| unsafe {
@@ -2135,6 +1900,12 @@ mod tests {
             let pics = Pictures::new(1.0, FLYING).unwrap();
             let (home, now) = ((960.0, 30.0), Instant::now());
             assert!(!f.out());
+            // it may stay for long, so nobody's clicks end on it, and the model does not see it
+            let ex = GetWindowLongW(f.glass.hwnd, GWL_EXSTYLE) as u32;
+            assert!(ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0);
+            let mut a = 0;
+            GetWindowDisplayAffinity(f.glass.hwnd, &mut a).unwrap();
+            assert_eq!(a, WDA_EXCLUDEFROMCAPTURE.0);
             f.go(500, 600, home);
             let (at, _) = f.seen(home, f.off.0).unwrap();
             assert!((at.0 - home.0).hypot(at.1 - home.1) < 1.0, "it comes out of the ball: {at:?}");

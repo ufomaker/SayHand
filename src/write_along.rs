@@ -1,19 +1,19 @@
-//! Writes down what is said while it is still being said, for what is said with a key held. Only OpenAI has a model for that. The connection
-//! stays open from one press of the key to the next, since only the sound costs money.
-use crate::audio::RATE;
+//! Writes down what is said while it is still being said, for what is said with a key held. OpenAI has a model for that, and so may a service
+//! of the user's own. The connection stays open from one press of the key to the next, since only the sound costs money.
+use crate::audio::{RATE, Slower};
 use crate::config::{Transcribe, at};
+use crate::hearing::{BIT, Open, Told, Way};
 use crate::key::Key;
 use crate::ledger::Ledger;
 use crate::level_meter::VOICE;
 use crate::transcriber::speaks;
 use anyhow::{Context, Result, bail};
-use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const CONNECT: Duration = Duration::from_secs(8);
@@ -53,8 +53,23 @@ pub struct Along {
 
 impl Along {
     pub fn new(to: Transcribe, key: Key, ledger: Ledger) -> Self {
+        let line = Open { way: Way::Line, address: at(&to.url, "realtime").replacen("http", "ws", 1), model: to.streaming_model.clone() };
+        let mut more = json!({"delay": to.streaming_delay});
+        if !to.languages.is_empty() {
+            more["languages"] = json!(to.languages);
+        }
+        // one with a line break or such brackets would have the whole session refused
+        let names: Vec<_> = to.keywords.iter().filter(|k| !k.trim().is_empty() && !k.contains(['<', '>', '\r', '\n'])).collect();
+        if !names.is_empty() {
+            more["keywords"] = json!(names);
+        }
+        Self::over(line, more, to.streaming_usd_per_hour, key, ledger)
+    }
+
+    /// The same over any other line. `more`: what else the model is to know.
+    pub fn over(line: Open, more: Value, usd_per_hour: f64, key: Key, ledger: Ledger) -> Self {
         let (orders, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker { to, key, ledger }.run(rx));
+        tokio::spawn(Worker { line, more, usd_per_hour, key, ledger }.run(rx));
         Self { orders }
     }
 
@@ -72,7 +87,9 @@ impl Along {
 }
 
 struct Worker {
-    to: Transcribe,
+    line: Open,
+    more: Value,
+    usd_per_hour: f64,
     key: Key,
     ledger: Ledger,
 }
@@ -118,36 +135,26 @@ impl Worker {
                 _ = done.closed() => None,
             };
             if seconds > 0.0 {
-                self.ledger.charge("transcribe", seconds / 3600.0 * self.to.streaming_usd_per_hour, json!({"model": self.to.streaming_model, "seconds": seconds}));
+                self.ledger.charge("transcribe", seconds / 3600.0 * self.usd_per_hour, json!({"model": self.line.model, "seconds": seconds}));
             }
-            if !matches!(said, Some(Ok(_))) {
+            let went = matches!(said, Some(Ok(_)));
+            if !went || self.line.once() {
                 line = None;
             }
             if let Some(said) = said {
                 let _ = done.send(said.map_err(|e| anyhow::anyhow!(self.key.redact(&format!("{e:#}")))));
             }
+            if went && self.line.once() {
+                // the next sentence shall not have to wait for its own
+                line = self.connect().await.ok();
+            }
         }
-    }
-
-    fn session(&self) -> Value {
-        let mut writes = json!({"model": self.to.streaming_model, "delay": self.to.streaming_delay});
-        if !self.to.languages.is_empty() {
-            writes["languages"] = json!(self.to.languages);
-        }
-        // one with a line break or such brackets would have the whole session refused
-        let names: Vec<_> = self.to.keywords.iter().filter(|k| !k.trim().is_empty() && !k.contains(['<', '>', '\r', '\n'])).collect();
-        if !names.is_empty() {
-            writes["keywords"] = json!(names);
-        }
-        let input = json!({"format": {"type": "audio/pcm", "rate": RATE}, "transcription": writes, "turn_detection": null});
-        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": input}}})
     }
 
     async fn connect(&self) -> Result<Socket> {
-        let mut req = at(&self.to.url, "realtime?intent=transcription").replacen("http", "ws", 1).into_client_request()?;
-        req.headers_mut().insert("Authorization", self.key.bearer());
+        let req = self.line.request(Some(&self.key.bearer()))?;
         let (mut ws, _) = tokio::time::timeout(CONNECT, crate::proxy::connect(req)).await.context("连接超时")?.context("连接失败")?;
-        ws.send(Message::text(self.session().to_string())).await?;
+        ws.send(Message::text(self.line.opening(self.more.clone()).to_string())).await?;
         Ok(ws)
     }
 
@@ -159,7 +166,7 @@ impl Worker {
         let ws = line.as_mut().expect("just made");
         let (mut told, mut open, mut ended) = (0, true, None);
         let before = *seconds;
-        let (mut words, mut item) = (String::new(), None);
+        let (mut words, mut item, mut slower) = (String::new(), None, Slower::to(self.line.rate()));
         loop {
             // nothing leaves this computer before somebody has said something
             if told == 0 && heard.len() > SILENCE && !speaks(heard) {
@@ -169,11 +176,13 @@ impl Worker {
                 if told == 0 {
                     told = heard.iter().position(|s| s.unsigned_abs() as f32 / 32768.0 >= VOICE).unwrap_or(0).saturating_sub(BEFORE);
                 }
-                let bytes: Vec<u8> = heard[told..].iter().flat_map(|s| s.to_le_bytes()).collect();
+                let sound = slower.feed(&heard[told..]);
                 *seconds += (heard.len() - told) as f64 / RATE as f64;
                 told = heard.len();
-                let audio = base64::engine::general_purpose::STANDARD.encode(bytes);
-                ws.send(Message::text(json!({"type": "input_audio_buffer.append", "audio": audio}).to_string())).await?;
+                // nobody knows how much of it others take at once
+                for bit in sound.chunks(if self.line.once() { BIT } else { usize::MAX }) {
+                    ws.send(Message::text(self.line.sound(bit).to_string())).await?;
+                }
             }
             if !open && ended.is_none() {
                 if told == 0 {
@@ -193,20 +202,14 @@ impl Worker {
                 e = event(ws) => e?,
                 _ = tokio::time::sleep_until((ended.unwrap_or_else(Instant::now) + LAST_WORDS).into()), if ended.is_some() => bail!("最后几个字没有等到"),
             };
-            match e["type"].as_str().unwrap_or("") {
-                "conversation.item.input_audio_transcription.delta" => {
-                    words += e["delta"].as_str().unwrap_or("");
-                    if ended.is_none() {
-                        so_far(words.trim_start().into());
-                    }
-                }
-                "input_audio_buffer.committed" => item = e["item_id"].as_str().map(String::from),
-                "conversation.item.input_audio_transcription.completed" if ended.is_some() && item.as_deref().is_none_or(|i| e["item_id"] == i) => {
-                    let text = e["transcript"].as_str().unwrap_or("").trim().to_string();
+            match self.line.told(&e, &mut words) {
+                Told::SoFar(words) if ended.is_none() => so_far(words),
+                Told::Item(i) => item = Some(i).filter(|i| !i.is_empty()),
+                Told::All(text) if ended.is_some() && item.as_deref().is_none_or(|i| e["item_id"] == i) => {
                     let was = Some(words.trim().to_string()).filter(|w| *w != text);
                     return Ok(Said { text, ms: ended.expect("just looked").elapsed().as_millis() as u64, seconds: *seconds - before, before: was });
                 }
-                "conversation.item.input_audio_transcription.failed" | "error" => bail!("{}", e["error"]),
+                Told::Failed(_) => bail!("{}", e["error"]),
                 _ => {}
             }
         }
@@ -251,6 +254,7 @@ async fn rest(line: Option<&mut Socket>) {
 mod tests {
     use super::*;
     use crate::config::{Api, Budget, Price};
+    use base64::Engine;
     use crate::transcriber::tests::{speech, to};
     use std::sync::{Arc, Mutex};
 
@@ -360,6 +364,23 @@ mod tests {
         d.say(vec![vec![0; RATE as usize * 4], speech(0.5)]).await.unwrap();
         let n = got.recv().await.unwrap()["sentence"].as_u64().unwrap() as usize;
         assert!((RATE as usize / 2..RATE as usize).contains(&n), "{n}");
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_good_for_one_sentence() {
+        let (url, mut got) = pretend(|_| None).await;
+        let mut d = desk("once", &url);
+        let line = Open { way: Way::AliLine, address: url.replacen("http", "ws", 1), model: "asr-rt".into() };
+        d.along = Along::over(line, json!({}), 3.6, Key::fake("secret-key"), d.ledger.clone());
+        assert!(d.say(vec![speech(0.5), speech(0.5)]).await.unwrap().text.starts_with("字"));
+        let second = d.say(vec![speech(1.0)]).await.unwrap();
+        assert!(second.text.ends_with('。'));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let all: Vec<Value> = std::iter::from_fn(|| got.try_recv().ok()).collect();
+        let sentences: Vec<u64> = all.iter().filter_map(|e| e["sentence"].as_u64()).collect();
+        assert!(sentences.len() == 2 && sentences.iter().all(|n| (15_900..=16_000).contains(n)), "a second is 16000 samples there: {all:?}");
+        assert_eq!(all.iter().filter_map(|e| e["connection"].as_u64()).collect::<Vec<_>>(), [0, 1, 2], "each has its own, made ahead of time");
+        assert!((d.ledger.spent().0 - 0.002).abs() < 1e-9, "{}", d.ledger.spent().0);
     }
 
     #[tokio::test]

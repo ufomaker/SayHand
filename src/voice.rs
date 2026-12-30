@@ -30,9 +30,10 @@ const SOFT: f32 = 0.06;
 const CLEARLY: f32 = 0.15;
 /// And it takes so many chunks before anything is said about the room.
 const ROOM_KNOWN: usize = 25;
-/// With so few chunks of a voice since the last cut nothing is cut off yet: a single short word is easily misheard. More follows, or the key
-/// is let go.
+/// With so few chunks of a voice since the last cut nothing is cut off at once: a single short word is easily misheard, and mostly more follows.
 const WORDS_HELD: usize = 12;
+/// If nothing has followed for so long, that short word was all.
+const SHORT_HELD: usize = 20;
 /// So much of the silence before the first word goes along.
 const BEFORE_HELD: usize = 25;
 
@@ -143,7 +144,8 @@ impl Gate {
             t.mute += 1;
         }
         t.long += (t.voiced > 0) as usize;
-        let (spoken, quiet, mute) = (t.voiced >= if self.held { WORDS_HELD } else { WORD }, t.quiet, t.mute);
+        let (quiet, mute) = (t.quiet, t.mute);
+        let spoken = t.voiced >= if self.held && mute < SHORT_HELD { WORDS_HELD } else { WORD };
         let over = quiet >= if t.long > LONG { TRY } else { PAUSE } || t.voiced > 0 && mute >= PAUSE_NOISY || t.long >= MOST;
         // whispering has no voice in it, and is meant for us all the same
         if over && self.held && !spoken {
@@ -271,6 +273,14 @@ pub mod tests {
             all.extend(g.end());
             assert!(names(&all).ends_with("ts"), "room {room}: {}", names(&all));
             assert!((told(&all) - sound.len() as f64 / RATE as f64).abs() < 0.45, "room {room}: {} of {}", told(&all), sound.len() as f64 / RATE as f64);
+        }
+        // a short word is all there is: nobody has to let the key go for that
+        for room in [0, 60, 600] {
+            let mut g = Gate::held();
+            let mut all = cuts(&mut g, &[noise(0.4, room), speech(0.3), noise(0.7, room)].concat());
+            assert_eq!(names(&all), "b", "room {room}");
+            all.extend(cuts(&mut g, &noise(2.0, room)));
+            assert_eq!(names(&all), "bts", "room {room}");
         }
         // let go in the pause: that piece is on its way already, and nothing goes twice
         let mut g = Gate::held();

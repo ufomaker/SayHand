@@ -2,6 +2,7 @@
 //! https://developers.openai.com/siwc for the flow (OAuth with PKCE, dynamic registration, a loopback redirect).
 //! The access token lasts an hour and is renewed here. Tokens are kept in memory and in one file encrypted with DPAPI.
 //! No type here has Debug, so none can end up in a log by accident.
+use crate::fast::{Fast, is_fast};
 use crate::wincrypt;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -11,13 +12,10 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -100,19 +98,7 @@ struct Store(PathBuf);
 
 impl Store {
     fn usual() -> Result<Self> {
-        #[cfg(target_os = "android")]
-        {
-            let dir = crate::android::self_check::files_dir();
-            if dir.is_empty() {
-                bail!("files_dir 未初始化");
-            }
-            return Ok(Self(PathBuf::from(dir).join("chatgpt.dat")));
-        }
-        #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
-        #[cfg(not(any(windows, target_os = "android")))]
-        let home = std::env::var_os("HOME").context("缺少 HOME")?;
-        #[cfg(not(target_os = "android"))]
         Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
     }
 
@@ -129,22 +115,7 @@ impl Store {
         let dir = self.0.parent().context("没有文件夹")?;
         std::fs::create_dir_all(dir)?;
         let part = self.0.with_extension("part");
-        let sealed = wincrypt::seal(&serde_json::to_vec(s)?)?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        {
-            use std::io::Write;
-            let mut f = opts.open(&part).with_context(|| format!("无法写入 {}", part.display()))?;
-            f.write_all(&sealed).with_context(|| format!("无法写入 {}", part.display()))?;
-            let _ = f.sync_all();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
-        }
+        std::fs::write(&part, wincrypt::seal(&serde_json::to_vec(s)?)?)?;
         std::fs::rename(&part, &self.0).with_context(|| format!("无法写入 {}", self.0.display()))
     }
 
@@ -174,7 +145,7 @@ impl Store {
         let path = self.0.with_extension("lock");
         #[cfg(windows)]
         {
-            for _ in 0..650 {
+            for _ in 0..400 {
                 if let Ok(f) = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
                     return Ok(f);
                 }
@@ -182,69 +153,33 @@ impl Store {
             }
             bail!("登录信息被另一个进程占用")
         }
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
-            let f = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path)?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            for _ in 0..650 {
-                if try_flock_posix(&f, true)? {
-                    return Ok(f);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            bail!("登录信息被另一个进程占用")
-        }
-        #[cfg(not(any(windows, unix)))]
-        Ok(OpenOptions::new().write(true).create(true).truncate(false).open(&path)?)
-    }
-}
-
-#[cfg(unix)]
-fn try_flock_posix(file: &File, exclusive: bool) -> Result<bool> {
-    use std::os::fd::AsRawFd;
-    const LOCK_SH: i32 = 1;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    let op = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
-    loop {
-        // SAFETY: `file.as_raw_fd()` is a valid open descriptor for the duration of this call.
-        let rc = unsafe { flock(file.as_raw_fd(), op) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = std::io::Error::last_os_error();
-        match err.kind() {
-            std::io::ErrorKind::Interrupted => continue,
-            std::io::ErrorKind::WouldBlock => return Ok(false),
-            _ => return Err(err.into()),
+            Ok(OpenOptions::new().write(true).create(true).truncate(false).open(&path)?)
         }
     }
 }
 
 /// What went wrong, in the words of the server. Its answers come in several shapes.
-struct Trouble {
-    code: String,
-    param: String,
-    text: String,
+pub struct Trouble {
+    pub code: String,
+    pub param: String,
+    pub text: String,
 }
 
-fn trouble(v: &Value) -> Trouble {
+pub fn trouble(v: &Value) -> Trouble {
     let e = if v["error"].is_object() { &v["error"] } else { v };
     let first = |keys: &[&str]| keys.iter().find_map(|k| e[k].as_str()).unwrap_or("").to_string();
     Trouble { code: first(&["code", "error", "type"]), param: first(&["param"]), text: first(&["message", "error_description", "detail"]) }
 }
 
+const NOT_ELIGIBLE: &str = "subscription_sharing_user_not_eligible";
+
 /// Errors after which asking again is of no use until the user has done something.
 fn final_word(code: &str) -> Option<String> {
     Some(match code {
         "subscription_sharing_usage_limit_exceeded" => format!("ChatGPT 订阅额度已用完，或达到为本程序设置的上限：{USAGE}"),
-        "subscription_sharing_user_not_eligible" => "该 ChatGPT 账号或工作区不支持在第三方程序中使用订阅".into(),
+        NOT_ELIGIBLE => "该 ChatGPT 账号或工作区不支持在第三方程序中使用订阅".into(),
         "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => {
             format!("登录时未授权使用订阅，{LOGIN} 并在网页上同意")
         }
@@ -281,8 +216,10 @@ pub struct Plan {
     renewing: tokio::sync::Mutex<Option<Instant>>,
     /// Why no more requests are sent.
     stop: Mutex<Option<String>>,
-    /// The server did not want to hear about a faster tier.
-    plain: AtomicBool,
+    /// Whether this plan has the fast tier.
+    pub fast: Fast,
+    /// The models that come with a list of tiers, and whether the fast one is on it.
+    tiers: Mutex<Vec<(String, bool)>>,
 }
 
 impl Plan {
@@ -298,7 +235,7 @@ impl Plan {
 
     fn with(store: Store, saved: Saved) -> Result<Arc<Self>> {
         let (renewing, stop) = (tokio::sync::Mutex::new(None), Mutex::new(None));
-        Ok(Arc::new(Self { http: http()?, renew_at: TOKEN.into(), store, saved: Mutex::new(saved), renewing, stop, plain: AtomicBool::new(false) }))
+        Ok(Arc::new(Self { http: http()?, renew_at: TOKEN.into(), store, saved: Mutex::new(saved), renewing, stop, fast: Fast::default(), tiers: Mutex::default() }))
     }
 
     /// The header for the next request. Renews the token early and in the background, so that no request has to wait for it.
@@ -317,6 +254,20 @@ impl Plan {
             });
         }
         bearer(&self.saved.lock().unwrap().access)
+    }
+
+    /// Get a new token although the old one is still good: that one may be from before the user changed something in the account. OpenAI does not
+    /// say whether a token knows of the plan or not. Ok(false): it is too early for that.
+    pub async fn renew_early(&self) -> Result<bool> {
+        let used = {
+            let s = self.saved.lock().unwrap();
+            if now() < s.renew_from {
+                return Ok(false);
+            }
+            s.access.clone()
+        };
+        self.renew(&used).await?;
+        Ok(true)
     }
 
     async fn renew_quietly(&self) -> Result<()> {
@@ -383,23 +334,24 @@ impl Plan {
         *self.stop.lock().unwrap() = None;
     }
 
-    /// The same request in the form the plan takes: no plain text as input, functions only in a group, `priority` for the fast tier.
+    /// The same request in the form the plan takes: no plain text as input, no limit for the answer, functions only in a group, `priority` for the
+    /// fast tier.
     /// Err: nothing more is to be sent, and why.
     pub fn fit(&self, body: &mut Value) -> Result<()> {
         if let Some(why) = self.stopped() {
             bail!(why);
         }
         let b = body.as_object_mut().context("请求格式错误")?;
-        if let Some(text) = b["input"].as_str() {
-            b["input"] = json!([{"role": "user", "content": text}]);
+        if let Some(text) = b.get("input").and_then(Value::as_str) {
+            let text = json!([{"role": "user", "content": text}]);
+            b.insert("input".into(), text);
         }
-        let all = b["tools"].take();
-        b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
-        // The ChatGPT backend Responses endpoint strictly requires stream: true (rejects false/omitted with HTTP 400).
-        // WebSocket transport (`conversation::Line::ask`) strips `stream` before sending `response.create`.
-        b.insert("stream".into(), json!(true));
-        let fast = b.remove("service_tier").is_some_and(|t| t == "fast" || t == "priority");
-        if fast && !self.plain.load(Relaxed) {
+        b.remove("max_output_tokens");
+        if let Some(all) = b.remove("tools") {
+            b.insert("tools".into(), json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]));
+        }
+        let fast = b.remove("service_tier").is_some_and(|t| t.as_str().is_some_and(is_fast));
+        if fast && !self.fast.off() {
             b.insert("service_tier".into(), json!("priority"));
         }
         Ok(())
@@ -412,20 +364,17 @@ impl Plan {
 
     /// An error that came on an open connection. Err if nothing more should be sent.
     pub fn told(&self, error: &Value) -> Result<()> {
-        let t = trouble(error);
-        if t.param.contains("service_tier") {
-            self.plain.store(true, Relaxed);
-        }
-        self.hear(&t.code)
+        self.fast.refused(error);
+        self.hear(&trouble(error).code)
     }
 
     /// The server refused a request. Ok(true): it was put right, send it again. Err: what to tell the user.
     pub async fn refused(&self, status: StatusCode, answer: &str, body: &mut Value, used: &HeaderValue, renewed: &mut bool) -> Result<bool> {
-        let t = trouble(&serde_json::from_str(answer).unwrap_or(Value::Null));
+        let error = serde_json::from_str(answer).unwrap_or(Value::Null);
+        let t = trouble(&error);
         self.hear(&t.code)?;
-        if status == StatusCode::BAD_REQUEST && t.param.contains("service_tier") {
-            self.plain.store(true, Relaxed);
-            return Ok(body.as_object_mut().is_some_and(|b| b.remove("service_tier").is_some()));
+        if status == StatusCode::BAD_REQUEST && self.fast.refused(&error) {
+            return Ok(self.fast.leave_out(body));
         }
         if status == StatusCode::UNAUTHORIZED {
             if std::mem::replace(renewed, true) {
@@ -455,19 +404,27 @@ impl Plan {
             let t = trouble(&v);
             bail!("无法获取模型列表：HTTP {st} {} {}", t.code, self.redact(&t.text));
         }
+        *self.tiers.lock().unwrap() = with_tiers(&v);
         listed(&v)
     }
 
+    /// Whether the fast tier is named with this model. None: the list has not come, or says nothing about tiers.
+    pub fn lists_fast(&self, model: &str) -> Option<bool> {
+        self.tiers.lock().unwrap().iter().find(|(m, _)| m == model).map(|(_, fast)| *fast)
+    }
+
+    /// Whether this account may be used here at all, as far as the service says so without being asked for work: a workspace may not allow it.
+    /// Anything else that goes wrong is no reason to turn the user away.
+    pub async fn allowed(self: &Arc<Self>) -> Result<()> {
+        match tokio::time::timeout(Duration::from_secs(8), self.models()).await {
+            Ok(Err(e)) if format!("{e:#}").contains(NOT_ELIGIBLE) => bail!(final_word(NOT_ELIGIBLE).unwrap_or_default()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn redact(&self, s: &str) -> String {
-        static JWT_RE: OnceLock<regex::Regex> = OnceLock::new();
-        let access = self.saved.lock().unwrap().access.clone();
-        let s = if !access.is_empty() {
-            let bearer = format!("Bearer {access}");
-            s.replace(&bearer, "[token]").replace(&access, "[token]")
-        } else {
-            s.to_string()
-        };
-        JWT_RE.get_or_init(|| regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap()).replace_all(&s, "[token]").into_owned()
+        let s = s.replace(&*format!("Bearer {}", self.saved.lock().unwrap().access), "[token]");
+        regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap().replace_all(&s, "[token]").into_owned()
     }
 }
 
@@ -475,6 +432,12 @@ fn listed(v: &Value) -> Result<Vec<(String, String)>> {
     let all = v["models"].as_array().context("模型列表格式未知")?;
     let shown = all.iter().filter(|m| m["visibility"] == "list");
     Ok(shown.filter_map(|m| Some((m["slug"].as_str()?.into(), m["display_name"].as_str().unwrap_or("").into()))).collect())
+}
+
+/// Each model with a list of tiers, and whether the fast one is there. OpenAI's own Codex goes by the same list.
+fn with_tiers(v: &Value) -> Vec<(String, bool)> {
+    let fast = |m: &Value| Some((m["slug"].as_str()?.into(), m["service_tiers"].as_array()?.iter().any(|t| t["id"].as_str().is_some_and(is_fast))));
+    v["models"].as_array().into_iter().flatten().filter_map(fast).collect()
 }
 
 async fn post(http: &Client, url: &str, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -654,85 +617,6 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// Sign in using a caller-supplied browser launcher and cancellation channel.
-/// Reuses the exact PKCE / loopback / RS256 JWKS / encrypted store flow as `login()`.
-pub async fn login_with_callback<F>(
-    fresh: bool,
-    mut cancel: tokio::sync::oneshot::Receiver<()>,
-    on_url: F,
-) -> Result<Arc<Plan>>
-where
-    F: FnOnce(String) + Send,
-{
-    let store = Store::usual()?;
-    login_with_store_and_endpoints(store, fresh, AUTHORIZE, TOKEN, KEYS, &mut cancel, on_url).await
-}
-
-async fn login_with_store_and_endpoints<F>(
-    store: Store,
-    fresh: bool,
-    authorize_base: &str,
-    token_url: &str,
-    keys_url: &str,
-    cancel: &mut tokio::sync::oneshot::Receiver<()>,
-    on_url: F,
-) -> Result<Arc<Plan>>
-where
-    F: FnOnce(String) + Send,
-{
-    let mut s = store.for_login(fresh).await?;
-    let (http, attempt) = (http()?, Attempt::new());
-    let listener = TcpListener::bind("127.0.0.1:0").await.context("无法监听本地端口")?;
-    let redirect = format!("http://127.0.0.1:{}{BACK}", listener.local_addr()?.port());
-    let mut url = attempt.url(&s, &redirect)?;
-    if authorize_base != AUTHORIZE {
-        let base = Url::parse(authorize_base)?;
-        let q = url.query().map(str::to_string);
-        url = base;
-        url.set_query(q.as_deref());
-    }
-    on_url(url.to_string());
-
-    let wait = wait_for_browser(listener, attempt.state.clone(), s.client.clone());
-    let (code, client) = tokio::select! {
-        res = tokio::time::timeout(Duration::from_secs(900), wait) => res.context("等待登录超时")??,
-        _ = cancel => bail!("已取消登录"),
-    };
-
-    let _alone = store.lock().await?;
-    if s.client.is_empty() {
-        s.client = client;
-        if !fresh {
-            store.save(&s)?;
-        }
-    }
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("client_id", &s.client),
-        ("code", &code),
-        ("code_verifier", &attempt.verifier),
-        ("redirect_uri", &redirect),
-        ("resource", RESOURCE),
-    ];
-    let (st, v) = post(&http, token_url, &form).await?;
-    if !st.is_success() {
-        bail!("换取凭据失败：HTTP {st} {}", trouble(&v).code);
-    }
-    let keys: Value = serde_json::from_str(&http.get(keys_url).send().await.context("无法获取登录服务的公钥")?.text().await?).context("公钥格式未知")?;
-    let who = identity(v["id_token"].as_str().unwrap_or(""), &keys, &s.client, &attempt.nonce, now()).context("登录结果校验失败")?;
-    let subject = who["sub"].as_str().unwrap_or("");
-    if !s.subject.is_empty() && s.subject != subject {
-        bail!("登录的是另一个账号，原登录保持不变。更换账号请运行 {APP} login --new");
-    }
-    (s.subject, s.email) = (subject.into(), who["email"].as_str().unwrap_or("").into());
-    store.finish_login(&mut s, &v)?;
-    let mut plan = Plan::with(store, s)?;
-    if token_url != TOKEN {
-        Arc::get_mut(&mut plan).unwrap().renew_at = token_url.into();
-    }
-    Ok(plan)
-}
-
 /// Sign in with the user's browser. `fresh`: another account, registered anew.
 pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     let store = Store::usual()?;
@@ -748,6 +632,8 @@ pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url.as_str()]).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
+    #[cfg(target_os = "android")]
+    crate::settings_window::notify_open_url(url.as_str());
     let wait = wait_for_browser(listener, attempt.state.clone(), s.client.clone());
     let (code, client) = tokio::time::timeout(Duration::from_secs(900), wait).await.context("等待登录超时")??;
 
@@ -802,57 +688,16 @@ pub async fn logout() -> Result<()> {
     Ok(())
 }
 
-pub fn registered() -> bool {
-    Store::usual().and_then(|store| store.load()).is_ok_and(|s| s.is_some_and(|s| !s.client.is_empty()))
-}
-
 /// Somebody is signed in and has agreed to the use of the plan. Does not go online.
 pub fn signed_in() -> bool {
     Plan::open().is_ok()
 }
 
-/// Non-secret account summary for UI display.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct AccountInfo {
-    pub signed_in: bool,
-    pub email: String,
-    pub client_id: String,
-    pub expires_in_s: i64,
-    pub has_direct_scope: bool,
-    pub error: String,
-}
-
-/// Read-only account summary without going online or exposing any token.
-pub fn account_info() -> AccountInfo {
-    let store = match Store::usual() {
-        Ok(s) => s,
-        Err(e) => {
-            return AccountInfo {
-                error: format!("{e:#}"),
-                ..Default::default()
-            };
-        }
-    };
-    match store.load() {
-        Ok(Some(s)) => {
-            let has_direct = s.scopes.iter().any(|x| x == DIRECT);
-            let active = !s.refresh.is_empty() && has_direct;
-            let expires_in_s = if active { s.left().max(0) } else { 0 };
-            AccountInfo {
-                signed_in: active,
-                email: if active { s.email } else { String::new() },
-                client_id: s.client,
-                expires_in_s,
-                has_direct_scope: has_direct,
-                error: String::new(),
-            }
-        }
-        Ok(None) => AccountInfo::default(),
-        Err(e) => AccountInfo {
-            error: format!("{e:#}"),
-            ..Default::default()
-        },
-    }
+/// Whose account it is, as the user knows it; empty if that was not told. None: nobody is signed in.
+pub fn mail() -> Option<String> {
+    let p = Plan::open().ok()?;
+    let s = p.saved.lock().unwrap();
+    Some(s.email.clone())
 }
 
 /// One line for `check`; does not go online.
@@ -866,6 +711,7 @@ pub fn status() -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fast::Why;
 
     /// A small web server on this machine. `f` gets each request (head and body) and says what to answer.
     pub async fn server(f: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> String {
@@ -909,20 +755,6 @@ pub mod tests {
         (again(&dir, renew_at), dir)
     }
 
-    #[test]
-    fn fit_enforces_stream_true_when_false_or_missing() {
-        let store = Store(std::env::temp_dir().join(format!("sayhand-fit-{}.dat", std::process::id())));
-        let plan = Plan::with(store, Saved::default()).unwrap();
-        let mut b_false = json!({"model": "gpt-6.1-terra", "stream": false, "tools": [], "input": "hi"});
-        plan.fit(&mut b_false).unwrap();
-        assert_eq!(b_false["stream"], json!(true));
-        assert!(b_false["tools"].as_array().unwrap().iter().any(|t| t["type"] == "namespace" && t["name"] == "pc"));
-
-        let mut b_missing = json!({"model": "gpt-6.1-terra", "tools": [], "input": [{"role": "user", "content": "hi"}]});
-        plan.fit(&mut b_missing).unwrap();
-        assert_eq!(b_missing["stream"], json!(true));
-    }
-
     /// A second program with the same sign-in.
     fn again(dir: &std::path::Path, renew_at: &str) -> Arc<Plan> {
         let store = Store(dir.join("chatgpt.dat"));
@@ -930,6 +762,25 @@ pub mod tests {
         let mut p = Plan::with(store, s).unwrap();
         Arc::get_mut(&mut p).unwrap().renew_at = renew_at.into();
         p
+    }
+
+    #[tokio::test]
+    async fn a_new_token_can_be_had_before_the_old_one_ends() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = n.clone();
+        let url = server(move |_| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            (200, json!({"access_token": format!("new{n}"), "refresh_token": "r2", "token_type": "Bearer", "expires_in": 3600, "earliest_refresh_at": if n == 2 { now() + 1800 } else { 0 }}).to_string())
+        })
+        .await;
+        let (p, dir) = signed_in("early", 3000, &url);
+        p.bearer().await.unwrap();
+        assert_eq!(token(&p), "old", "it would do for a long time");
+        assert!(p.renew_early().await.unwrap() && token(&p) == "new1");
+        assert!(p.renew_early().await.unwrap() && token(&p) == "new2");
+        assert!(!p.renew_early().await.unwrap() && token(&p) == "new2", "OpenAI has said that it is too early");
+        assert_eq!((n.load(std::sync::atomic::Ordering::SeqCst), token(&again(&dir, &url))), (2, "new2".into()), "and it is kept");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn token(p: &Plan) -> String {
@@ -1094,6 +945,26 @@ pub mod tests {
         assert_eq!(wait.await.unwrap().unwrap(), ("c1".into(), "oaiapp_1".into()));
     }
 
+    #[tokio::test]
+    async fn a_refused_fast_tier_is_told_once() {
+        let (plan, dir) = signed_in("slowed", 3600, "");
+        let mut b = json!({"service_tier": "fast"});
+        plan.fit(&mut b).unwrap();
+        assert!(b["service_tier"] == "priority" && plan.fast.news().is_none());
+        let error = json!({"code": "unsupported", "param": "service_tier", "message": "not on this plan"});
+        let (used, no) = (bearer("old").unwrap(), json!({"error": error}).to_string());
+        assert!(plan.refused(StatusCode::BAD_REQUEST, &no, &mut b, &used, &mut false).await.unwrap() && b.get("service_tier").is_none());
+        assert_eq!(plan.fast.news(), Some((Some(Why::Refused), "unsupported not on this plan".into())));
+        // the same again on the open connection is nothing new
+        plan.told(&error).unwrap();
+        assert_eq!(plan.fast.news(), None);
+        // and it is not asked for again
+        let mut b = json!({"service_tier": "fast"});
+        plan.fit(&mut b).unwrap();
+        assert!(b.get("service_tier").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn answers_of_the_server_are_understood_in_every_shape() {
         let c = |v: Value| trouble(&v).code;
@@ -1104,6 +975,8 @@ pub mod tests {
         let m = json!({"models": [{"slug": "gpt-6.1-terra", "display_name": "Terra", "visibility": "list"}, {"slug": "x", "display_name": "X", "visibility": "hide"}]});
         assert_eq!(listed(&m).unwrap(), [("gpt-6.1-terra".to_string(), "Terra".to_string())]);
         assert!(listed(&json!({"data": []})).is_err());
+        let m = json!({"models": [{"slug": "a", "service_tiers": [{"id": "priority", "name": "Fast"}]}, {"slug": "b", "service_tiers": []}, {"slug": "c"}]});
+        assert_eq!(with_tiers(&m), [("a".to_string(), true), ("b".to_string(), false)], "of the last one nothing is known");
     }
 
     #[test]
@@ -1115,219 +988,5 @@ pub mod tests {
         s.take(&json!({"access_token": "b", "refresh_token": "q", "token_type": "bearer", "expires_in": 3600, "earliest_refresh_at": at})).unwrap();
         assert_eq!(s.renew_from, chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp());
         assert!(s.left() > 3590);
-    }
-
-    #[cfg(target_os = "macos")]
-    pub async fn m4_oauth_roundtrip_test() -> Result<()> {
-        use crate::auth::Auth;
-        use crate::config::{Api, Budget, Price, Provider};
-        use crate::ledger::Ledger;
-        use crate::prompts::{Case, Prompts};
-        use crate::vision::{Ask, ModelEv, Vision};
-
-        let dir = std::env::temp_dir().join(format!("sayhand-m4-oauth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Store(dir.join("chatgpt.dat"));
-        let mut s = store.for_login(true).await?;
-        let attempt = Attempt::new();
-
-        // 1. Loopback redirect + PKCE S256 authorize URL
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let redirect = format!("http://127.0.0.1:{port}{BACK}");
-        let auth_url = attempt.url(&s, &redirect)?;
-        let q: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
-        assert_eq!(q["code_challenge_method"], "S256");
-        let expected_challenge = B64.encode(wincrypt::sha256(attempt.verifier.as_bytes()));
-        assert_eq!(q["code_challenge"], expected_challenge);
-
-        let wait_task = tokio::spawn(wait_for_browser(listener, attempt.state.clone(), s.client.clone()));
-        let cb_url = format!("http://127.0.0.1:{port}{BACK}?code=m4-code-1&state={}&client_id=oaiapp_m4", attempt.state);
-        let cb_html = reqwest::get(&cb_url).await?.text().await?;
-        assert!(cb_html.contains("登录成功") && !cb_html.contains("m4-code-1"));
-        let (code, client_id) = wait_task.await??;
-        assert_eq!((code.as_str(), client_id.as_str()), ("m4-code-1", "oaiapp_m4"));
-        s.client = client_id;
-
-        // 2. Real ephemeral RSA-2048 signed JWT + JWKS verification via macOS Security.framework
-        let header = B64.encode(r#"{"alg":"RS256","kid":"m4-k1","typ":"JWT"}"#);
-        let t_now = now();
-        let claims = json!({
-            "iss": ISSUER,
-            "aud": ["oaiapp_m4"],
-            "sub": "user-m4",
-            "email": "m4-test@example.invalid",
-            "nonce": attempt.nonce,
-            "iat": t_now,
-            "exp": t_now + 3600,
-        });
-        let payload = B64.encode(claims.to_string());
-        let signing_input = format!("{header}.{payload}");
-        let (mod_bytes, exp_bytes, sig_bytes) = crate::macos::crypto_bridge::rsa_generate_and_sign_test(signing_input.as_bytes())
-            .context("ephemeral RSA-2048 sign failed")?;
-        let id_token = format!("{signing_input}.{}", B64.encode(&sig_bytes));
-        let jwks = json!({
-            "keys": [{
-                "kid": "m4-k1",
-                "kty": "RSA",
-                "alg": "RS256",
-                "n": B64.encode(&mod_bytes),
-                "e": B64.encode(&exp_bytes),
-            }]
-        });
-        let who = identity(&id_token, &jwks, &s.client, &attempt.nonce, t_now)?;
-        assert_eq!(who["sub"], "user-m4");
-        assert_eq!(who["email"], "m4-test@example.invalid");
-
-        // 3. Complete login -> Keychain-encrypted chatgpt.dat
-        let tok_resp = json!({
-            "access_token": "tok_init",
-            "refresh_token": "ref_1",
-            "token_type": "Bearer",
-            "expires_in": 3600,
-            "scope": SCOPES,
-        });
-        s.subject = who["sub"].as_str().unwrap().into();
-        s.email = who["email"].as_str().unwrap().into();
-        store.finish_login(&mut s, &tok_resp)?;
-        let raw_file = std::fs::read(&store.0)?;
-        assert!(!raw_file.windows(8).any(|w| w == b"tok_init"), "access token must be encrypted");
-        assert!(!raw_file.windows(5).any(|w| w == b"ref_1"), "refresh token must be encrypted");
-
-        // 4. Mock token refresh + Vision Responses endpoint (tests priority tier, namespace:pc, 401 rotation, revoke)
-        let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let saw_priority = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_namespace = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_revoke = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (rc, sp, sn, sr) = (refresh_count.clone(), saw_priority.clone(), saw_namespace.clone(), saw_revoke.clone());
-        let base = server(move |req| {
-            let (head, body) = req.split_once("\r\n\r\n").unwrap_or((req, ""));
-            let first = head.lines().next().unwrap_or("");
-            if first.contains("/oauth/token") {
-                let n = rc.fetch_add(1, Relaxed) + 1;
-                std::thread::sleep(Duration::from_millis(80));
-                return (200, json!({
-                    "access_token": format!("tok_rot_{n}"),
-                    "refresh_token": format!("ref_{}", n + 1),
-                    "token_type": "Bearer",
-                    "expires_in": 3600,
-                }).to_string());
-            }
-            if first.contains("/oauth/revoke") {
-                sr.store(true, Relaxed);
-                return (200, "{}".into());
-            }
-            if first.contains("/v1/responses") {
-                let low = head.to_lowercase();
-                if low.contains("authorization: bearer tok_init") {
-                    return (401, json!({"error": {"code": "token_expired"}}).to_string());
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(body) {
-                    if v["service_tier"] == "priority" {
-                        sp.store(true, Relaxed);
-                    }
-                    if v["tools"].as_array().is_some_and(|a| a.iter().any(|t| t["type"] == "namespace" && t["name"] == "pc")) {
-                        sn.store(true, Relaxed);
-                    }
-                }
-                let ev = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 5}}});
-                return (200, format!("data: {ev}\n\n"));
-            }
-            (404, "not found".into())
-        }).await;
-
-        let loaded = store.load()?.context("reload saved")?;
-        let mut plan = Plan::with(store.clone(), loaded)?;
-        Arc::get_mut(&mut plan).unwrap().renew_at = format!("{base}oauth/token");
-        let plan2 = {
-            let l2 = store.load()?.unwrap();
-            let mut p2 = Plan::with(store.clone(), l2)?;
-            Arc::get_mut(&mut p2).unwrap().renew_at = format!("{base}oauth/token");
-            p2
-        };
-
-        let vision = Vision {
-            http: crate::vision::client()?,
-            auth: Auth::Plan(plan.clone()),
-            provider: Provider {
-                api: Api::OpenAi,
-                url: format!("{base}v1"),
-                model: "gpt-test".into(),
-                tier: "fast".into(),
-                ..Default::default()
-            },
-            quality: 80,
-            prompts: Arc::new(Prompts::default()),
-            case: Case {
-                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
-                ask_first: false, elevated: false, whole: true, film: false, open_task: false,
-                memory: false, records: false, english: false,
-            },
-            line: None,
-        };
-        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?.on_plan(true);
-        let hold = ledger.hold("gpt-test", "fast", 0).context("ledger hold")?;
-        let mut got_end = false;
-        vision.ask(Ask::quick("M4 OAuth test".into(), (false, false)), hold, |_, ev| {
-            if matches!(ev, ModelEv::End { .. }) {
-                got_end = true;
-            }
-        }).await;
-        assert!(got_end, "Vision call on Auth::Plan should succeed after 401 rotation");
-        assert!(saw_priority.load(Relaxed), "expected service_tier=priority");
-        assert!(saw_namespace.load(Relaxed), "expected tools namespace=pc");
-        assert_eq!(refresh_count.load(Relaxed), 1, "expected 1 refresh on 401");
-
-        // 5. Concurrent refresh across two Plan instances shares ONE refresh under POSIX flock
-        let mut s_exp = store.load()?.unwrap();
-        s_exp.until = now() + 5;
-        store.save(&s_exp)?;
-        *plan.saved.lock().unwrap() = s_exp.clone();
-        *plan2.saved.lock().unwrap() = s_exp;
-        let (b1, b2) = tokio::join!(plan.bearer(), plan2.bearer());
-        assert_eq!(b1?.to_str()?, "Bearer tok_rot_2");
-        assert_eq!(b2?.to_str()?, "Bearer tok_rot_2");
-        assert_eq!(refresh_count.load(Relaxed), 2, "concurrent callers must share one refresh under flock");
-
-        // 6. Revoke & sign out
-        let (st, _) = post(&http()?, &format!("{base}oauth/revoke"), &[("token", "ref_3"), ("client_id", "oaiapp_m4")]).await?;
-        assert!(st.is_success() && saw_revoke.load(Relaxed));
-        let mut s_out = store.load()?.unwrap();
-        s_out.sign_out();
-        store.save(&s_out)?;
-        assert!(store.load()?.unwrap().refresh.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-        println!("[M4] Part E ChatGPT OAuth/PKCE/RS256/Vision/401-rotation/flock-refresh/revoke OK");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn login_with_callback_emits_pkce_url_and_honors_cancel() {
-        let dir = std::env::temp_dir().join(format!("sayhand-cb-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Store(dir.join("chatgpt.dat"));
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
-
-        let task = tokio::spawn(async move {
-            login_with_store_and_endpoints(store, true, AUTHORIZE, TOKEN, KEYS, &mut cancel_rx, move |u| {
-                let _ = url_tx.send(u);
-            })
-            .await
-        });
-
-        let url = tokio::time::timeout(Duration::from_secs(3), url_rx).await.unwrap().unwrap();
-        let parsed = Url::parse(&url).unwrap();
-        let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-        assert_eq!(q["code_challenge_method"], "S256");
-        assert!(q["redirect_uri"].starts_with("http://127.0.0.1:"));
-        assert!(q["redirect_uri"].ends_with(BACK));
-        assert!(q["scope"].contains(DIRECT));
-
-        let _ = cancel_tx.send(());
-        let err = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().err().unwrap();
-        assert!(err.to_string().contains("已取消登录"), "{err:#}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

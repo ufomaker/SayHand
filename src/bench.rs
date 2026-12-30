@@ -1,6 +1,8 @@
 //! Click accuracy and latency on still test pages, through the same request code the real loop uses.
 use crate::action::Action;
 use crate::config::{Api, Config};
+use crate::conversation::Line;
+use crate::wire::Service;
 use crate::vision::{Ask, Vision, ModelEv, client};
 use crate::frame::{Frame, to_native};
 use crate::auth::Auth;
@@ -18,12 +20,14 @@ pub fn percentile(v: &mut [u64], p: f64) -> u64 {
     if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p).round() as usize] }
 }
 
-pub async fn run(cfg: Config, auth: Auth, prompts: Prompts, meta: &Path, dir: &Path, limit: Option<usize>) -> Result<()> {
+pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts: Prompts, meta: &Path, dir: &Path, limit: Option<usize>) -> Result<()> {
     let pages: Value = serde_json::from_str(&std::fs::read_to_string(meta)?)?;
     let logs = Path::new(&cfg.log.dir);
     let log = Log::open(logs, true)?;
     let ledger = Ledger::open(&logs.join("costs.jsonl"), cfg.budget.for_tests(), cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
-    let vision = Vision { http: client()?, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api == Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ..Case::default() }, line: None };
+    let http = client()?;
+    let line = service.map(|s| Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(Some(s)));
+    let vision = Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api != Api::OpenAi, twice: cfg.provider.second_look, ..Case::default() }, line };
     let mut sent = (0, 0);
     let mut closer = 0;
     vision.warm().await;

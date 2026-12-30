@@ -1,0 +1,333 @@
+//! Android `InputSink` + screen/pointer/annotation JNI bridge (`com.ufomaker.sayhand.SayHandActionBridge`).
+//! Lets the exact upstream `src/agent.rs` + `src/executor.rs` drive Android Accessibility gestures,
+//! AppLauncher, PointerOverlay, AnnotationOverlay, and on-demand Accessibility screenshots.
+
+use crate::input::{Button, InputSink};
+use jni::objects::{Global, JClass, JString, JValue};
+use jni::{Env, JavaVM, jni_sig, jni_str};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+struct ActionBridge {
+    vm: JavaVM,
+    cls: Global<JClass<'static>>,
+}
+
+unsafe impl Send for ActionBridge {}
+unsafe impl Sync for ActionBridge {}
+
+static BRIDGE: OnceLock<ActionBridge> = OnceLock::new();
+static CURSOR: OnceLock<Mutex<(i32, i32)>> = OnceLock::new();
+
+fn cursor_slot() -> &'static Mutex<(i32, i32)> {
+    CURSOR.get_or_init(|| Mutex::new((0, 0)))
+}
+
+pub fn init_bridge(env: &mut Env) -> anyhow::Result<()> {
+    if BRIDGE.get().is_some() {
+        return Ok(());
+    }
+    let vm = env.get_java_vm()?;
+    let cls = env.find_class(jni_str!("com/ufomaker/sayhand/SayHandActionBridge"))?;
+    let global = env.new_global_ref(cls)?;
+    let _ = BRIDGE.set(ActionBridge { vm, cls: global });
+    Ok(())
+}
+
+pub fn cursor() -> (i32, i32) {
+    cursor_slot().lock().map(|g| *g).unwrap_or((0, 0))
+}
+
+fn call_bool(name: &'static str, sig: &'static str, args: &[JValue<'_>]) -> bool {
+    let Some(b) = BRIDGE.get() else { return false };
+    b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
+        let name_c = std::ffi::CString::new(name).unwrap_or_default();
+        let sig_c = std::ffi::CString::new(sig).unwrap_or_default();
+        let m = env.call_static_method(
+            &b.cls,
+            unsafe { jni::strings::JNIStr::from_cstr_unchecked(&name_c) },
+            unsafe { jni::signature::RuntimeMethodSignature::from_str(sig).unwrap() }.method_signature(),
+            args,
+        );
+        let _ = sig_c;
+        match m {
+            Ok(v) => v.z(),
+            Err(_) => {
+                env.exception_clear();
+                Ok(false)
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub fn request_a11y_screenshot() -> bool {
+    call_bool("requestScreenshot", "()Z", &[])
+}
+
+pub fn foreground_id() -> u64 {
+    let Some(b) = BRIDGE.get() else { return 0 };
+    b.vm.attach_current_thread(|env| -> Result<i64, jni::errors::Error> {
+        match env.call_static_method(&b.cls, jni_str!("foregroundId"), jni_sig!("()J"), &[]) {
+            Ok(v) => v.j(),
+            Err(_) => {
+                env.exception_clear();
+                Ok(0)
+            }
+        }
+    })
+    .unwrap_or(0) as u64
+}
+
+pub fn is_own_app_foreground() -> bool {
+    call_bool("isOwnAppForeground", "()Z", &[])
+}
+
+pub fn pointer_move(x: i32, y: i32) {
+    let Some(b) = BRIDGE.get() else { return };
+    let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        let _ = env.call_static_method(
+            &b.cls,
+            jni_str!("pointerMove"),
+            jni_sig!("(II)V"),
+            &[JValue::Int(x), JValue::Int(y)],
+        );
+        if env.exception_check() {
+            env.exception_clear();
+        }
+        Ok(())
+    });
+}
+
+pub fn pointer_press(x: i32, y: i32) {
+    let Some(b) = BRIDGE.get() else { return };
+    let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        let _ = env.call_static_method(
+            &b.cls,
+            jni_str!("pointerPress"),
+            jni_sig!("(II)V"),
+            &[JValue::Int(x), JValue::Int(y)],
+        );
+        if env.exception_check() {
+            env.exception_clear();
+        }
+        Ok(())
+    });
+}
+
+pub fn pointer_hide() {
+    let Some(b) = BRIDGE.get() else { return };
+    let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        let _ = env.call_static_method(&b.cls, jni_str!("pointerHide"), jni_sig!("()V"), &[]);
+        if env.exception_check() {
+            env.exception_clear();
+        }
+        Ok(())
+    });
+}
+
+pub fn annotate_json(json: &str) {
+    let Some(b) = BRIDGE.get() else { return };
+    let text = json.to_string();
+    let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        let js: JString = env.new_string(&text)?;
+        let _ = env.call_static_method(
+            &b.cls,
+            jni_str!("onAnnotate"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&js)],
+        );
+        if env.exception_check() {
+            env.exception_clear();
+        }
+        Ok(())
+    });
+}
+
+fn call_str_bool(method: &'static str, text: &str) -> bool {
+    let Some(b) = BRIDGE.get() else { return false };
+    let owned = text.to_string();
+    let method_c = std::ffi::CString::new(method).unwrap_or_default();
+    b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
+        let js = env.new_string(&owned)?;
+        let m = env.call_static_method(
+            &b.cls,
+            unsafe { jni::strings::JNIStr::from_cstr_unchecked(&method_c) },
+            jni_sig!("(Ljava/lang/String;)Z"),
+            &[JValue::Object(&js)],
+        );
+        match m {
+            Ok(v) => v.z(),
+            Err(_) => {
+                env.exception_clear();
+                Ok(false)
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+fn dispatch_tap(x: i32, y: i32, long_press: bool) -> bool {
+    let Some(b) = BRIDGE.get() else { return false };
+    b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
+        let m = env.call_static_method(
+            &b.cls,
+            jni_str!("tap"),
+            jni_sig!("(IIZ)Z"),
+            &[JValue::Int(x), JValue::Int(y), JValue::Bool(long_press)],
+        );
+        match m {
+            Ok(v) => v.z(),
+            Err(_) => {
+                env.exception_clear();
+                Ok(false)
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+fn dispatch_swipe(x0: i32, y0: i32, x1: i32, y1: i32, dur_ms: i32) -> bool {
+    let Some(b) = BRIDGE.get() else { return false };
+    b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
+        let m = env.call_static_method(
+            &b.cls,
+            jni_str!("swipe"),
+            jni_sig!("(IIIII)Z"),
+            &[JValue::Int(x0), JValue::Int(y0), JValue::Int(x1), JValue::Int(y1), JValue::Int(dur_ms)],
+        );
+        match m {
+            Ok(v) => v.z(),
+            Err(_) => {
+                env.exception_clear();
+                Ok(false)
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+fn dispatch_key(name: &str) -> bool {
+    call_str_bool("pressKey", name)
+}
+
+/// Real Android `InputSink` backing `src/executor.rs`.
+pub struct AndroidInput {
+    pos: (i32, i32),
+    left_down: Option<((i32, i32), Instant)>,
+    utf16_buf: Vec<u16>,
+}
+
+impl Default for AndroidInput {
+    fn default() -> Self {
+        Self {
+            pos: cursor(),
+            left_down: None,
+            utf16_buf: Vec::new(),
+        }
+    }
+}
+
+impl AndroidInput {
+    fn flush_text(&mut self) -> bool {
+        if self.utf16_buf.is_empty() {
+            return true;
+        }
+        let s = String::from_utf16_lossy(&self.utf16_buf);
+        self.utf16_buf.clear();
+        call_str_bool("inputText", &s)
+    }
+}
+
+impl InputSink for AndroidInput {
+    fn cursor(&self) -> (i32, i32) {
+        self.pos
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) -> bool {
+        self.pos = (x, y);
+        if let Ok(mut g) = cursor_slot().lock() {
+            *g = (x, y);
+        }
+        pointer_move(x, y);
+        true
+    }
+
+    fn button(&mut self, b: Button, down: bool) -> bool {
+        self.flush_text();
+        match (b, down) {
+            (Button::Left, true) => {
+                self.left_down = Some((self.pos, Instant::now()));
+                true
+            }
+            (Button::Left, false) => {
+                let Some((start, at)) = self.left_down.take() else {
+                    return dispatch_tap(self.pos.0, self.pos.1, false);
+                };
+                let dx = self.pos.0 - start.0;
+                let dy = self.pos.1 - start.1;
+                if dx.abs() >= 24 || dy.abs() >= 24 {
+                    let dur = at.elapsed().as_millis().clamp(180, 600) as i32;
+                    dispatch_swipe(start.0, start.1, self.pos.0, self.pos.1, dur)
+                } else {
+                    let is_long = at.elapsed().as_millis() >= 450;
+                    dispatch_tap(self.pos.0, self.pos.1, is_long)
+                }
+            }
+            (Button::Right, false) => dispatch_tap(self.pos.0, self.pos.1, true),
+            _ => true,
+        }
+    }
+
+    fn key(&mut self, vk: u16, down: bool) -> bool {
+        if !down {
+            return true;
+        }
+        self.flush_text();
+        match vk {
+            0x0D => dispatch_key("enter"),
+            0x08 => dispatch_key("backspace"),
+            0x1B => dispatch_key("back"),
+            0x5B | 0x5C => dispatch_key("home"),
+            0x09 => dispatch_key("tab"),
+            _ => true,
+        }
+    }
+
+    fn unicode(&mut self, unit: u16) -> bool {
+        self.utf16_buf.push(unit);
+        // Flush on newline or when a complete non-high-surrogate BMP character arrives.
+        let is_high_surrogate = (0xD800..=0xDBFF).contains(&unit);
+        if !is_high_surrogate {
+            return self.flush_text();
+        }
+        true
+    }
+
+    fn wheel(&mut self, delta: i32) -> bool {
+        self.flush_text();
+        let (x, y) = self.pos;
+        let dy = if delta > 0 { 360 } else { -360 };
+        let y0 = (y - dy / 2).max(120);
+        let y1 = (y + dy / 2).max(120);
+        dispatch_swipe(x, y0, x, y1, 260)
+    }
+
+    fn foreground(&self) -> u64 {
+        foreground_id()
+    }
+
+    fn release_but(&mut self, _keys: &[u16], _button: Option<Button>) {
+        self.flush_text();
+        self.left_down = None;
+    }
+
+    fn is_front_app(&self, name: &str) -> bool {
+        call_str_bool("isFrontApp", name)
+    }
+
+    fn open_app(&mut self, name: &str) -> Option<bool> {
+        self.flush_text();
+        Some(call_str_bool("openApp", name))
+    }
+}
