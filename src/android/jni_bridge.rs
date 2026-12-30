@@ -21,16 +21,19 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeInit<'caller>
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     files_dir: JString<'caller>,
-) {
+) -> JString<'caller> {
     init_logger();
-    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
         let dir = jstr(env, &files_dir)?;
         let _ = wincrypt::init_keystore(env);
         let _ = input::init_bridge(env);
         if !dir.is_empty() {
             runtime::start(&dir);
         }
-        Ok(())
+        JString::from_str(
+            env,
+            serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }).to_string(),
+        )
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -110,6 +113,58 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetDisplayInf
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateA1Status<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    accessibility: JString<'caller>,
+    media_projection: JString<'caller>,
+    overlay: JString<'caller>,
+    ball_running: jboolean,
+    capturing: jboolean,
+) {
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let a11y = jstr(env, &accessibility)?;
+        let mp = jstr(env, &media_projection)?;
+        let ov = jstr(env, &overlay)?;
+        permissions::update_a1_status(a11y, mp, ov, ball_running, capturing);
+        capture::set_capturing(capturing);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateVoiceStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    mic_permission: JString<'caller>,
+    notif_permission: JString<'caller>,
+    service_running: jboolean,
+    _sample_rate: jint,
+) {
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let mic = jstr(env, &mic_permission)?;
+        let notif = jstr(env, &notif_permission)?;
+        permissions::update_voice_status(mic, notif, service_running);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateKeepAliveStatus<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    battery_exempt: jboolean,
+) {
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        permissions::update_keep_alive_status(battery_exempt);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetCapturing<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -126,28 +181,37 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetCapturing<
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushRgbaFrame<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
-    buf: JByteBuffer<'caller>,
     w: jint,
     h: jint,
     row_stride: jint,
     pixel_stride: jint,
-) -> jboolean {
-    let outcome = unowned_env.with_env(|env| -> Result<jboolean, jni::errors::Error> {
+    buf: JByteBuffer<'caller>,
+    offset: jint,
+    display_x: jint,
+    display_y: jint,
+    display_index: jint,
+) -> jni::sys::jlong {
+    let outcome = unowned_env.with_env(|env| -> Result<jni::sys::jlong, jni::errors::Error> {
         let addr = env.get_direct_buffer_address(&buf)?;
         let cap = env.get_direct_buffer_capacity(&buf)?;
-        let slice = unsafe { std::slice::from_raw_parts(addr, cap) };
-        let ok = capture::push_rgba_frame(
+        let off = offset.max(0) as usize;
+        if off >= cap {
+            return Ok(-1);
+        }
+        let slice = unsafe { std::slice::from_raw_parts(addr.add(off), cap - off) };
+        match capture::push_rgba_frame(
             w.max(0) as u32,
             h.max(0) as u32,
             row_stride.max(0) as usize,
             pixel_stride.max(0) as usize,
             slice,
-            0,
-            0,
-            0,
-        )
-        .is_ok();
-        Ok(ok)
+            display_x,
+            display_y,
+            display_index.max(0) as usize,
+        ) {
+            Ok(count) => Ok(count as jni::sys::jlong),
+            Err(_) => Ok(-1),
+        }
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -271,16 +335,22 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushPcm16<'ca
     _class: JClass<'caller>,
     samples: JShortArray<'caller>,
     len: jint,
-) {
-    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+    _sample_rate: jint,
+) -> jni::sys::jfloat {
+    let outcome = unowned_env.with_env(|env| -> Result<jni::sys::jfloat, jni::errors::Error> {
         let n = len.max(0) as usize;
         if n == 0 {
-            return Ok(());
+            return Ok(0.0);
         }
         let mut buf = vec![0i16; n];
-        env.get_short_array_region(&samples, 0, &mut buf)?;
+        samples.get_region(env, 0, &mut buf)?;
+        let sum_sq: f64 = buf.iter().map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        }).sum();
+        let rms = (sum_sq / n as f64).sqrt().min(1.0) as f32;
         audio::android_push_pcm(&buf);
-        Ok(())
+        Ok(rms)
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

@@ -1,6 +1,17 @@
 # TASK_STATE
 
-## 当前状态（Android `android-v0.3.0-parity` 方向 A Stage 1 完成，未合并未推送）
+## 当前状态（Android `android-v0.3.0-parity` 方向 A Stage 2–3 完成，进入 Stage 4 构建验证）
+- **已完成 Stage 2–3：重构精简统一 Kotlin 适配层**：
+  - 新增 `SayHandActionBridge.kt`（`@JvmStatic` 回调无障碍 `tap`/`swipe`/`inputText`/`pressKey`、`AppLauncher.openApp`、`isFrontApp`/`foregroundId`/`isOwnAppForeground`、`requestScreenshot`、`pointerMove`/`pointerPress`/`pointerHide`、`onAnnotate`）；
+  - 重写 `SettingsActivity.kt` 为 WebView 宿主，直接加载上游 1:1 `assets/settings.html`（`nativeSettingsHtml()` + `AndroidSettings.postMessage` + 50ms 轮询 `nativeSettingsPollMessages()`）；
+  - 精简重写 `SayHandCore.kt`、`VoiceForegroundService.kt`（16kHz MONO PCM16 直喂 `nativePushPcm16`）、`MainActivity.kt`、`FloatingBallService.kt`（Skydive 静默执行：仅回复/确认/错误进 `SubtitleStore`）；
+  - 同步对齐 `src/android/jni_bridge.rs` 保留 `nativeUpdateA1Status`/`nativeUpdateVoiceStatus`/`nativeUpdateKeepAliveStatus`/`nativePushRgbaFrame`（9 参）/`nativePushPcm16`（3 参返回值）；
+  - 删除 `AgentRunner.kt`、`ModelPresets.kt`、`MiniCpmAudioPlayer.kt`；全量 grep 检查 `ZERO_STALE_REFS`。
+- **下一步（Stage 4）**：升版 `1.0.29 (vc36)`，验证 `cargo check --bin sayhand` + `PROFILE=release ./scripts/build-android.sh`，若真机重连则装机截屏核验，最终本地合并回 `android-port`（未授权不推送）。
+
+---
+
+## 历史状态（Android `android-v0.3.0-parity` 方向 A Stage 1 完成，未合并未推送）
 - **已完成 Stage 1：Android Rust 核心 1:1 统一至上游 Windows `v0.3.0` (`b4b66d0`)**：
   - 合入 `upstream/main` (`b4b66d0`)，26 处冲突全部按 1:1 口径解决；
   - 删除 `src/gemini_live.rs`、`src/minicpm_duplex.rs` 与旧版 `src/android/{agent_loop,voice,settings,account,quota_bridge}.rs`；
