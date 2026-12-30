@@ -46,6 +46,8 @@ pub fn vk(name: &str) -> Option<u16> {
         "\\" => 0xDC,
         "]" => 0xDD,
         "'" => 0xDE,
+        // the one of the number pad: it is the same on every keyboard, and needs no shift
+        "*" | "multiply" => 0x6A,
         _ => {
             let b = name.as_bytes();
             match b {
@@ -215,6 +217,7 @@ mod tests {
         assert_eq!((pretty("ctrl+alt+f9"), modifier_names(5)), ("Ctrl+Alt+F9".into(), "Ctrl、Shift".into()));
         assert_eq!(Combo::parse("win+r").unwrap().keys, vec![WIN, b'R' as u16]);
         assert!(Combo::parse("ctrl+banana").is_err());
+        assert_eq!(Combo::parse("*").unwrap().keys, vec![0x6A]);
         assert_eq!((to_hold("f8"), to_hold(" Right Ctrl "), to_hold("mouse5")), (Some(Hold::Key(0x77)), Some(Hold::Key(RIGHT_CTRL)), Some(Hold::Key(MOUSE5))));
         assert_eq!((to_hold("right_option"), to_hold("Right Option"), to_hold("roption"), to_hold("ctrl+option")), (Some(Hold::Key(RIGHT_ALT)), Some(Hold::Key(RIGHT_ALT)), Some(Hold::Key(RIGHT_ALT)), Some(Hold::Mods(3))));
         assert_eq!((to_hold("Ctrl + Alt"), to_hold("win+ctrl"), to_hold("alt+shift")), (Some(Hold::Mods(3)), Some(Hold::Mods(9)), Some(Hold::Mods(6))));

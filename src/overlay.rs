@@ -68,7 +68,7 @@ pub enum Press {
     Mic,
     /// The little cross: the ball goes, and nobody is listened to any more.
     Hide,
-    /// Where the user types. It gets its clicks itself.
+    /// Where the user types, and the strip around it. Both get their clicks themselves.
     Field,
 }
 
@@ -85,6 +85,11 @@ impl StopButton {
 
     pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
         *self.0.lock().unwrap() = all;
+    }
+
+    /// Where what they are on ends.
+    pub fn bottom(&self) -> Option<i32> {
+        self.0.lock().unwrap().iter().map(|b| b.1[3]).max()
     }
 
     pub fn at(&self, x: i32, y: i32) -> Option<Press> {

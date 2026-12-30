@@ -127,10 +127,16 @@ fn menu(h: HWND, app: &App, at: (i32, i32), ball: bool) -> usize {
             }
             let _ = AppendMenuW(m, if possible { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(name));
         }
+        if ball {
+            crate::type_box::menu_opens();
+        }
         // otherwise it would stay open when the user clicks somewhere else
         let _ = SetForegroundWindow(h);
         let above = if ball { TPM_TOPALIGN } else { TPM_BOTTOMALIGN };
         let picked = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON | above).0, at.0, at.1, h, None);
+        if ball {
+            crate::type_box::menu_closed(h, picked.0 != 0);
+        }
         let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
         picked.0 as usize
@@ -161,8 +167,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         BALL => {
             let mut p = POINT::default();
             let _ = unsafe { GetCursorPos(&mut p) };
-            // clear of the ball, which is always above everything else
-            picked(&app, menu(h, &app, (p.x, p.y + 6), true));
+            // clear of the ball and what is beside it: a press there is one on the ball, whatever lies on it
+            let y = app.buttons.bottom().map_or(p.y, |b| b.max(p.y)) + 6;
+            picked(&app, menu(h, &app, (p.x, y), true));
         }
         AGAIN => {
             app.hide(false);

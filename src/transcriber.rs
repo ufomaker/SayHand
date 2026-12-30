@@ -1,13 +1,14 @@
 //! Turns a recording into text, for whoever has no model that listens all the time: a piece of speech between two pauses, or the whole of it.
 //!
-//! Two services are known. For another one (or for a program on this computer) `config::Api` gets a name for it, and `request` and `text`
-//! below say how it is asked and where in its answer the words are; everything else stays as it is.
+//! Two services are known: `request` and `text` below say how they are asked and where in the answer the words are. For any other one, and
+//! for a program on this computer, `hearing` finds that out.
 use crate::audio::{RATE, peak};
 use crate::config::{Api, Transcribe, at};
 use crate::key::Key;
 use crate::ledger::Ledger;
 use crate::log::Log;
 use crate::level_meter::VOICE;
+use crate::hearing::Heard;
 use crate::write_along::Along;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// DeepSeek takes at most 120 seconds at a time. What is longer goes in pieces of at most this many samples.
 const PIECE: usize = 110 * RATE as usize;
+/// The same for a service nobody here knows.
+const SHORT: usize = 50 * RATE as usize;
 /// A piece ends at the quietest place within so much of its end.
 const SEARCH: usize = 20 * RATE as usize;
 /// As quiet for this long: a pause between two words.
@@ -49,13 +52,13 @@ pub fn speaks(sound: &[i16]) -> bool {
 }
 
 /// Pieces that are short enough, cut where nobody is speaking. Together they are the whole.
-fn pieces(mut sound: &[i16]) -> Vec<&[i16]> {
+fn pieces(mut sound: &[i16], longest: usize) -> Vec<&[i16]> {
     let mut out = vec![];
-    while sound.len() > PIECE {
-        let loud: Vec<u64> = sound[PIECE - SEARCH..PIECE].chunks_exact(GRAIN).map(|g| g.iter().map(|&x| x.unsigned_abs() as u64).sum()).collect();
+    while sound.len() > longest {
+        let loud: Vec<u64> = sound[longest - SEARCH..longest].chunks_exact(GRAIN).map(|g| g.iter().map(|&x| x.unsigned_abs() as u64).sum()).collect();
         let n = PAUSE / GRAIN;
         let quiet = (0..=loud.len() - n).min_by_key(|&i| loud[i..i + n].iter().sum::<u64>()).expect("the search is longer than a pause");
-        let (piece, rest) = sound.split_at(PIECE - SEARCH + (quiet + n / 2) * GRAIN);
+        let (piece, rest) = sound.split_at(longest - SEARCH + (quiet + n / 2) * GRAIN);
         out.push(piece);
         sound = rest;
     }
@@ -74,7 +77,7 @@ pub fn join(all: &[String]) -> String {
     })
 }
 
-pub fn wav(sound: &[i16]) -> Vec<u8> {
+pub fn wav(sound: &[i16], rate: u32) -> Vec<u8> {
     let len = (sound.len() * 2) as u32;
     let mut b = Vec::with_capacity(44 + len as usize);
     b.extend(b"RIFF");
@@ -83,7 +86,7 @@ pub fn wav(sound: &[i16]) -> Vec<u8> {
     b.extend(16u32.to_le_bytes());
     // plain samples, one channel
     b.extend([1u16, 1].iter().flat_map(|v| v.to_le_bytes()));
-    b.extend([RATE, RATE * 2].iter().flat_map(|v| v.to_le_bytes()));
+    b.extend([rate, rate * 2].iter().flat_map(|v| v.to_le_bytes()));
     b.extend([2u16, 16].iter().flat_map(|v| v.to_le_bytes()));
     b.extend(b"data");
     b.extend(len.to_le_bytes());
@@ -92,9 +95,11 @@ pub fn wav(sound: &[i16]) -> Vec<u8> {
 }
 
 const BOUNDARY: &str = "----form-7d1f0c52a94be36880";
+/// The kind of body that `form` makes.
+pub const FORM: &str = "multipart/form-data; boundary=----form-7d1f0c52a94be36880";
 
 /// A form with these fields and the recording as its file.
-fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
+pub fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
     let mut b = vec![];
     for (name, value) in fields {
         // a line break would end the field too early
@@ -110,7 +115,7 @@ fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
 /// Where this service is asked, and the fields that go along with the recording.
 fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
     match to.api {
-        Api::OpenAi => {
+        Api::OpenAi | Api::Custom => {
             let mut fields = vec![("model", to.model.as_str())];
             fields.extend(to.languages.iter().map(|l| ("languages[]", l.as_str())));
             fields.extend(to.keywords.iter().map(|k| ("keywords[]", k.as_str())));
@@ -133,13 +138,30 @@ pub struct Transcriber {
     http: reqwest::Client,
     key: Key,
     to: Transcribe,
+    /// How the service wants to be asked that the user has brought along.
+    own: Option<Heard>,
     along: OnceLock<Along>,
     failures: AtomicU32,
 }
 
 impl Transcriber {
     pub fn new(to: Transcribe, key: Key) -> Result<Self> {
-        Ok(Self { http: crate::vision::client()?, key, to, along: OnceLock::new(), failures: AtomicU32::new(0) })
+        Ok(Self { http: crate::vision::client()?, key, to, own: None, along: OnceLock::new(), failures: AtomicU32::new(0) })
+    }
+
+    pub fn by(self, own: Option<Heard>) -> Self {
+        Self { own, ..self }
+    }
+
+    /// The line on which the words come while they are being said, if there is one.
+    fn line(&self, ledger: &Ledger) -> Option<&Along> {
+        let open = self.own.as_ref().and_then(|h| h.open(&self.to.model));
+        (open.is_some() || !self.to.streaming_model.is_empty()).then(|| {
+            self.along.get_or_init(|| match open {
+                Some(o) => Along::over(o, json!({}), self.to.usd_per_hour, self.key.clone(), ledger.clone()),
+                None => Along::new(self.to.clone(), self.key.clone(), ledger.clone()),
+            })
+        })
     }
 
     pub fn api(&self) -> crate::config::Api {
@@ -153,8 +175,7 @@ impl Transcriber {
 
     /// Whoever writes down what is said while it is being said; None: there is only this one, who needs the pauses.
     pub fn along(&self, ledger: &Ledger) -> Option<&Along> {
-        let there = !self.to.streaming_model.is_empty() && self.failures.load(Ordering::Relaxed) < HOPELESS;
-        there.then(|| self.along.get_or_init(|| Along::new(self.to.clone(), self.key.clone(), ledger.clone())))
+        self.line(ledger).filter(|_| self.failures.load(Ordering::Relaxed) < HOPELESS)
     }
 
     pub fn went_along(&self, well: bool) {
@@ -167,13 +188,17 @@ impl Transcriber {
 
     /// Open the connection ahead of the first recording.
     pub async fn warm(&self) {
-        let _ = self.http.get(at(&self.to.url, "models")).send().await;
+        let there = match &self.own {
+            Some(h) => h.address.strip_prefix("ws").map_or_else(|| h.address.clone(), |rest| format!("http{rest}")),
+            None => at(&self.to.url, "models"),
+        };
+        let _ = self.http.get(there).send().await;
     }
 
     /// All that was said, in one text. An error means that nothing of it is known, however many pieces came through.
     pub async fn write_down(&self, sound: &[i16], ledger: &Ledger, log: &Log) -> Result<String> {
         let t0 = Instant::now();
-        let all = pieces(sound);
+        let all = pieces(sound, self.longest());
         let n = all.len();
         let went = futures_util::future::try_join_all(all.into_iter().map(|p| self.one(p, ledger))).await;
         let ms = t0.elapsed().as_millis() as u64;
@@ -195,15 +220,37 @@ impl Transcriber {
     /// What was said between two pauses, or why that is not known.
     pub async fn piece(&self, sound: &[i16], ledger: &Ledger) -> Result<String, String> {
         // whoever whispers makes no pauses
-        let all = pieces(sound).into_iter().map(|p| self.one(p, ledger));
+        let all = pieces(sound, self.longest()).into_iter().map(|p| self.one(p, ledger));
         futures_util::future::try_join_all(all).await.map(|t| join(&t)).map_err(|e| self.key.redact(&format!("{e:#}")))
     }
 
+    /// So many samples at a time.
+    fn longest(&self) -> usize {
+        match &self.own {
+            // Alibaba takes a minute over a line and ten megabytes in a message; some take five megabytes, or 30 seconds without a word
+            Some(_) => SHORT,
+            None => PIECE,
+        }
+    }
+
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
+        if self.own.as_ref().is_some_and(|h| h.open(&self.to.model).is_some())
+            && let Some(line) = self.line(ledger)
+        {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let _ = tx.send(sound.to_vec());
+            drop(tx);
+            return Ok(line.write(rx, |_| ()).await?.text);
+        }
         let (url, fields) = request(&self.to);
-        let body = bytes::Bytes::from(form(&fields, &wav(sound)));
+        let body = bytes::Bytes::from(if self.own.is_none() { form(&fields, &wav(sound, RATE)) } else { vec![] });
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
-            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}")).body(body.clone()).send();
+            if let Some(h) = &self.own {
+                let key = self.key.bearer();
+                let asked = crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), &self.to.languages, sound);
+                return tokio::time::timeout(PATIENCE, asked).await.context("请求超时")?;
+            }
+            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body.clone()).send();
             let r = tokio::time::timeout(PATIENCE, r).await.context("请求超时")??;
             Ok((r.status(), tokio::time::timeout(PATIENCE, r.text()).await.context("回答中断")??))
         };
@@ -219,7 +266,8 @@ impl Transcriber {
         }
         let seconds = sound.len() as f64 / RATE as f64;
         ledger.charge("transcribe", seconds / 3600.0 * self.to.usd_per_hour, json!({"model": self.name(), "seconds": seconds}));
-        serde_json::from_str(&answer).ok().as_ref().and_then(text).context("响应中没有文字")
+        let words = if self.own.is_some() { crate::hearing::words } else { text };
+        serde_json::from_str(&answer).ok().as_ref().and_then(words).context("响应中没有文字")
     }
 }
 
@@ -313,19 +361,19 @@ pub mod tests {
 
     #[test]
     fn long_speech_is_cut_in_the_pauses_and_nothing_is_lost() {
-        assert_eq!(pieces(&speech(110.0)).len(), 1);
+        assert_eq!(pieces(&speech(110.0), PIECE).len(), 1);
         // pauses of half a second after 60, 105 and 200 seconds
         let mut s = speech(251.0);
         for at in [60, 105, 200] {
             s[at * S..at * S + S / 2].fill(3);
         }
-        let all = pieces(&s);
+        let all = pieces(&s, PIECE);
         assert_eq!(all.concat(), s, "every sample, in order");
         let mut ends: Vec<_> = all.iter().scan(0, |n, p| { *n += p.len(); Some(*n as f64 / S as f64) }).collect();
         assert_eq!(ends.pop(), Some(251.0));
         assert!((ends[0] - 105.25).abs() < 0.2 && (ends[1] - 200.25).abs() < 0.2 && ends.len() == 2, "{ends:?}");
         // nobody ever pauses: it still fits
-        assert!(pieces(&speech(400.0)).iter().all(|p| p.len() <= PIECE && p.len() >= PIECE - SEARCH || p.len() < PIECE));
+        assert!(pieces(&speech(400.0), PIECE).iter().all(|p| p.len() <= PIECE && p.len() >= PIECE - SEARCH || p.len() < PIECE));
     }
 
     #[test]
@@ -352,6 +400,62 @@ pub mod tests {
     fn pieces_are_put_together_as_they_are_written() {
         let j = |v: &[&str]| join(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(j(&["打开记事本，", " 然后写 hello", "world。", "", "好了"]), "打开记事本，然后写 hello world。好了");
+    }
+
+    #[tokio::test]
+    async fn a_service_of_the_users_own_is_asked_in_its_own_way() {
+        use crate::hearing::Way;
+        use crate::wire::tests::service;
+        let (url, asked) = service(|_| (200, "application/json", json!({"choices": [{"message": {"content": "打开记事本。"}}]}).to_string())).await;
+        let d = desk("own");
+        let own = Heard { address: format!("{url}/v1/chat/completions"), way: Way::Message, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &format!("{url}/v1")), Key::fake("k")).unwrap().by(Some(own));
+        assert!(t.along(&d.ledger).is_none(), "it writes nothing down before all of it is there");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本。");
+        // whatever is longer goes in shorter pieces than to a service that is known
+        t.write_down(&speech(70.0), &d.ledger, &d.log).await.unwrap();
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() == 3 && asked.iter().all(|a| a.path == "/v1/chat/completions" && a.body["model"] == "m1"), "{}", asked.len());
+        assert!(asked[0].body["messages"].to_string().contains("input_audio"));
+    }
+
+    #[tokio::test]
+    async fn the_token_plan_hears_in_its_own_way() {
+        use crate::hearing::Way;
+        use crate::wire::tests::service;
+        let (url, asked) = service(|_| (200, "application/json", json!({"output": {"text": "请帮我打开记事本。"}, "usage": {"duration": 1}}).to_string())).await;
+        let d = desk("qwen");
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
+        assert!(t.along(&d.ledger).is_none(), "it writes nothing down before all of it is there");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "请帮我打开记事本。");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/api/v1/services/aigc/multimodal-generation/generation");
+        assert!(asked[0].head.contains("content-type: application/json"), "{}", asked[0].head);
+        assert_eq!(asked[0].body["parameters"]["language_hints"], json!(["zh", "en"]), "what is set as likely spoken goes along");
+        assert!(asked[0].body["input"]["messages"][0]["content"][0]["input_audio"]["data"].as_str().unwrap().starts_with("data:audio/wav;base64,"));
+    }
+
+    #[tokio::test]
+    async fn the_token_plan_gets_a_second_chance_and_a_refusal_is_told_without_the_key() {
+        use crate::hearing::Way;
+        use crate::wire::tests::service;
+        let d = desk("qwen-busy");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (url, asked) = service(move |_| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { (503, "text/plain", "busy".into()) } else { (200, "application/json", json!({"output": {"text": "好"}}).to_string()) }
+        })
+        .await;
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "好");
+        assert_eq!(asked.lock().unwrap().len(), 2, "asked again after the busy answer");
+        let (url, _) = service(|_| (401, "application/json", json!({"error": {"message": "bad key secret-key"}}).to_string())).await;
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &url), Key::fake("secret-key")).unwrap().by(Some(own));
+        let e = format!("{:#}", t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap_err());
+        assert!(e.contains("401") && e.contains("[key]") && !e.contains("secret-key"), "{e}");
     }
 
     #[tokio::test]
@@ -392,7 +496,7 @@ pub mod tests {
             sound.extend(std::iter::repeat_n(0, S / 4));
         }
         // so that each piece begins with its number: the cut lies in the middle of the quiet place
-        let first: Vec<i16> = pieces(&sound).iter().map(|p| p[0]).collect();
+        let first: Vec<i16> = pieces(&sound, PIECE).iter().map(|p| p[0]).collect();
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("k")).unwrap();
         let t = s.write_down(&sound, &d.ledger, &d.log).await.unwrap();
         assert_eq!(t, first.iter().map(|n| format!("第{n}段。")).collect::<String>());

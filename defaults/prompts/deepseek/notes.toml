@@ -17,14 +17,34 @@ meant = """一个人坐在 Windows 电脑前，麦克风一直开着。电脑里
 - 在跟旁边的人聊天、打电话教别人操作、视频里的讲解和台词、念稿子举的例子、自己嘀咕，不是。看前几行就知道当时是哪一种；但他随时会在中间插一句给助手的。
 只回答一个字：是 或 否。"""
 
-# Live asked for planning first ([provider.*] think)
-think = "这件事要先弄清楚或者先计划一下。先把整条路想一遍，再把现在能做的都写出来。"
+# a longer request, and no Live to judge it: does it take a plan ([provider.*] think)? A request of its own, at the same time as the first step, answered with 是 or 否
+hard = """一个人坐在 Windows 电脑前，让电脑助手替他做事。助手看着屏幕一步步点鼠标、打字，平时不停下来想。下面是他说的话。
+判断：动手之前，是不是要先查清楚、比较一下，或者想好先后？
+- 要从几个地方找到东西再合起来，要在几样里挑，有好几个条件要一起满足，做错顺序就得重来，要自己构思一篇东西：是。
+- 看着屏幕就知道下一步的，步骤多也一样，比如开程序、搜索、播放、改几个字、照他说的内容填：否。
+- 聊天，问屏幕上的东西：否。
+拿不准就是否。只回答一个字：是 或 否。"""
+
+# the answer to that was 是, or Live asked for planning first
+think = "这件事要先弄清楚或者先计划一下。先把整条路想一遍，眼前能做的现在就做；再在这一次的最后用一句 take_note，把后面的拆成几小步记下，每步写明屏幕上看到什么算做完。"
 
 # old screenshots are about to be dropped ([provider.*] keep_tokens); sent once, with a request that is made anyway
 clearing = "旧截图快要清掉了。前面从截图上查到、以后还要用、现在屏幕上又看不见的，这一次写完动作，再用一句 take_note 记下。没有就不记，不用为它多想。"
 
 # several answers in a row without any mouse or keyboard action
 only_looking = "你最近 {answers} 次回答都没有动鼠标键盘。"
+
+# the last answer was only text and called no function: some services do not make their models call one
+only_text = "你上一次只写了文字，没有调用函数。写在外面的文字用户看不到，电脑也不会动。要动手就用 act 写步骤，要对用户说话就用 reply，办完了就 done。"
+
+# the model wants to wait for the user, who has said everything; nothing was said to them, and the task is not done. Asked once for the same words
+stops_short = "用户的话你都看到了，他已经 {seconds} 秒没有出声，在等你；你上一次没动手也没说话，就停下来等他了。看看他要的办完没有：没办完就接着做；没听懂，或者他是问你、跟你打招呼，就用 reply 说一句；办完了就 done。他叫你停、叫你等着，话明显只说了半截，或者不是对你说的，才再 wait for=user。"
+
+# the user has said something new while a task is going on
+spoken_up = "The user says 后面最新的几句，是你做这件事的时候他说的，先顾它：问你什么，就先用 reply 答一句（finished=false），再接着做；要改、要加、叫你停，就照他说的来；像是对你说的、字却听错了，先照屏幕上的名字猜，猜不出就用 reply 问一句。跟你无关的，接着做手上的事。"
+
+# the last press may have missed: its place is marked on this screenshot
+crossed = "截图上的小红十字是程序替你画的，屏幕上没有：它的正中间，就是你上次点下去的地方。点偏了，就看它跟目标差多少，挪过去再点；点中了，不用再点。"
 
 # waiting for the screen
 waiting = "你已经等屏幕 {seconds} 秒了。"
@@ -47,11 +67,22 @@ watched = "没有人说新的话。一直看着屏幕的那位觉得，屏幕上
 # a task is going on ([live] open_task), and for a while nothing that was said led to anything
 still_open = "手上这件事还没有 done，所以屋里说的话都会给你。最近大约 {seconds} 秒的话，你都没有为它做什么。约好要一直陪着的，用户没说结束就还在进行，wait for=user，lasting 没标 true 的用 task 补上；别的事已经办完了，或者大家早就在说别的了，就 done。"
 
+# something is said within a minute after everything was done ([live] open_task)
+just_done = "手上这件事 {seconds} 秒前就办完了，用户多半一直在看结果。现在说的话，多半是看完了要接着往下做：从眼前的画面接着来，不用从头开始。要的是另一件要花一阵子的事，就用 task 起个新名字。也可能他是在跟别人说话或者自言自语，不是对你说的就 wait for=user。"
+
 # the user had taken the mouse or typed, and has kept still since ([session] go_on_s)
-hands_off = "用户刚才自己动了鼠标或键盘，现在停手 {seconds} 秒了，没有说不要做。看新截图再定：只是碰了一下，就从现在的画面接着做；他已经替你做了的，不用再做；他改了主意，或者正在忙别的、你一动手就会打扰他，就 wait for=user。"
+hands_off = "用户刚才自己动了鼠标或键盘，动了什么、在哪里，写在做过的步骤里；现在停手了，没有说不要做。多半是跟你一起在做这件事，这很平常，不用提。看新截图再定：从现在的画面接着做，他已经替你做了的不用再做，他改过的就按他改的留着，跟他原来说的、跟资料上写的不一样，也不要改回去；他改了主意，或者正在忙别的、你一动手就会打扰他，就 wait for=user；要他先别动你才做得下去，就用 reply 写一句短的，像平常说话，例如“还差两步，先别动鼠标”，然后接着做。"
 
 # the user took the mouse and has not asked to go on
 mouse_taken = "用户刚才自己动了鼠标或键盘，还没有叫你接着动手。这一次只能画和写；没有要画的就 wait for=user。"
 
-# what is to be kept of the user's wishes (remember): a request of its own with the preferences so far and the user's own words, nothing from the screen
-remember = "你替电脑助手保管用户的偏好：他希望助手以后一直照着做的事，一条一句短话。你会看到现在的偏好和用户说的话，照他刚说的意思改：要记的写进 add，要去掉的把编号写进 remove；改一条，就是去掉旧的、加上新的，跟新说法冲突的旧条也去掉。照他的意思、用他说的语言写，不添他没说的。只管这一次的事、别人说的话、听不出以后都要这样的，不记。密码、验证码、key、卡号不记。"
+# what is to be kept for good (remember): a request of its own with what is kept so far and the user's own words, nothing from the screen. When the model at work has noticed something, and once more when the task is over
+remember = """你替电脑助手保管一份长期记忆，一条一句短话。只记两种：用户说了以后都要这样的，比如“以后……”“每次……”“别再……”；用户叫你长期记住的，比如“记住……”“别忘了……”。
+你会看到现在记着的（都叫偏好）和用户说的话。先在他的话里找这样的说法，找到了就要记，哪怕同一句里还有别的事要办；找不到就没有要改的，多半都是这样，他只是在交代手上这件事。只为手上这件事提的要求，比如写到哪、怎么写、先给他看、做到哪停、这一次要记住什么，做完就没用了，不记；顺口提到的，没叫你记，也不记；别人说的话不记；密码、验证码、key、卡号不记。
+有要改的，照他刚说的意思改：要记的写进 add，要去掉的把编号写进 remove；改一条，就是去掉旧的、加上新的，跟新说法冲突的旧条也去掉；没提到的、只是又说起的，都不动。用他说的语言，照他对助手说话的口气写，比如“说话短一点”“我对花生过敏”，以后单看这一条也要明白，不添他没说的。"""
+
+# a task is over (afterwards): a request of its own in a conversation of its own, whose answer is all that stays of the task in the records of the last days
+afterwards = """电脑助手刚替用户办完一件事，或者办到一半停了。你替它往使用记录里记一句。这些记录只留几天，用户问起前两天做过什么，或者要接着做的时候才翻。
+写：办成了什么，结果是什么，东西在哪，比如文件名、网站、哪个文档；没办完的，停在哪、还差什么。用用户说的语言，就一句，最多 50 个字。
+不写当时屏幕什么样、中间怎么做的、聊了什么，不写密码、验证码、key、卡号。下面看不出来的不写，也不猜。
+过几天不会再有人问起的，只回答一个字：无。比如打招呼、换屏幕、开关窗口、随手算个数、试试听不听得懂。"""

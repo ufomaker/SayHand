@@ -111,28 +111,48 @@ impl Drop for ScStream {
     }
 }
 
+/// What the user should know about it (matching upstream Windows `capture::News`).
+#[derive(Debug, PartialEq)]
+pub enum News {
+    /// The usual way does not work on this PC, the slow one does.
+    Slow,
+    /// Nothing can be captured at all.
+    Nothing(String),
+}
+
 /// Capture runs only while this exists.
-pub struct Capture(Arc<AtomicBool>);
+pub struct Capture {
+    stop: Arc<AtomicBool>,
+    news: Arc<std::sync::Mutex<Vec<News>>>,
+}
+
+impl Capture {
+    pub fn news(&self) -> Vec<News> {
+        std::mem::take(&mut *self.news.lock().unwrap())
+    }
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 /// Captures the display the view wants, and moves the view along with the window in front.
 pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
+    let news = Arc::new(std::sync::Mutex::new(Vec::new()));
     let s = stop.clone();
+    let n = news.clone();
     std::thread::spawn(move || {
         let mut told = false;
         let renew = || {
             let new = view.renew(crate::displays::list());
             if new {
+                let ds = view.displays();
                 crate::say!(
                     "显示器已变化：{}",
-                    view.displays()
-                        .iter()
+                    ds.iter()
                         .map(|d| format!("{}x{} {}%", d.w, d.h, d.scale))
                         .collect::<Vec<_>>()
                         .join("、")
@@ -150,8 +170,8 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
                 continue;
             }
             renew();
-            let (fg, on) = crate::displays::front(&view.displays());
-            view.follow(fg, on);
+            let now = crate::displays::front(&view.displays());
+            view.follow(now.window, now.on);
             let want = view.want();
             let Some(target) = view.displays().get(want).copied() else {
                 std::thread::sleep(Duration::from_millis(200));
@@ -176,17 +196,18 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
                         continue 'open;
                     }
                 }
-                let (fg, on) = crate::displays::front(&view.displays());
-                if view.follow(fg, on).is_some() || view.want() != want {
+                let now = crate::displays::front(&view.displays());
+                if view.follow(now.window, now.on).is_some() || view.want() != want {
                     continue 'open;
                 }
                 if let Some(err) = stream.stopped_error() {
                     crate::say!("截屏流中断，正在重连：{err}");
+                    n.lock().unwrap().push(News::Nothing(err));
                     continue 'open;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     });
-    Capture(stop)
+    Capture { stop, news }
 }

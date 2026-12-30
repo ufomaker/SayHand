@@ -59,7 +59,7 @@ extern "C" fn on_event(ctx: *mut c_void, ev: *const bridge::ShEventData) -> bool
     let now = Instant::now();
 
     let emit = |generation: &Arc<AtomicU64>, on: &dyn Fn(GuardEv), g: GuardEv| {
-        if matches!(g, GuardEv::Takeover(_) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
+        if matches!(g, GuardEv::Takeover(..) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
             generation.fetch_add(1, Ordering::Relaxed);
         }
         on(g);

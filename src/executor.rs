@@ -2,8 +2,8 @@
 //! The path is walked by our own pointer. The user's pointer is borrowed only for the click itself and then put back.
 use crate::action::Action;
 use crate::input::{InputSink, Button};
-use crate::config::Speed;
-use crate::frame::{Drift, Frame, FrameStore, Rect, Settle};
+use crate::config::{Mouse, Speed, Way};
+use crate::frame::{Drift, Frame, FrameStore, Over, Recolored, Rect, Settle};
 use crate::annotate::Watch;
 use crate::keys::{Combo, ENTER, TAB, modifier};
 use crate::pointer_lease::{Lease, Point};
@@ -11,8 +11,8 @@ use crate::overlay::{Tip, way_in};
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Half size of the area around a click target that must still look like the picture the model saw.
@@ -63,9 +63,17 @@ Other windows and the taskbar can still be clicked. It would work if the user st
 );
 /// Changed samples near the target, or anywhere for typing, that count as a small reaction; a blinking caret stays below.
 const SMALL_CHANGE: u32 = 24;
+/// Nothing is begun so soon after a click, a turn of the wheel or a key of the user, and nothing is typed so soon after a key.
+const AFTER_A_TOUCH: Duration = Duration::from_millis(800);
+const AFTER_A_KEY: Duration = Duration::from_millis(1500);
 const OTHER_WINDOW: Why = ("another window came to the front after your screenshot", "前台窗口已切换");
 const OTHER_DISPLAY: Why = ("the view moved to another screen after your screenshot", "画面已切换到另一块屏幕");
 pub const TARGET_CHANGED: Why = ("the target area changed after your screenshot", "目标区域已变化");
+pub const NOT_SEEN: Why = (
+    "enlarged just before, that place does not show what you named in \"target\". Find it on the new screenshot and press it where it is; \
+if you are certain that it is this place, press it again",
+    "放大后没找到要点的目标",
+);
 const MARKS_CHANGED: Why = ("your marks on the screen changed after your screenshot; look at a fresh one before clicking", "标注已变化，需要新截图");
 const KEY_HELD: Why = ("the user is holding a modifier key", "用户按住了修饰键");
 const MOUSE_BUSY: Why = ("the user kept using the mouse", "用户正在使用鼠标");
@@ -102,14 +110,27 @@ pub struct Basis {
 pub enum Job {
     /// Start moving; the click itself follows in `Do` with the same point.
     Aim { gen_: u64, x: i32, y: i32, basis: Basis },
-    /// `follows`: right after another step of the same answer.
-    Do { gen_: u64, step: usize, action: Action, basis: Basis, follows: bool },
+    /// `follows`: right after another step of the same answer. `look`: just before the mouse button goes down the place is looked at once more,
+    /// enlarged, for what is described here.
+    Do { gen_: u64, step: usize, action: Action, basis: Basis, follows: bool, look: Option<String> },
 }
+
+/// What such a look says about the place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    At(Point),
+    NotThere,
+    /// No answer, or none that can be used.
+    Unclear,
+}
+
+/// Asks for one: the screen as it is now, the point on the desktop, and what is to be there.
+pub type Closer = Box<dyn Fn(Arc<Frame>, Point, String) -> Receiver<Seen> + Send>;
 
 /// What the agent has in store after the step being done, from the same answer of the model. It may turn up while that step still waits
 /// for the screen.
 #[derive(Default)]
-pub struct Next(AtomicU8);
+pub struct Next(AtomicU8, AtomicBool);
 
 impl Next {
     const KEYS: u8 = 1;
@@ -143,6 +164,17 @@ impl Next {
     pub fn last(&self) -> bool {
         self.0.load(Ordering::Relaxed) == Self::NONE_COMES
     }
+    /// Nothing comes after it but waiting for the screen, which always ends an answer.
+    pub fn waits(&self) -> bool {
+        self.get() == Self::WAIT
+    }
+    /// The user has said something, and nothing is left but to wait: they need not wait for that too.
+    pub fn spoken(&self, yes: bool) {
+        self.1.store(yes, Ordering::Relaxed);
+    }
+    pub fn is_spoken(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
+    }
     fn get(&self) -> u8 {
         Some(self.0.load(Ordering::Relaxed) & !(Self::MOVES | Self::GRABS)).filter(|&v| v != Self::NONE_COMES).unwrap_or(0)
     }
@@ -163,16 +195,28 @@ pub enum Kind {
     Failed(Why),
 }
 
+/// What the log should know about a step.
+#[derive(Clone, Debug, Default)]
+pub struct Notes {
+    /// Where it was pressed, if a look just before has said where that is.
+    pub pressed: Option<Point>,
+    /// So long the screen was waited for in all, and how the last wait ended.
+    pub waited: Option<(Duration, Over)>,
+    /// The target had changed, so it was not pressed: how it had, in the area that is compared and in the inner half of it.
+    pub recolored: Option<[Option<Recolored>; 2]>,
+}
+
 pub struct Outcome {
     /// 0: no step, but something that was held had to be let go.
     pub step: usize,
     pub kind: Kind,
     /// The next step of the same answer was waiting, so nobody looked for long whether the screen reacted.
     pub hurried: bool,
-    /// A pause that turned out to be the last step: it went by the screen and not by its time.
+    /// A pause that turned out to be the last step, or to have only a wait after it: it went by the screen and not by its time.
     pub rested: bool,
     /// The target did not look as it had on the model's picture, and was pressed even so.
     pub drifted: bool,
+    pub notes: Notes,
     /// First input event of this step.
     pub started: Option<Instant>,
     /// Last input event of this step.
@@ -233,6 +277,9 @@ pub struct Executor {
     pub patience: Duration,
     pub store: Arc<FrameStore>,
     pub speed: Speed,
+    pub paces: Paces,
+    /// So long lies between two letters. Some programs, such as the Notepad of Windows 11, mix them up if they come faster.
+    pub letter: u64,
     pub settle: Settle,
     /// The least time for a piece of a line that is being drawn.
     pub stroke: Duration,
@@ -248,25 +295,47 @@ pub struct Executor {
     pub hurried: bool,
     pub rested: bool,
     pub drifted: bool,
+    pub notes: Notes,
     pub next: Arc<Next>,
     /// The step being done comes right after another one.
     pub follows: bool,
     pub grip: Grip,
     /// Typing into the search of the start menu, which begins to search while it is still opening.
     pub search: bool,
-    /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here.
-    pub eager: bool,
+    /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here: the first
+    /// change is waited for so long and no longer.
+    pub eager: Option<Duration>,
+    /// Look early at what a step opens or loads.
+    pub short: bool,
+    /// Every press is preceded by a look at the place. None: that is not wanted.
+    pub closer: Option<Closer>,
+    /// What this look is for, in the step being done.
+    pub look: Option<String>,
 }
 
-/// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
-pub type Pace = [f64; 3];
-pub const SLOW: Pace = [260.0, 620.0, 1000.0];
-pub const FAST: Pace = [90.0, 170.0, 380.0];
-/// With `Speed::Fast`, from one step of an answer to the next: there the eye follows anyway.
-pub const IN_A_ROW: Pace = [30.0, 60.0, 130.0];
+/// A place that is no further off is as good as the same one, and the pointer makes no way of its own to it.
+const HAIR: i32 = 4;
+
+/// From one line of a drawing to where the next one begins: there are many of them, and the eye follows the lines.
+const HOP: Way = [30.0, 60.0, 130.0];
+
+/// How long our own pointer takes for its way.
+#[derive(Clone, Copy)]
+pub struct Paces {
+    pub slow: Way,
+    pub fast: Way,
+    /// With `Speed::Fast`, from one step of an answer to the next: there the eye follows anyway.
+    pub in_a_row: Way,
+}
+
+impl From<&Mouse> for Paces {
+    fn from(m: &Mouse) -> Self {
+        Self { slow: m.slow_ms, fast: m.fast_ms, in_a_row: m.in_a_row_ms }
+    }
+}
 
 /// Points of a slightly curved path with a smooth start and stop.
-pub fn path(from: (i32, i32), to: (i32, i32), pace: Pace) -> (Vec<(i32, i32)>, Duration) {
+pub fn path(from: (i32, i32), to: (i32, i32), pace: Way) -> (Vec<(i32, i32)>, Duration) {
     let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
     let dist = dx.hypot(dy);
     let [base, per_1000px, max] = pace;
@@ -326,12 +395,16 @@ impl Executor {
                 Job::Aim { .. } if self.grip.button.is_some() => {}
                 Job::Aim { gen_, x, y, basis } => {
                     let t = Instant::now();
+                    // nothing of this answer has been done yet
+                    self.follows = false;
                     let r = self.check(&basis, None).and_then(|_| self.travel(gen_, x, y));
                     self.aimed = Some((gen_, x, y, r, t));
                 }
-                Job::Do { gen_, step, action, basis, follows } => {
+                Job::Do { gen_, step, action, basis, follows, look } => {
                     let mut started = None;
+                    self.look = look;
                     (self.hurried, self.rested, self.drifted, self.follows) = (false, false, false, follows);
+                    self.notes = Notes::default();
                     if self.grip.gen_ != gen_ {
                         self.drop_everything(BROKEN_OFF, &on);
                     }
@@ -349,7 +422,7 @@ impl Executor {
                         Kind::Failed(TAKEN_BACK) => self.let_go(),
                         _ => {}
                     }
-                    on(Outcome { step, kind, hurried: self.hurried, rested: self.rested, drifted: self.drifted, started, acted });
+                    on(Outcome { step, kind, hurried: self.hurried, rested: self.rested, drifted: self.drifted, notes: std::mem::take(&mut self.notes), started, acted });
                 }
             }
         }
@@ -380,7 +453,7 @@ impl Executor {
     fn drop_everything(&mut self, why: Why, on: &impl Fn(Outcome)) {
         if self.grip.holds() {
             self.let_go();
-            on(Outcome { step: 0, kind: Kind::Failed(why), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+            on(Outcome { step: 0, kind: Kind::Failed(why), hurried: false, rested: false, drifted: false, notes: Notes::default(), started: None, acted: Instant::now() });
         }
     }
 
@@ -435,21 +508,35 @@ impl Executor {
         }
     }
 
-    /// Nothing more is to be done before the next picture: until the screen has reacted to what was done at `from` and come to rest.
+    /// Nothing more is to be done before the next picture: until the screen has reacted to what was done at `from` and come to rest, or the
+    /// user has said something.
     fn rest(&mut self, gen_: u64, from: Instant, s: Settle) -> Result<(), Kind> {
+        let t0 = Instant::now();
         loop {
             self.live(gen_)?;
             self.tend()?;
             // in short pieces, for the user may change their mind, and what is held down has to be looked after
+            if self.next.is_spoken() && !self.grip.holds() {
+                self.waited(t0, Over::Stopped(false));
+                return Ok(());
+            }
             let (piece, cut) = (Instant::now() + BEAT, Cell::new(false));
-            self.store.settle(from, s, || {
+            let over = self.store.wait(from, s, || {
                 cut.set(Instant::now() >= piece);
                 cut.get()
             });
             if !cut.get() {
+                self.waited(t0, over);
                 return Ok(());
             }
         }
+    }
+
+    /// For the log.
+    fn waited(&mut self, since: Instant, over: Over) -> bool {
+        let before = self.notes.waited.map_or(Duration::ZERO, |w| w.0);
+        self.notes.waited = Some((before + since.elapsed(), over));
+        over.moved()
     }
 
     /// Press a button where the real pointer is now, and keep it down.
@@ -457,8 +544,9 @@ impl Executor {
         self.grip.home = self.lease.home().unwrap_or_default();
         self.last_press = Instant::now();
         self.tip.press();
-        (self.grip.button, self.grip.moves, self.grip.way) = (Some(b), 0, (0.0, 0.0));
+        // if Windows refuses it nothing is held, and nothing has to be let go
         Self::sent(self.body.button(b, true))?;
+        (self.grip.button, self.grip.moves, self.grip.way) = (Some(b), 0, (0.0, 0.0));
         self.pass(gen_, Instant::now() + TAKE)
     }
 
@@ -593,7 +681,11 @@ impl Executor {
         if let (Some((x, y)), Some(now)) = (region, self.store.latest()) {
             match self.store.drift(&b.frame, &now, Rect::around(x, y, REGION.0, REGION.1)) {
                 Drift::Same => {}
-                Drift::Changed if !b.insist => return Err(Kind::Stale(TARGET_CHANGED)),
+                Drift::Changed if !b.insist => {
+                    let near = |part: i32| self.store.recolored(&b.frame, &now, Rect::around(x, y, REGION.0 / part, REGION.1 / part));
+                    self.notes.recolored = Some([near(1), near(2)]);
+                    return Err(Kind::Stale(TARGET_CHANGED));
+                }
                 _ => self.drifted = true,
             }
         }
@@ -618,9 +710,10 @@ impl Executor {
             f.map_or((x, y), |f| way_in((x, y), [f.x, f.y, f.x + f.w as i32, f.y + f.h as i32]))
         });
         let pace = match self.speed {
-            Speed::Slow => SLOW,
-            Speed::Fast if self.follows => IN_A_ROW,
-            Speed::Fast => FAST,
+            Speed::Slow => self.paces.slow,
+            Speed::Fast if self.follows && self.grip.drew => HOP,
+            Speed::Fast if self.follows => self.paces.in_a_row,
+            Speed::Fast => self.paces.fast,
         };
         let (pts, dur) = path(from, (x, y), pace);
         let (t0, n) = (Instant::now(), pts.len());
@@ -644,6 +737,72 @@ impl Executor {
             self.pass(gen_, Instant::now() + Duration::from_millis(5))?;
         }
         Ok(())
+    }
+
+    /// Nothing is begun while the user drags something or has only just done something, and nothing is typed in between their own letters.
+    fn wait_for_hands(&mut self, gen_: u64, a: &Action) -> Result<(), Kind> {
+        let (keys, t0) = (if matches!(a, Action::Type { .. }) { AFTER_A_KEY } else { AFTER_A_TOUCH }, Instant::now());
+        // what we hold down ourselves is a step half done
+        while !self.practice && !self.grip.holds() {
+            let drags = self.body.buttons_held();
+            if drags && t0.elapsed() > self.patience {
+                return Err(Kind::Stale(MOUSE_BUSY));
+            }
+            if !drags && !self.lease.just_used(AFTER_A_TOUCH, keys) {
+                break;
+            }
+            self.pass(gen_, Instant::now() + Duration::from_millis(5))?;
+        }
+        Ok(())
+    }
+
+    /// Our pointer is at the place that is to be pressed next. Look at it once more, enlarged, as it is at this moment. Returns where to press
+    /// and the picture that is known from; None: where it was going to, by what was known before.
+    fn confirm(&mut self, gen_: u64, at: Point, basis: &Basis, before: Instant) -> Result<Option<(Point, Basis)>, Kind> {
+        let Some(what) = self.look.take().filter(|_| self.closer.is_some() && !self.practice) else { return Ok(None) };
+        if self.follows {
+            // what the step before does to the screen may only be beginning
+            let ms = Duration::from_millis;
+            let s = Settle { first: self.settle.first.min(ms(150)), quiet: self.settle.quiet.min(ms(50)), max: self.settle.max.min(ms(400)) };
+            self.store.wait(before, s, || self.generation.load(Ordering::Relaxed) != gen_);
+        }
+        for _ in 0..2 {
+            self.wait_for_mouse(gen_)?;
+            self.check(basis, None)?;
+            let (Some(frame), Some(closer), t0) = (self.store.latest(), &self.closer, Instant::now()) else { return Ok(None) };
+            let answer = closer(frame.clone(), at, what.clone());
+            let seen = loop {
+                // what the user's own hand does meanwhile may change the place, so this answer does not count
+                if self.lease.in_use(t0.elapsed()) {
+                    break None;
+                }
+                match answer.try_recv() {
+                    Ok(s) => break Some(s),
+                    Err(TryRecvError::Disconnected) => break Some(Seen::Unclear),
+                    Err(TryRecvError::Empty) => self.pass(gen_, Instant::now() + Duration::from_millis(5))?,
+                }
+            };
+            let to = match seen {
+                None => continue,
+                Some(Seen::Unclear) => return Ok(None),
+                Some(Seen::NotThere) => return Err(Kind::Stale(NOT_SEEN)),
+                Some(Seen::At(to)) => to,
+            };
+            if let Some(id) = self.marks.cover_at(to.0, to.1) {
+                return Err(Kind::Covered(id));
+            }
+            if self.body.out_of_reach_at(to.0, to.1) {
+                return Err(Kind::Failed(OUT_OF_REACH));
+            }
+            if (to.0 - at.0).abs().max((to.1 - at.1).abs()) > HAIR {
+                self.travel(gen_, to.0, to.1)?;
+            } else {
+                self.tip.at(to.0, to.1);
+            }
+            self.notes.pressed = Some(to);
+            return Ok(Some((to, Basis { frame, ..basis.clone() })));
+        }
+        Err(Kind::Stale(MOUSE_BUSY))
     }
 
     /// Bring the user's pointer to the target, do something there, and put it back whatever happened.
@@ -693,9 +852,9 @@ impl Executor {
                 let (before, from) = (self.store.latest(), if self.follows { self.last_press } else { Instant::now() });
                 let ms = Duration::from_millis(*ms);
                 // how long something is held down may well be what is meant
-                if self.pass_until(gen_, from + ms, |h| !h.grip.holds() && h.next.last())? {
+                if self.pass_until(gen_, from + ms, |h| !h.grip.holds() && (h.next.last() || h.next.waits() || h.next.is_spoken()))? {
                     self.rested = true;
-                    let s = Settle::patient(self.settle.quiet);
+                    let s = Settle::after_a_step(self.settle.quiet, self.short);
                     self.rest(gen_, from, Settle { first: s.first.min(ms), ..s })?;
                 }
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
@@ -703,8 +862,8 @@ impl Executor {
             Action::Wait { .. } => {
                 started.get_or_insert_with(Instant::now);
                 let (before, from) = (self.store.latest(), if self.follows { self.last_press } else { Instant::now() });
-                let s = Settle::patient(self.settle.quiet);
-                self.rest(gen_, from, if self.eager { Settle { first: self.settle.first, ..s } } else { s })?;
+                let s = Settle::after_a_step(self.settle.quiet, self.short);
+                self.rest(gen_, from, Settle { first: self.eager.unwrap_or(s.first), ..s })?;
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
@@ -774,6 +933,7 @@ impl Executor {
 
     /// `whole`: this is all there is to the step, so the next one of the same answer may come as soon as it can be done.
     fn press_and_release(&mut self, gen_: u64, a: &Action, basis: Option<&Basis>, started: &mut Option<Instant>, whole: bool) -> Result<bool, Kind> {
+        self.wait_for_hands(gen_, a)?;
         let before = self.store.latest();
         self.press(gen_, a, basis, started)?;
         self.free();
@@ -784,7 +944,8 @@ impl Executor {
         }
         let gone = || self.generation.load(Ordering::Relaxed) != gen_;
         let next = || if whole { self.next.get() } else { 0 };
-        let mut moved = self.store.settle(self.last_press, self.settle, || gone() || next() != 0);
+        let t0 = Instant::now();
+        let mut over = self.store.wait(self.last_press, self.settle, || gone() || next() != 0);
         let mut opens = false;
         if next() != 0 && !gone() {
             self.hurried = true;
@@ -792,15 +953,16 @@ impl Executor {
             if (next() == Next::KEYS || a.point().is_none()) && !self.draws_on(a) {
                 let s = self.before_keys(a);
                 opens = matches!(a, Action::Hotkey { keys } if has_win(keys));
-                moved = self.store.settle(self.last_press, s, gone);
+                over = self.store.wait(self.last_press, s, gone);
             }
         }
+        let moved = self.waited(t0, over);
         let (Some(b), Some(now)) = (before, self.store.latest()) else { return Ok(false) };
         if moved && self.store.differs(&b, &now, self.last_press) {
             return Ok(true);
         }
         // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
-        let near = a.point().map(|(x, y)| Rect::around(x, y, 120, 80));
+        let near = self.notes.pressed.or(a.point()).map(|(x, y)| Rect::around(x, y, 120, 80));
         let small = self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE;
         // what was meant for the start menu or the run box must not end up in the window that is still in front
         if opens && !moved && !small && !self.practice && self.generation.load(Ordering::Relaxed) == gen_ {
@@ -821,7 +983,7 @@ impl Executor {
 
     fn press(&mut self, gen_: u64, a: &Action, basis: Option<&Basis>, started: &mut Option<Instant>) -> Result<(), Kind> {
         self.live(gen_)?;
-        self.last_press = Instant::now();
+        let before = std::mem::replace(&mut self.last_press, Instant::now());
         // keys go to the window in front, a click to the window under the pointer
         let blocked = match (a, a.point()) {
             (Action::Release, _) => false,
@@ -864,7 +1026,9 @@ impl Executor {
                     self.travel(gen_, x, y)?;
                 }
             }
-            return self.borrow(gen_, (x, y), basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
+            let looked = if a.presses() { self.confirm(gen_, (x, y), basis, before)? } else { None };
+            let (to, basis) = looked.as_ref().map_or(((x, y), basis), |(to, b)| (*to, b));
+            return self.borrow(gen_, to, basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
         }
         self.give_back();
         if let Some(b) = basis {
@@ -875,7 +1039,12 @@ impl Executor {
         match a {
             Action::Hotkey { keys } => self.hotkey(keys)?,
             Action::Type { text } => self.type_text(gen_, text)?,
-            Action::Hold { keys } => self.hold(gen_, keys)?,
+            Action::Hold { keys } => {
+                if let (Some(b), Some(at), None) = (basis.filter(|_| a.grabs()), self.tip.last(), self.grip.button) {
+                    self.confirm(gen_, at, b, before)?;
+                }
+                self.hold(gen_, keys)?
+            }
             Action::Release => {
                 if self.grip.button.is_some() {
                     self.pass(gen_, Instant::now() + DROP)?;
@@ -948,11 +1117,7 @@ impl Executor {
     }
 
     fn type_text(&mut self, gen_: u64, text: &str) -> Result<(), Kind> {
-        let units = text.chars().count().max(1) as u64;
-        // the official one was seen to take 3 to 4 ms a letter
-        let gap = if self.search { 12 } else { 3 };
-        // long texts are typed faster instead of taking many seconds
-        let gap = gap.min((1200 / units).max(2));
+        let gap = if self.search { self.letter.max(12) } else { self.letter };
         for (i, c) in text.replace("\r\n", "\n").chars().enumerate() {
             self.live(gen_).map_err(|_| Kind::Aborted { typed: i })?;
             self.last_press = Instant::now();
@@ -974,7 +1139,6 @@ mod tests {
     use crate::frame::tests::flat;
     use crate::annotate::{Cmd, Ink, tests::text};
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Sender, channel};
 
     #[derive(Default)]
@@ -986,6 +1150,8 @@ mod tests {
         /// An administrator window is in front and covers x < `admin_right`.
         admin: AtomicBool,
         admin_right: std::sync::atomic::AtomicI32,
+        /// The user has a button of the mouse down.
+        drags: AtomicBool,
         /// Runs while a button is being pressed.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -1039,6 +1205,9 @@ mod tests {
         fn out_of_reach(&self) -> bool {
             self.s.admin.load(Ordering::Relaxed)
         }
+        fn buttons_held(&self) -> bool {
+            self.s.drags.load(Ordering::Relaxed)
+        }
         fn out_of_reach_at(&self, x: i32, _: i32) -> bool {
             self.out_of_reach() && x < self.s.admin_right.load(Ordering::Relaxed)
         }
@@ -1054,6 +1223,34 @@ mod tests {
 
     /// Where the user's pointer rests.
     const HOME: Point = (30, 40);
+
+    /// What was asked about places just before they were pressed: the point, the words and the age of the picture; and what is answered.
+    type Looks = Arc<Mutex<(Vec<(Point, String, Instant)>, std::collections::VecDeque<Reply>)>>;
+
+    enum Reply {
+        Is(Seen),
+        /// Nobody answers any more.
+        Lost,
+        /// It comes this many milliseconds later.
+        Late(u64, Seen),
+    }
+
+    fn closer(looks: Looks) -> Closer {
+        Box::new(move |frame, at, what| {
+            let mut l = looks.lock().unwrap();
+            l.0.push((at, what, frame.at));
+            let (tx, rx) = channel();
+            match l.1.pop_front().expect("one more look than expected") {
+                Reply::Is(s) => tx.send(s).unwrap(),
+                Reply::Lost => {}
+                Reply::Late(ms, s) => drop(std::thread::spawn(move || {
+                    nap(ms);
+                    let _ = tx.send(s);
+                })),
+            }
+            rx
+        })
+    }
 
     struct Rig {
         s: Arc<Shared>,
@@ -1078,6 +1275,21 @@ mod tests {
     }
 
     fn rig_that_waits(speed: Speed, practice: bool, settle: Settle) -> Rig {
+        rig_that_looks(speed, practice, settle, false)
+    }
+
+    fn rig_that_looks(speed: Speed, practice: bool, settle: Settle, short: bool) -> Rig {
+        rig_with_closer(speed, practice, settle, short, None)
+    }
+
+    /// It looks at every place just before it presses there, and this is what it sees.
+    fn precise(replies: Vec<Reply>) -> (Rig, Looks) {
+        let (ms, looks) = (Duration::from_millis, Looks::default());
+        looks.lock().unwrap().1.extend(replies);
+        (rig_with_closer(Speed::Fast, false, Settle { first: ms(30), quiet: ms(20), max: ms(100) }, false, Some(closer(looks.clone()))), looks)
+    }
+
+    fn rig_with_closer(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>) -> Rig {
         let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
@@ -1093,6 +1305,8 @@ mod tests {
             patience: ms(200),
             store: store.clone(),
             speed,
+            paces: (&Mouse::default()).into(),
+            letter: 3,
             settle,
             stroke: ms(60),
             generation: gen_.clone(),
@@ -1103,11 +1317,15 @@ mod tests {
             hurried: false,
             rested: false,
             drifted: false,
+            notes: Notes::default(),
             next: next.clone(),
             follows: false,
             grip: Grip::default(),
             search: false,
-            eager: false,
+            eager: None,
+            short,
+            closer,
+            look: None,
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
@@ -1119,8 +1337,16 @@ mod tests {
         fn go(&self, action: Action) -> Kind {
             self.outcome(action).kind
         }
+        fn job(&self, action: Action) {
+            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: false, look: None }).unwrap();
+        }
+        /// A step whose place is looked at for this.
+        fn looks_for(&self, what: &str, action: Action, follows: bool) -> Outcome {
+            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows, look: Some(what.into()) }).unwrap();
+            self.rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        }
         fn outcome(&self, action: Action) -> Outcome {
-            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: false }).unwrap();
+            self.job(action);
             self.rx.recv_timeout(Duration::from_secs(3)).unwrap()
         }
         /// A picture like the first one with a small dark patch, once the body has done something.
@@ -1142,6 +1368,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_press_waits_for_a_look_at_its_place() {
+        use Reply::{Is, Lost};
+        let at = |x, y| Is(Seen::At((x, y)));
+        let (r, looks) = precise(vec![at(400, 300), at(431, 302), Is(Seen::Unclear), Lost, at(120, 90), at(202, 203)]);
+        let click = |x, y| Action::Click { x, y };
+        let pressed = |r: &Rig| r.events().iter().filter(|e| e.starts_with("to ") && *e != "to 30,40").cloned().collect::<Vec<_>>();
+        // where it was said to be, and a little beside it: each of them is asked about in its turn
+        let o = r.looks_for("保存", click(400, 300), false);
+        assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (FINE, Some((400, 300)), vec!["to 400,300".to_string()]));
+        let o = r.looks_for("确定", click(420, 300), true);
+        assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (FINE, Some((431, 302)), vec!["to 431,302".to_string()]));
+        assert_eq!(looks.lock().unwrap().0.iter().map(|l| (l.0, l.1.as_str())).collect::<Vec<_>>(), [((400, 300), "保存"), ((420, 300), "确定")]);
+        // no answer that could be used: the place stays
+        for x in [500, 520] {
+            let o = r.looks_for("确定", click(x, 300), false);
+            assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (FINE, None, vec![format!("to {x},300")]));
+        }
+        // what is dragged is taken where it is, and dropped where it was to go
+        let o = r.looks_for("标题栏", Action::Drag { x: 100, y: 90, to: (300, 200) }, false);
+        assert_eq!(o.kind, FINE);
+        let way = pressed(&r);
+        assert!(way[0] == "to 120,90" && way.last().unwrap() == "to 300,200", "{way:?}");
+        // the button that stays down goes down there, too
+        assert_eq!(r.go(Action::Move { x: 200, y: 200 }), FINE);
+        r.events();
+        let o = r.looks_for("滑块", hold("mouse_left"), true);
+        assert_eq!((o.kind, o.notes.pressed), (FINE, Some((202, 203))));
+        let way = r.events();
+        assert!(way[0] == "to 30,40" && way[1..3] == ["to 202,203", "Left down"], "home from the last place first: {way:?}");
+        assert_eq!(r.go(Action::Release), FINE);
+        // nothing else is asked about: another step, or a press nobody has described
+        assert_eq!((r.looks_for("滚轮", Action::Scroll { x: 300, y: 300, down: true, notches: 1 }, false).kind, r.go(click(600, 300))), (FINE, FINE));
+        assert_eq!(looks.lock().unwrap().0.len(), 6);
+    }
+
+    #[test]
+    fn what_a_look_does_not_find_is_not_pressed() {
+        let (r, _) = precise(vec![Reply::Is(Seen::NotThere)]);
+        let o = r.looks_for("保存", Action::Click { x: 400, y: 300 }, false);
+        assert_eq!((o.kind, o.notes.pressed, r.events()), (Kind::Stale(NOT_SEEN), None, vec![]));
+    }
+
+    /// The look goes by the screen as it is then, and so does what counts as a change afterwards.
+    #[test]
+    fn the_picture_is_taken_just_before_the_press() {
+        let at = |x, y| Reply::Is(Seen::At((x, y)));
+        let (r, looks) = precise(vec![at(400, 300), at(400, 300)]);
+        // the page has moved on since the model chose the place
+        let mut f = flat(800, 600, 200);
+        crate::frame::tests::paint(&mut f, Rect::around(400, 300, 60, 40), 0);
+        r.store.push(f);
+        assert_eq!(r.go(Action::Click { x: 400, y: 300 }), Kind::Stale(TARGET_CHANGED), "without a look");
+        assert_eq!(r.looks_for("保存", Action::Click { x: 400, y: 300 }, false).kind, FINE);
+        let newest = r.store.latest().unwrap().at;
+        assert!(looks.lock().unwrap().0[0].2 == newest && r.basis.frame.at < newest);
+        // another window has come to the front: nobody is asked
+        r.s.fg.store(7, Ordering::Relaxed);
+        assert_eq!(r.looks_for("保存", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(OTHER_WINDOW));
+        assert_eq!(looks.lock().unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn stop_and_the_users_own_hand_make_a_look_void() {
+        let there = Seen::At((500, 300));
+        let (r, looks) = precise(vec![Reply::Late(200, there), Reply::Late(120, there), Reply::Late(20, Seen::At((410, 300))), Reply::Late(120, there), Reply::Late(120, there)]);
+        let click = || Action::Click { x: 400, y: 300 };
+        let begun = |looks: &Looks, n: usize| while looks.lock().unwrap().0.len() < n { nap(1) };
+        let (g, l) = (r.gen_.clone(), looks.clone());
+        std::thread::spawn(move || {
+            begun(&l, 1);
+            g.fetch_add(1, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        assert!(matches!(r.looks_for("保存", click(), false).kind, Kind::Aborted { .. }) && t0.elapsed() < Duration::from_millis(1000));
+        nap(250);
+        assert!(r.events().is_empty(), "nor when the answer comes after all");
+        // the mouse is moved: what was seen before that does not count, and it is asked again
+        r.gen_.store(1, Ordering::Relaxed);
+        let (m, l) = (r.lease.clone(), looks.clone());
+        std::thread::spawn(move || {
+            begun(&l, 2);
+            m.on_move((1, 1), Instant::now());
+        });
+        let o = r.looks_for("保存", click(), false);
+        assert_eq!((o.kind, o.notes.pressed, looks.lock().unwrap().0.len()), (FINE, Some((410, 300)), 3));
+        r.events();
+        // again and again: then the model is to look
+        let (m, l) = (r.lease.clone(), looks.clone());
+        std::thread::spawn(move || {
+            for n in [4, 5] {
+                begun(&l, n);
+                m.on_move((1, 1), Instant::now());
+            }
+        });
+        assert_eq!(r.looks_for("保存", click(), false).kind, Kind::Stale(MOUSE_BUSY));
+        assert!(r.events().is_empty());
+    }
+
     /// The program crashes with a key and a mouse button down and in the middle of a step.
     #[tokio::test]
     async fn a_crash_leaves_nothing_held_down() {
@@ -1150,7 +1475,7 @@ mod tests {
             assert_eq!(r.go(a), FINE);
         }
         r.events();
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Pause { ms: 10_000 }, basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Pause { ms: 10_000 }, basis: r.basis.clone(), follows: true, look: None }).unwrap();
         r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
         nap(100);
         let (s, t, tx) = (r.s.clone(), Instant::now(), r.tx);
@@ -1168,6 +1493,20 @@ mod tests {
     }
 
     #[test]
+    fn a_button_that_windows_refused_is_not_held() {
+        let r = rig(Speed::Fast);
+        assert_eq!(r.go(Action::Move { x: 100, y: 100 }), FINE);
+        r.events();
+        r.s.refuse.store(true, Ordering::Relaxed);
+        assert_eq!(r.go(hold("mouse_left")), Kind::Failed(REFUSED));
+        assert!(r.lease.home().is_none(), "the pointer is the user's again");
+        // and it can be held once Windows takes it
+        r.s.refuse.store(false, Ordering::Relaxed);
+        assert_eq!(r.go(hold("mouse_left")), FINE);
+        assert_eq!(r.go(Action::Release), FINE);
+    }
+
+    #[test]
     fn click_after_aim() {
         let r = rig(Speed::Fast);
         r.tx.send(Job::Aim { gen_: 1, x: 400, y: 300, basis: r.basis.clone() }).unwrap();
@@ -1182,7 +1521,7 @@ mod tests {
     #[test]
     fn a_pause_counts_from_the_step_before_and_can_be_cut_short() {
         let r = rig(Speed::Fast);
-        let then = |action| r.tx.send(Job::Do { gen_: 1, step: 0, action, basis: r.basis.clone(), follows: true }).unwrap();
+        let then = |action| r.tx.send(Job::Do { gen_: 1, step: 0, action, basis: r.basis.clone(), follows: true, look: None }).unwrap();
         let done = || r.rx.recv_timeout(Duration::from_secs(3)).unwrap();
         r.next.set(Some(&Action::Pause { ms: 300 }), false);
         let (_, t) = (r.outcome(Action::Click { x: 400, y: 300 }), Instant::now());
@@ -1202,7 +1541,7 @@ mod tests {
         /// The next step of the same answer; how long it took, and whether it went by the screen.
         fn then(&self, action: Action) -> (Kind, bool, u128) {
             let t = Instant::now();
-            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: true }).unwrap();
+            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: true, look: None }).unwrap();
             let o = self.rx.recv_timeout(Duration::from_secs(4)).unwrap();
             (o.kind, o.rested, t.elapsed().as_millis())
         }
@@ -1261,6 +1600,49 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_with_only_a_wait_after_it_goes_by_the_screen() {
+        let wait = || Action::Wait { on: crate::action::WaitFor::Screen };
+        let clicked = || {
+            let r = rig(Speed::Fast);
+            r.next.set(Some(&Action::Pause { ms: 3000 }), false);
+            r.go(Action::Click { x: 400, y: 300 });
+            r
+        };
+        let r = clicked();
+        r.next.set(Some(&wait()), false);
+        r.changes_after(100);
+        let (kind, rested, took) = r.then(Action::Pause { ms: 3000 });
+        assert!(kind == Kind::Done { changed: true } && rested && (80..400).contains(&took), "it changed and came to rest: {took}");
+        r.next.none_comes();
+        let (_, _, took) = r.then(wait());
+        assert!(took < 200, "that was waited for already: {took}");
+        // with nothing done before it in this answer the time runs from now on, and not from the last press
+        nap(300);
+        r.next.set(Some(&wait()), false);
+        let t = Instant::now();
+        let rested = r.outcome(Action::Pause { ms: 900 }).rested;
+        let took = t.elapsed().as_millis();
+        assert!(rested && (700..1100).contains(&took), "nobody is asked again at once about the same picture: {took}");
+        // the wait may turn up only on the way
+        let r = clicked();
+        r.next.set(None, false);
+        let next = r.next.clone();
+        std::thread::spawn(move || {
+            nap(200);
+            next.set(Some(&wait()), false);
+        });
+        r.changes_after(50);
+        let (_, rested, took) = r.then(Action::Pause { ms: 3000 });
+        assert!(rested && (180..500).contains(&took), "{took}");
+        // what is held down stays down for as long as was asked for
+        let r = rig(Speed::Fast);
+        r.go(Action::Hold { keys: "w".into() });
+        r.next.set(Some(&wait()), false);
+        let (_, rested, took) = r.then(Action::Pause { ms: 600 });
+        assert!(!rested && took >= 500, "{took}");
+    }
+
+    #[test]
     fn waiting_for_the_next_picture_is_patient_and_can_be_cut_short() {
         let r = rig(Speed::Fast);
         r.next.set(Some(&Action::Wait { on: crate::action::WaitFor::Screen }), false);
@@ -1272,9 +1654,49 @@ mod tests {
         r.go(Action::Click { x: 400, y: 300 });
         let (kind, _, took) = r.then(wait());
         assert!(kind == Kind::Done { changed: false } && (1300..1800).contains(&took), "nothing comes at all: {took}");
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true, look: None }).unwrap();
         r.gen_.store(2, Ordering::Relaxed);
         assert_eq!(r.rx.recv_timeout(Duration::from_millis(500)).unwrap().kind, Kind::Aborted { typed: 0 }, "the user has something else in mind");
+    }
+
+    #[test]
+    fn whoever_says_something_need_not_wait_for_a_pause() {
+        for wait in [Action::Pause { ms: 3000 }, Action::Wait { on: crate::action::WaitFor::Screen }] {
+            let r = rig(Speed::Fast);
+            r.next.set(Some(&wait), false);
+            r.go(Action::Click { x: 400, y: 300 });
+            let next = r.next.clone();
+            std::thread::spawn(move || {
+                nap(200);
+                next.spoken(true);
+            });
+            let (kind, _, took) = r.then(wait);
+            assert!(matches!(kind, Kind::Done { .. }) && (180..500).contains(&took), "{took}");
+        }
+        // what is held down stays down for as long as was asked for
+        let r = rig(Speed::Fast);
+        r.go(Action::Hold { keys: "w".into() });
+        r.next.spoken(true);
+        let (_, _, took) = r.then(Action::Pause { ms: 600 });
+        assert!(took >= 500, "{took}");
+    }
+
+    #[test]
+    fn what_a_step_opens_can_be_looked_at_early() {
+        let ms = Duration::from_millis;
+        let clicked = || {
+            let r = rig_that_looks(Speed::Fast, false, Settle { first: ms(30), quiet: ms(20), max: ms(100) }, true);
+            r.next.set(Some(&Action::Wait { on: crate::action::WaitFor::Screen }), false);
+            r.go(Action::Click { x: 400, y: 300 });
+            r
+        };
+        let wait = || Action::Wait { on: crate::action::WaitFor::Screen };
+        let (kind, _, took) = clicked().then(wait());
+        assert!(kind == Kind::Done { changed: false } && (600..1100).contains(&took), "nothing comes: {took}");
+        let r = clicked();
+        r.changes_after(200);
+        let (kind, _, took) = r.then(wait());
+        assert!(kind == Kind::Done { changed: true } && (150..600).contains(&took), "what has come and stands still is not waited for: {took}");
     }
 
     #[test]
@@ -1327,7 +1749,7 @@ mod tests {
         let t = Arc::new(Mutex::new(None));
         let t2 = t.clone();
         *r.s.meanwhile.lock().unwrap() = Some(Box::new(move || *t2.lock().unwrap() = Some(Instant::now())));
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 400, y: 300 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 400, y: 300 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         while r.s.events.lock().unwrap().len() < 4 {
             nap(1);
         }
@@ -1367,6 +1789,48 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_begun_while_the_user_has_a_hand_on_it() {
+        let (ms, save) = (Duration::from_millis, || Action::Hotkey { keys: "ctrl+s".into() });
+        let r = rig(Speed::Fast);
+        let ago = |r: &Rig, key: bool, t: u64| r.lease.touched(key, Instant::now() - ms(t));
+        let took = |r: &Rig, a: Action| {
+            let t = Instant::now();
+            assert!(matches!(r.go(a), Kind::Done { .. }));
+            t.elapsed()
+        };
+        // they drag something: the step waits until they have let go, and a little longer
+        r.s.drags.store(true, Ordering::Relaxed);
+        r.job(save());
+        nap(120);
+        assert!(r.events().is_empty(), "nothing is pressed in the middle of it");
+        ago(&r, false, 650);
+        r.s.drags.store(false, Ordering::Relaxed);
+        nap(60);
+        assert!(r.events().is_empty(), "nor right after it");
+        assert!(matches!(r.rx.recv().unwrap().kind, Kind::Done { .. }) && !r.events().is_empty());
+        // whoever goes on dragging is not waited for for ever
+        r.s.drags.store(true, Ordering::Relaxed);
+        assert_eq!(r.go(save()), Kind::Stale(MOUSE_BUSY));
+        r.s.drags.store(false, Ordering::Relaxed);
+        r.events();
+        // a second after a key a shortcut may come, but no text
+        ago(&r, false, 5000);
+        ago(&r, true, 1000);
+        let (quick, text) = (took(&r, save()), Action::Type { text: "a".into() });
+        ago(&r, true, 1100);
+        let slow = took(&r, text);
+        assert!(slow > quick + ms(200), "{quick:?} {slow:?}");
+        // when they take over in the meantime the step is broken off
+        ago(&r, false, 0);
+        r.job(save());
+        nap(50);
+        r.events();
+        r.gen_.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(r.rx.recv().unwrap().kind, Kind::Aborted { typed: 0 });
+        assert!(r.events().is_empty());
+    }
+
+    #[test]
     fn the_pointer_comes_back_after_every_trouble() {
         let r = rig(Speed::Fast);
         r.s.refuse.store(true, Ordering::Relaxed);
@@ -1374,7 +1838,7 @@ mod tests {
         assert_eq!(r.events(), ["to 400,300", "Left down", "Left up", "to 30,40"]);
         // the user clicks while we scroll
         let r = rig(Speed::Fast);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Scroll { x: 9, y: 9, down: true, notches: 30 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Scroll { x: 9, y: 9, down: true, notches: 30 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         while r.s.events.lock().unwrap().len() < 3 {
             nap(1);
         }
@@ -1423,9 +1887,12 @@ mod tests {
         r.store.push(flat(800, 600, 20));
         let o = r.outcome(Action::Click { x: 400, y: 300 });
         assert_eq!((o.kind, o.drifted), (Kind::Stale(TARGET_CHANGED), false));
+        let how = o.notes.recolored.unwrap().map(Option::unwrap);
+        assert!(how.iter().all(|h| h.changed == 1.0 && !h.only_color()) && o.notes.waited.is_none(), "one color became another, which says nothing: {how:?}");
         r.basis.insist = true;
         let o = r.outcome(Action::Click { x: 400, y: 300 });
         assert_eq!((o.kind, o.drifted), (Kind::Done { changed: false }, true));
+        assert!(o.notes.recolored.is_none() && o.notes.waited.is_some_and(|w| w.1 == Over::Nothing), "{:?}", o.notes);
         assert!(r.events().contains(&"Left down".to_string()));
         // another window is another matter
         r.s.fg.store(9, Ordering::Relaxed);
@@ -1496,7 +1963,7 @@ mod tests {
     #[test]
     fn takeover_stops_before_the_click() {
         let r = rig(Speed::Slow);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 700, y: 500 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 700, y: 500 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         std::thread::sleep(Duration::from_millis(80));
         let t = Instant::now();
         r.gen_.store(2, Ordering::Relaxed);
@@ -1508,7 +1975,7 @@ mod tests {
     #[test]
     fn typing_can_be_interrupted() {
         let r = rig(Speed::Fast);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(400) }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(400) }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         r.gen_.store(2, Ordering::Relaxed);
         let Kind::Aborted { typed } = r.rx.recv().unwrap().kind else { panic!() };
@@ -1654,6 +2121,26 @@ mod tests {
     }
 
     #[test]
+    fn the_first_step_of_an_answer_is_easy_to_follow_with_the_eye() {
+        let r = rig(Speed::Fast);
+        r.go(Action::Move { x: 10, y: 10 });
+        r.then(Action::Move { x: 20, y: 10 });
+        // the way begins while the answer is still arriving, right after steps that followed each other
+        r.tx.send(Job::Aim { gen_: 1, x: 620, y: 10, basis: r.basis.clone() }).unwrap();
+        let t = Instant::now();
+        r.go(Action::Move { x: 620, y: 10 });
+        assert!((330..700).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn letters_come_no_faster_in_a_long_text() {
+        let r = rig(Speed::Fast);
+        let t = Instant::now();
+        r.go(Action::Type { text: "啊".repeat(500) });
+        assert!(t.elapsed() >= Duration::from_millis(1500), "3 ms for each of them: {:?}", t.elapsed());
+    }
+
+    #[test]
     fn a_line_is_drawn_without_stopping_on_the_way() {
         let left = || hold("mouse_left");
         let (took, did) = in_a_row(Speed::Fast, &[
@@ -1725,7 +2212,7 @@ mod tests {
             r.go(a);
         }
         r.next.set(Some(&to(500, 500)), false);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: to(400, 400), basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: to(400, 400), basis: r.basis.clone(), follows: true, look: None }).unwrap();
         nap(40);
         r.gen_.store(2, Ordering::Relaxed);
         let t = Instant::now();
@@ -1845,13 +2332,14 @@ mod tests {
 
     #[test]
     fn path_is_smooth_and_exact() {
-        for (pace, max) in [(SLOW, 1000), (FAST, 380), (IN_A_ROW, 130)] {
+        let m = Mouse::default();
+        for (pace, max) in [(m.slow_ms, 1300), (m.fast_ms, 520), (m.in_a_row_ms, 320)] {
             let (p, d) = path((10, 10), (1800, 900), pace);
             assert_eq!(*p.last().unwrap(), (1800, 900));
             assert!(d <= Duration::from_millis(max));
             let first = (p[0].0 - 10).abs() + (p[0].1 - 10).abs();
             assert!(first < 60, "{pace:?} starts gently: {first}");
         }
-        assert!(path((5, 5), (5, 5), FAST).0.is_empty());
+        assert!(path((5, 5), (5, 5), m.fast_ms).0.is_empty());
     }
 }

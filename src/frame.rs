@@ -1,5 +1,6 @@
 //! The latest picture of the screen, plus "did it change / has it settled" tests. Nothing here leaves the machine.
 use crate::replay::{Look, Replay};
+use crate::wire::GRID;
 use anyhow::Result;
 use fast_image_resize::{PixelType, ResizeOptions, Resizer, images::Image, images::ImageRef};
 use std::collections::VecDeque;
@@ -173,6 +174,40 @@ impl Frame {
         if n == 0 { 0.0 } else { d as f64 / n as f64 }
     }
 
+    /// What has become of `r` since `o`, if both show the same place.
+    fn recolored(&self, o: &Frame, r: Rect, mask: Option<&Mask>) -> Option<Recolored> {
+        if !self.same_place(o) {
+            return None;
+        }
+        let (w, h) = (self.w as i32, self.h as i32);
+        let (x0, x1) = ((r.x0 - self.x).clamp(0, w) as usize, (r.x1 - self.x).clamp(0, w) as usize);
+        let (y0, y1) = ((r.y0 - self.y).clamp(0, h) as usize, (r.y1 - self.y).clamp(0, h) as usize);
+        let light = |p: &[u8; 4]| 0.114 * p[0] as f64 + 0.587 * p[1] as f64 + 0.299 * p[2] as f64;
+        // sums of the brightness then (a) and now (b), of their squares and of their product
+        let (mut n, mut d) = (0.0, 0.0);
+        let (mut a1, mut b1, mut a2, mut b2, mut ab, mut shift) = (0.0, 0.0, 0.0, 0.0, 0.0, [0.0; 3]);
+        for y in y0..y1 {
+            let row = y * self.w as usize * 4;
+            let (now, then) = (&self.bgra[row + x0 * 4..row + x1 * 4], &o.bgra[row + x0 * 4..row + x1 * 4]);
+            for (x, (p, q)) in now.as_chunks::<4>().0.iter().zip(then.as_chunks::<4>().0).enumerate() {
+                if mask.is_some_and(|m| m.hides(x0 + x, y)) {
+                    continue;
+                }
+                let (a, b) = (light(q), light(p));
+                (n, d) = (n + 1.0, d + differs(p, q) as u32 as f64);
+                (a1, b1, a2, b2, ab) = (a1 + a, b1 + b, a2 + a * a, b2 + b * b, ab + a * b);
+                (0..3).for_each(|c| shift[c] += p[2 - c] as f64 - q[2 - c] as f64);
+            }
+        }
+        if n == 0.0 {
+            return None;
+        }
+        let (va, vb) = ((a2 / n - (a1 / n).powi(2)).max(0.0), (b2 / n - (b1 / n).powi(2)).max(0.0));
+        let contrast = (va.sqrt(), vb.sqrt());
+        let alike = (contrast.0 > 2.0 && contrast.1 > 2.0).then(|| (ab / n - a1 / n * (b1 / n)) / (contrast.0 * contrast.1));
+        Some(Recolored { changed: d / n, alike, contrast, shift: shift.map(|s| s / n) })
+    }
+
     /// So many changed samples are still no change of the whole screen.
     fn threshold(&self) -> u32 {
         (((self.w as usize).div_ceil(2) * (self.h as usize).div_ceil(2)) as f64 * SCREEN_CHANGED) as u32
@@ -203,7 +238,9 @@ impl Frame {
     /// The point on the picture of this frame that is uploaded in size `sent`, for a point on the virtual desktop; it may lie outside.
     pub fn from_desktop(&self, x: f32, y: f32, sent: (u32, u32)) -> (i32, i32) {
         let k = sent.0 as f32 / self.w as f32;
-        (((x - self.x as f32) * k).round() as i32, ((y - self.y as f32) * k).round() as i32)
+        // only there it is not the shape of the picture
+        let down = if sent == GRID { sent.1 as f32 / self.h as f32 } else { k };
+        (((x - self.x as f32) * k).round() as i32, ((y - self.y as f32) * down).round() as i32)
     }
 
     /// The point on the virtual desktop for a point on the uploaded picture of this frame.
@@ -355,6 +392,65 @@ impl Settle {
     pub fn patient(quiet: Duration) -> Self {
         Self { first: Duration::from_millis(1500), quiet, max: Duration::from_millis(2500) }
     }
+
+    /// The same as the last step of an answer. `short`: whoever finds that this was too early waits once more, and patiently then.
+    pub fn after_a_step(quiet: Duration, short: bool) -> Self {
+        if short { Self { first: Duration::from_millis(800), quiet, max: Duration::from_millis(1000) } } else { Self::patient(quiet) }
+    }
+}
+
+/// How waiting for the screen has ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Over {
+    /// Something has moved, and then it was still for long enough.
+    Still,
+    /// Nothing has moved at all.
+    Nothing,
+    /// It was still moving when the time was up.
+    Moving,
+    /// So much was moving already that no change could be seen.
+    Blind,
+    /// Somebody did not want to wait any longer; whether something had moved by then.
+    Stopped(bool),
+}
+
+impl Over {
+    pub fn moved(self) -> bool {
+        !matches!(self, Self::Nothing | Self::Stopped(false))
+    }
+
+    /// For the log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Still => "still",
+            Self::Nothing => "nothing moved",
+            Self::Moving => "kept moving",
+            Self::Blind => "too much moving",
+            Self::Stopped(_) => "stopped",
+        }
+    }
+}
+
+/// How a place that has changed differs from what it was, to find out whether only its color did.
+#[derive(Clone, Copy, Debug)]
+pub struct Recolored {
+    /// Share of its pixels that are clearly different.
+    pub changed: f64,
+    /// How well light and dark still lie where they did: 1 exactly, -1 if they have changed places, 0 not at all. None if there was nothing but
+    /// one color, before or after.
+    pub alike: Option<f64>,
+    /// How much light and dark there is, before and after.
+    pub contrast: (f64, f64),
+    /// By how much each color has become more on the whole: red, green, blue.
+    pub shift: [f64; 3],
+}
+
+impl Recolored {
+    /// As a button does when the pointer is over it, or when it has been chosen. Only for the log so far: nothing is pressed because of it.
+    pub fn only_color(&self) -> bool {
+        let (a, b) = self.contrast;
+        self.alike.is_some_and(|k| k.abs() >= 0.9) && b >= a * 0.4 && a >= b * 0.4
+    }
 }
 
 /// Squares that were moving all by themselves just before something was done (a video, an animated wallpaper,
@@ -491,6 +587,12 @@ impl FrameStore {
             mask.hide_tile(k % tw, k / tw);
         }
         if after.diff(before, r, Some(&mask)) > REGION_CHANGED { Drift::Changed } else { Drift::Always }
+    }
+
+    /// How a place has changed since `before`, apart from our own marks.
+    pub fn recolored(&self, before: &Frame, after: &Frame, r: Rect) -> Option<Recolored> {
+        let mask = self.ours.lock().unwrap().mask(before, after);
+        after.recolored(before, r, mask.as_ref())
     }
 
     /// Whether anything appeared or went closely around `r` (desktop coordinates), apart from our own marks: a window that opened,
@@ -646,6 +748,11 @@ impl FrameStore {
     /// Block until the screen reacts to something done at `since` and is quiet again. Motion that was going on
     /// before `since` is ignored. Gives up after `first` if nothing moves, and after `max` in any case. Returns whether anything moved.
     pub fn settle(&self, since: Instant, s: Settle, stop: impl Fn() -> bool) -> bool {
+        self.wait(since, s, stop).moved()
+    }
+
+    /// The same, and how it ended.
+    pub fn wait(&self, since: Instant, s: Settle, stop: impl Fn() -> bool) -> Over {
         let mut i = self.inner.lock().unwrap();
         let calm = i.calm(since);
         if calm.blind {
@@ -655,7 +762,7 @@ impl FrameStore {
             while Instant::now() < until && !stop() {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            return true;
+            return Over::Blind;
         }
         loop {
             let now = Instant::now();
@@ -673,8 +780,11 @@ impl FrameStore {
                 (Some(l), None) => (l + s.quiet).min(since + s.max),
                 (None, _) => since + s.first,
             };
-            if now >= until || stop() {
-                return last.is_some();
+            if now >= until {
+                return last.map_or(Over::Nothing, |l| if l + s.quiet > now { Over::Moving } else { Over::Still });
+            }
+            if stop() {
+                return Over::Stopped(last.is_some());
             }
             let nap = (until - now).min(Duration::from_millis(20));
             i = self.cv.wait_timeout(i, nap).unwrap().0;
@@ -1024,6 +1134,58 @@ pub mod tests {
         let t = Instant::now();
         st.push(snow(30, true));
         assert!(st.differs(&before, &st.latest().unwrap(), t), "a window opened");
+    }
+
+    #[test]
+    fn waiting_says_how_it_ended() {
+        let ms = Duration::from_millis;
+        let s = Settle { first: ms(120), quiet: ms(60), max: ms(300) };
+        let st = Arc::new(FrameStore::default());
+        st.push(flat(320, 240, 200));
+        assert_eq!(st.wait(Instant::now(), s, || false), Over::Nothing);
+        assert_eq!(st.wait(Instant::now(), s, || true), Over::Stopped(false));
+        let t = Instant::now();
+        st.push(flat(320, 240, 90));
+        assert_eq!(st.wait(t, s, || true), Over::Stopped(true));
+        assert_eq!(st.wait(t, s, || false), Over::Still);
+        // it goes on for longer than anybody waits
+        let (t, st2) = (Instant::now(), st.clone());
+        let h = std::thread::spawn(move || {
+            for i in 0..25 {
+                st2.push(flat(320, 240, if i % 2 == 0 { 200 } else { 60 }));
+                std::thread::sleep(ms(20));
+            }
+        });
+        assert_eq!(st.wait(t, s, || false), Over::Moving);
+        h.join().unwrap();
+        assert!([Over::Still, Over::Moving, Over::Blind, Over::Stopped(true)].iter().all(|o| o.moved()) && !Over::Nothing.moved() && !Over::Stopped(false).moved());
+    }
+
+    #[test]
+    fn a_button_that_only_got_another_color_can_be_told_from_something_else() {
+        let place = Rect { x0: 100, y0: 100, x1: 200, y1: 140 };
+        // a button with something written on it
+        let button = |ground: u8, ink: u8, at: i32| {
+            let mut f = flat(320, 240, ground);
+            for k in 0..5 {
+                paint(&mut f, Rect { x0: at + k * 14, y0: 112, x1: at + k * 14 + 7, y1: 128 }, ink);
+            }
+            f
+        };
+        let st = FrameStore::default();
+        let how = |a: &Frame, b: &Frame| st.recolored(a, b, place).unwrap();
+        let before = button(230, 30, 110);
+        let same = how(&before, &before);
+        assert!(same.changed == 0.0 && same.only_color() && same.shift == [0.0; 3]);
+        let lit = how(&before, &button(170, 20, 110));
+        assert!(lit.changed > 0.5 && lit.only_color() && lit.shift[0] < -30.0, "{lit:?}");
+        let chosen = how(&before, &button(40, 240, 110));
+        assert!(chosen.only_color() && chosen.alike.unwrap() < -0.9, "light on dark instead of dark on light: {chosen:?}");
+        let moved = how(&before, &button(230, 30, 116));
+        assert!(!moved.only_color(), "{moved:?}");
+        let gone = how(&before, &flat(320, 240, 230));
+        assert!(gone.alike.is_none() && !gone.only_color());
+        assert!(st.recolored(&before, &flat(640, 480, 230), place).is_none(), "another display");
     }
 
     #[test]

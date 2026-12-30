@@ -1,43 +1,59 @@
-//! What is kept about the user, on this PC only: their preferences, one short text that goes along with every conversation, and for some days
-//! what they asked for and what came of it, which leaves the PC only when the model looks it up. Both lie beside the keys and not beside the
-//! program, so the next version finds them.
+//! What is kept about the user, on this PC only: their preferences and what they want to be remembered, one short text that goes along with
+//! every conversation, and for some days a sentence about everything that was done for them, which leaves the PC only when the model looks it
+//! up. Both lie beside the keys and not beside the program, so the next version finds them.
+//!
+//! Who writes these sentences is asked in the background. Until the answer is there, what they are to be written from lies in a file of its
+//! own, so nothing is lost if the program is closed or the service cannot be reached, and it goes as soon as it is written.
+use crate::afterwards::Over;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Days, Local, NaiveDate};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
-/// The longest preferences, in characters. They are read with every step.
-pub const MOST: usize = 1000;
+/// So long all preferences together may be, in characters. They are read with every step.
+pub const MOST: usize = 2000;
 /// So much of the records is shown at a time, in characters.
 const SHOWN: usize = 6000;
-/// And so much of one task is kept.
-const SAID: usize = 300;
-const TEXT: usize = 300;
-const TEXTS: usize = 6;
-
 const PREFERENCES: &str = "preferences.txt";
+/// Stands before every line of a preference but the first one.
+const FURTHER: &str = "  ";
+/// What is written down by a model is one short sentence. A preference that is longer than this is the user's own work.
+const LONG: usize = 100;
 const HISTORY: &str = "history";
+const UNWRITTEN: &str = "unwritten";
+/// What the user said about how they want things waits for so many days at most.
+const WORDS_WAIT: u32 = 7;
 const DATE: &str = "%Y-%m-%d";
 
 /// How often the records in this folder were cleared since the program started.
 static CLEARED: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
-/// A task that is over, as it is kept.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Entry {
-    pub said: String,
-    pub name: Option<String>,
-    /// Programs that were opened.
-    pub opened: Vec<String>,
-    pub steps: usize,
-    pub notes: Vec<String>,
-    pub answers: Vec<String>,
-    pub ending: &'static str,
+/// In these folders there is something of what whoever is at work still knows, whether it is on record or not.
+static KNOWN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Something that is still to be written down.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unwritten {
+    Words(Words),
+    Task(Over),
+}
+
+/// What the user has said, and nothing else: whether there is something in it that they want from now on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Words {
+    /// What they said earlier, only to understand the rest.
+    pub before: String,
+    pub words: String,
+    /// The model at work has noticed something, so the user is told what became of it.
+    pub noticed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -48,7 +64,7 @@ pub struct Memory {
 }
 
 /// The beginning and the end of a text that is too long.
-fn both_ends(s: &str, most: usize) -> String {
+pub fn both_ends(s: &str, most: usize) -> String {
     let n = s.chars().count();
     if n <= most {
         return s.into();
@@ -58,9 +74,11 @@ fn both_ends(s: &str, most: usize) -> String {
     format!("{} … {}", part(0, first), part(n - (most - first), most))
 }
 
+/// This stands where a password or a key was.
+pub const HIDDEN: &str = "[不记]";
+
 /// Without passwords and keys, as far as they can be recognised.
 pub fn hide(s: &str) -> String {
-    const HIDDEN: &str = "[不记]";
     static NAMED: LazyLock<Regex> = LazyLock::new(|| {
         let what = "密码|口令|验证码|密钥|passwords?|passcode|passwd|api ?keys?";
         Regex::new(&format!(r#"(?i)({what})((?:\s|是|为|就|叫|改成|设成|换成|等于|is|was|[:：=“”"'，,])*)([A-Za-z0-9!@#$%^&*_.\-]{{4,}}|[零〇一二两三四五六七八九幺]{{4,}})"#)).expect("a pattern")
@@ -93,11 +111,22 @@ pub struct Change {
     pub remove: Vec<usize>,
 }
 
+impl Change {
+    /// One sentence in it that does not hold any more is no reason to throw away a long preference: those stay, for the user to change.
+    /// Tells whether one was to go.
+    pub fn spare_long(&mut self, old: &str) -> bool {
+        let (all, n) = (items(old), self.remove.len());
+        let long = |i: usize| all.iter().enumerate().any(|(at, l)| at + 1 == i && (l.contains('\n') || l.chars().count() > LONG));
+        self.remove.retain(|&i| !long(i));
+        self.remove.len() < n
+    }
+}
+
 /// The new text, what was added and what was taken away. Whatever was not named stays as it is, letter by letter.
 pub fn changed(old: &str, c: &Change) -> (String, Vec<String>, Vec<String>) {
     let (mut kept, mut gone, mut new) = (vec![], vec![], vec![]);
-    for (i, l) in lines(old).enumerate() {
-        if c.remove.contains(&(i + 1)) { gone.push(l.to_string()) } else { kept.push(l.to_string()) }
+    for (i, l) in items(old).into_iter().enumerate() {
+        if c.remove.contains(&(i + 1)) { gone.push(l) } else { kept.push(l) }
     }
     for l in c.add.iter().flat_map(|l| l.lines()) {
         let l = l.trim().trim_start_matches(['-', '*', '•', '·']).trim().trim_end_matches('。').to_string();
@@ -109,12 +138,66 @@ pub fn changed(old: &str, c: &Change) -> (String, Vec<String>, Vec<String>) {
         if let Some(i) = gone.iter().position(|g| *g == l) { drop(gone.remove(i)) } else { new.push(l.clone()) }
         kept.push(l);
     }
-    (kept.join("\n"), new, gone)
+    (written(&kept), new, gone)
 }
 
-/// The preferences one by one.
-pub fn lines(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty())
+/// The preferences one by one, as they stand in the file. Each begins on a line of its own; what is indented by two spaces or a tab goes
+/// on with the one before, and so do the empty lines in front of it.
+pub fn items(text: &str) -> Vec<String> {
+    let (mut all, mut empty) = (Vec::<String>::new(), 0);
+    for l in text.lines().map(str::trim_end) {
+        if l.is_empty() {
+            empty += 1;
+            continue;
+        }
+        match (all.last_mut(), l.strip_prefix(FURTHER).or_else(|| l.strip_prefix('\t'))) {
+            (Some(one), Some(l)) => {
+                one.push_str(&"\n".repeat(empty + 1));
+                one.push_str(l);
+            }
+            _ => all.push(l.trim_start().into()),
+        }
+        empty = 0;
+    }
+    all
+}
+
+/// One of them, so that everybody sees how far it goes.
+pub fn indented(one: &str) -> String {
+    let lines = one.split('\n').enumerate().map(|(i, l)| if i == 0 || l.is_empty() { l.to_string() } else { format!("{FURTHER}{l}") });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// How they stand in the file.
+pub fn written(items: &[String]) -> String {
+    items.iter().map(|i| indented(i)).collect::<Vec<_>>().join("\n")
+}
+
+/// How long they are, as the user has written them: the page counts the same, and what the file needs to tell them apart is nobody's text.
+pub fn size(items: &[String]) -> usize {
+    items.iter().map(|i| i.chars().count() + 1).sum::<usize>().saturating_sub(1)
+}
+
+/// What is used of a file: the first `MOST` characters, if somebody has written more into it.
+pub fn used(file: &str) -> String {
+    let mut left = MOST;
+    let mut all = vec![];
+    for i in items(file) {
+        let part: String = i.chars().take(left).collect();
+        if part.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(i.chars().count() + 1);
+        all.push(part.trim_end().to_string());
+    }
+    written(&all)
+}
+
+/// What the user has made of them in the window. `was`: what stood there when they began; what has been written down or taken away by
+/// somebody else since then is `there` by now, and stays so.
+pub fn merged(was: &[String], now: &[String], there: &[String]) -> Vec<String> {
+    let kept = now.iter().filter(|l| there.contains(l) || !was.contains(l));
+    kept.chain(there.iter().filter(|l| !was.contains(l) && !now.contains(l))).cloned().collect()
 }
 
 impl Memory {
@@ -144,23 +227,24 @@ impl Memory {
         Some((f.modified().ok()?, f.len()))
     }
 
+    /// `text`: as it is to stand in the file.
     pub fn set_preferences(&self, text: &str) -> Result<()> {
-        let (text, path) = (text.replace("\r\n", "\n"), self.dir.join(PREFERENCES));
-        let text = text.trim();
-        if text.is_empty() {
+        let (all, path) = (items(text), self.dir.join(PREFERENCES));
+        if all.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("无法删除 {}", path.display())),
                 _ => Ok(()),
             };
         }
-        let n = text.chars().count();
-        if n > MOST {
-            bail!("偏好最长 {MOST} 字，现在 {n} 字");
+        let n = size(&all);
+        // somebody may have written more into the file; then it can only become less
+        if n > MOST && n > size(&items(&self.preferences())) {
+            bail!("自定义指令最长 {MOST} 字，现在 {n} 字");
         }
         std::fs::create_dir_all(&self.dir)?;
         // whoever reads it at this moment gets the old one or the new one, never half of it
         let part = path.with_extension("part");
-        crate::prompts::write_text(&part, text)?;
+        crate::prompts::write_text(&part, &written(&all))?;
         std::fs::rename(&part, &path).with_context(|| format!("无法写入 {}", path.display()))
     }
 
@@ -186,7 +270,9 @@ impl Memory {
     /// The days that can be looked up, oldest first.
     pub fn days(&self, today: NaiveDate) -> Vec<NaiveDate> {
         let first = self.first(today);
-        self.all_days().into_iter().filter(|d| self.records() && *d >= first).collect()
+        let waiting = self.unwritten().into_iter().filter_map(|(_, u)| if let Unwritten::Task(t) = u { t.day() } else { None });
+        let all: BTreeSet<_> = self.all_days().into_iter().chain(waiting).filter(|d| self.records() && *d >= first).collect();
+        all.into_iter().collect()
     }
 
     /// Delete what is too old.
@@ -195,18 +281,37 @@ impl Memory {
         for d in self.all_days().into_iter().filter(|d| !self.records() || *d < first) {
             let _ = std::fs::remove_file(self.file(d));
         }
+        let words = today.checked_sub_days(Days::new(WORDS_WAIT.into())).unwrap_or(NaiveDate::MIN);
+        for (path, u) in self.unwritten() {
+            let old = match u {
+                Unwritten::Task(t) => !self.records() || t.day().is_none_or(|d| d < first),
+                Unwritten::Words(_) => written_on(&path).is_none_or(|d| d < words),
+            };
+            if old {
+                self.take(&path);
+            }
+        }
     }
 
+    /// There is something to clear.
     pub fn any(&self) -> bool {
-        !self.all_days().is_empty()
+        !self.all_days().is_empty() || !self.unwritten().is_empty() || KNOWN.lock().unwrap().contains(&self.dir)
+    }
+
+    /// Whoever is at work knows what was done, even if nothing is ever written about it.
+    pub fn known(&self) {
+        KNOWN.lock().unwrap().insert(self.dir.clone());
     }
 
     /// Forget everything that was done, and tell whoever is at work.
     pub fn clear(&self) -> Result<()> {
-        for d in self.all_days() {
-            let f = self.file(d);
-            std::fs::remove_file(&f).with_context(|| format!("无法删除 {}", f.display()))?;
+        for f in self.all_days().into_iter().map(|d| self.file(d)).chain(self.unwritten().into_iter().map(|u| u.0)) {
+            // it may just have been written down
+            if let Err(e) = std::fs::remove_file(&f) && e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e).with_context(|| format!("无法删除 {}", f.display()));
+            }
         }
+        KNOWN.lock().unwrap().remove(&self.dir);
         *CLEARED.lock().unwrap().entry(self.dir.clone()).or_default() += 1;
         Ok(())
     }
@@ -216,19 +321,47 @@ impl Memory {
         CLEARED.lock().unwrap().get(&self.dir).copied().unwrap_or(0)
     }
 
-    pub fn record(&self, from: DateTime<Local>, to: DateTime<Local>, e: &Entry) -> Result<()> {
-        if !self.records() {
-            return Ok(());
-        }
-        let day = to.date_naive();
+    // ---- what is still to be written ----
+
+    /// Keep it until it is written.
+    pub fn put(&self, u: &Unwritten) -> Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // in the order in which they came, also in two programs at the same time
+        let name = format!("{}-{:04}-{}.json", Local::now().timestamp_millis(), NEXT.fetch_add(1, Ordering::Relaxed) % 10_000, std::process::id());
+        self.put_at(&self.dir.join(UNWRITTEN).join(name), u)
+    }
+
+    pub fn put_at(&self, path: &Path, u: &Unwritten) -> Result<()> {
+        std::fs::create_dir_all(self.dir.join(UNWRITTEN))?;
+        let part = path.with_extension("part");
+        std::fs::write(&part, serde_json::to_string(u)?).with_context(|| format!("无法写入 {}", part.display()))?;
+        std::fs::rename(&part, path).with_context(|| format!("无法写入 {}", path.display()))
+    }
+
+    /// Everything that is still to be written, oldest first.
+    pub fn unwritten(&self) -> Vec<(PathBuf, Unwritten)> {
+        let files = std::fs::read_dir(self.dir.join(UNWRITTEN)).into_iter().flatten().flatten().map(|f| f.path());
+        let mut all: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| Some((serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?, p))).map(|(u, p)| (p, u)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    /// It is written now. False: somebody else was faster, or the user has cleared everything, and it is not to be written any more.
+    pub fn take(&self, path: &Path) -> bool {
+        std::fs::remove_file(path).is_ok()
+    }
+
+    /// One sentence about a task that is over.
+    pub fn record(&self, t: &Over, did: &str) -> Result<()> {
+        let Some(day) = t.day().filter(|_| self.records()) else { return Ok(()) };
         if !self.file(day).exists() {
             self.drop_old(day);
         }
-        // the newest ones say what came of it
-        let texts = |all: &[String]| all[all.len().saturating_sub(TEXTS)..].iter().map(|t| hide(&both_ends(t.trim(), TEXT))).collect::<Vec<_>>();
-        let time = |t: DateTime<Local>| t.format("%Y-%m-%d %H:%M").to_string();
-        let line = json!({"from": time(from), "to": time(to), "said": both_ends(&hide(e.said.trim()), SAID), "name": e.name.as_deref().map(hide), "opened": e.opened, "steps": e.steps,
-            "notes": texts(&e.notes), "answers": texts(&e.answers), "ending": e.ending});
+        let mut line = json!({"from": t.from, "to": t.to});
+        if let Some(n) = &t.name {
+            line["name"] = json!(hide(n));
+        }
+        line["did"] = json!(hide(did.trim()));
         std::fs::create_dir_all(self.dir.join(HISTORY))?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.file(day))?;
         f.write_all(format!("{line}\n").as_bytes())?;
@@ -239,11 +372,23 @@ impl Memory {
     pub fn told(&self, from: NaiveDate, to: NaiveDate, today: NaiveDate) -> String {
         let (from, to) = (from.min(to), from.max(to));
         let kept = self.days(today);
-        let mut all: Vec<String> = vec![];
+        let mut all: Vec<(String, String)> = vec![];
         for d in kept.iter().filter(|d| (from..=to).contains(*d)) {
             let text = std::fs::read(self.file(*d)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-            all.extend(text.lines().filter_map(|l| serde_json::from_str(l).ok()).map(|v| in_words(&v)));
+            // in a version that only some have tried, what the model had to say about a record stands on a line of its own
+            let (notes, records): (Vec<Value>, Vec<Value>) = text.lines().filter_map(|l| serde_json::from_str(l).ok()).partition(|v: &Value| v["about"].is_string());
+            let note = |v: &Value| notes.iter().rfind(|n| n["about"] == v["id"]).and_then(|n| n["note"].as_str()).unwrap_or("").to_string();
+            all.extend(records.iter().map(|v| (v["from"].as_str().unwrap_or("").into(), in_words(v, &note(v)))));
         }
+        for (_, u) in self.unwritten() {
+            if let Unwritten::Task(t) = u && t.day().is_some_and(|d| kept.contains(&d) && (from..=to).contains(&d)) {
+                let v = json!({"from": t.from, "to": t.to, "name": t.name, "said": t.said, "steps": t.steps.len(), "ending": t.ending});
+                all.push((t.from, in_words(&v, "")));
+            }
+        }
+        // what is written later stands further down in the file
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let all: Vec<String> = all.into_iter().map(|l| l.1).collect();
         let days = |all: &[NaiveDate]| all.iter().map(|d| d.format(DATE).to_string()).collect::<Vec<_>>().join(", ");
         let there = if kept.is_empty() { "nothing has been recorded yet".into() } else { format!("there are records of {}", days(&kept)) };
         if all.is_empty() {
@@ -259,13 +404,25 @@ impl Memory {
     }
 }
 
-/// One record as a line for the model.
-fn in_words(v: &Value) -> String {
+/// The day on which such a file was made.
+fn written_on(path: &Path) -> Option<NaiveDate> {
+    let ms = path.file_name()?.to_str()?.split('-').next()?.parse().ok()?;
+    Some(DateTime::from_timestamp_millis(ms)?.with_timezone(&Local).date_naive())
+}
+
+/// One record as a line for the model. What was done is one sentence; without it there is what is known of the task: it was recorded by
+/// version 0.2, or nothing has been written about it yet. `note`: what stands elsewhere about it.
+fn in_words(v: &Value, note: &str) -> String {
     let s = |k: &str| v[k].as_str().unwrap_or("");
+    if let Some(did) = v["did"].as_str() {
+        let name = if s("name").is_empty() { String::new() } else { format!(", {}", s("name")) };
+        return format!("- {} to {}{name}: {}", s("from"), s("to").split(' ').next_back().unwrap_or(""), did.replace('\n', " / "));
+    }
     let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
     let mut out = format!("- {} to {}. The user said: {}.", s("from"), s("to").split(' ').next_back().unwrap_or(""), s("said").replace('\n', " / "));
     let mut add = |what: &str, text: String| if !text.is_empty() { out += &format!(" {what}: {}.", text.replace('\n', " / ")) };
     add("You called it", s("name").into());
+    add("In short", note.trim_end_matches(['.', '。']).into());
     add("You opened", list("opened").join(", "));
     add("You noted", list("notes").join("; "));
     add("You answered", list("answers").join("; "));
@@ -306,8 +463,13 @@ pub mod tests {
         Local.from_local_datetime(&day(d).and_hms_opt(h, 5, 0).unwrap()).unwrap()
     }
 
-    fn entry(said: &str) -> Entry {
-        Entry { said: said.into(), ending: "It was finished.", steps: 3, ..Entry::default() }
+    fn over(d: &str, h: u32, said: &str) -> Over {
+        Over::new(at(d, h), at(d, h + 1), None, said, vec!["opened Excel".into(); 1], vec![], "It was finished.")
+    }
+
+    /// A record as version 0.2 wrote it.
+    fn old(d: &str, said: &str) -> String {
+        json!({"id": "1", "from": format!("{d} 08:05"), "to": format!("{d} 09:05"), "said": said, "name": "比较价格", "opened": ["Google Chrome"], "steps": 3, "notes": ["第二家 30 元"], "answers": [], "ending": "It was finished."}).to_string() + "\n"
     }
 
     #[test]
@@ -319,7 +481,7 @@ pub mod tests {
         m.set_preferences(" 少说话\r\n以后别开 Edge\r\n\r\n").unwrap();
         assert_eq!(m.preferences(), "少说话\n以后别开 Edge");
         let e = m.set_preferences(&"字".repeat(MOST + 1)).unwrap_err().to_string();
-        assert!(e.contains("1000") && e.contains("1001"), "{e}");
+        assert!(e.contains("2000") && e.contains("2001"), "{e}");
         assert_eq!(m.preferences(), "少说话\n以后别开 Edge", "and the old ones stay");
         m.set_preferences(&"字".repeat(MOST)).unwrap();
         assert_eq!(m.preferences().chars().count(), MOST);
@@ -328,6 +490,57 @@ pub mod tests {
         assert!(!m.preferences().is_empty());
         m.set_preferences(" \n").unwrap();
         assert!(m.preferences().is_empty() && !f.0.join(PREFERENCES).exists());
+    }
+
+    #[test]
+    fn one_preference_may_have_several_paragraphs() {
+        let all = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // as they have always been written, by us and by hand
+        assert_eq!(items("少说话\r\n以后别开 Edge\r\n\r\n 多等我确认 \n"), all(&["少说话", "以后别开 Edge", "多等我确认"]));
+        assert_eq!(items("　　全角空格开头\n　　还是另一条"), all(&["全角空格开头", "还是另一条"]));
+        assert_eq!(items("  第一条前面多了空格\n\n"), all(&["第一条前面多了空格"]));
+        assert_eq!(items("周报：\n\t先写结论\n\n  再写数据\n少说话"), all(&["周报：\n先写结论\n\n再写数据", "少说话"]));
+        // whatever is in them, they come back as they were
+        let long = all(&["周报这样写：\n- 结论\n  - 只写三条\n\n\n\t附上 https://example.com/a?b=c#d", "少说话", "- 以减号开头\n1. 数字"]);
+        assert_eq!(items(&written(&long)), long);
+        assert_eq!(written(&long[..1]), "周报这样写：\n  - 结论\n    - 只写三条\n\n\n  \t附上 https://example.com/a?b=c#d");
+        // the indents are not the user's
+        assert_eq!((size(&all(&["ab\ncd", "😀"])), size(&[])), (7, 0));
+        let f = Folder::new("paragraphs");
+        let m = f.memory(7);
+        let full = ["字\n".repeat(MOST / 2 - 1).trim().to_string(), "字".to_string()];
+        m.set_preferences(&written(&full)).unwrap();
+        assert_eq!(items(&m.preferences()), full);
+        assert!(size(&full) <= MOST && m.preferences().chars().count() > MOST);
+    }
+
+    #[test]
+    fn of_a_file_that_is_too_long_the_first_part_is_used() {
+        assert_eq!(used("少说话\n\n说人话"), "少说话\n说人话");
+        let (a, b) = ("甲".repeat(MOST - 6), "乙乙\n乙乙乙乙".to_string());
+        assert_eq!(items(&used(&written(&[a.clone(), b, "丙".into()]))), [a.clone(), "乙乙\n乙乙".into()]);
+        assert_eq!(size(&items(&used(&written(&[a.clone(), "乙".repeat(9)])))), MOST);
+        assert_eq!(used(&"丁".repeat(MOST + 5)).chars().count(), MOST);
+        let f = Folder::new("too-long");
+        let m = f.memory(7);
+        std::fs::create_dir_all(&f.0).unwrap();
+        std::fs::write(f.0.join(PREFERENCES), written(&[a.clone(), "乙".repeat(20), "少说话".into()])).unwrap();
+        // it can become less, step by step, but not more
+        assert!(m.set_preferences(&written(&[a.clone(), "乙".repeat(20), "少说话！".into()])).is_err());
+        m.set_preferences(&written(&[a.clone(), "乙".repeat(20)])).unwrap();
+        m.set_preferences(&a).unwrap();
+        assert_eq!(items(&m.preferences()), [a]);
+    }
+
+    #[test]
+    fn what_came_meanwhile_stays_when_the_user_changes_something() {
+        let all = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let m = |was: &[&str], now: &[&str], there: &[&str]| merged(&all(was), &all(now), &all(there));
+        assert_eq!(m(&["甲", "乙"], &["甲", "乙！"], &["甲", "乙"]), ["甲", "乙！"]);
+        assert_eq!(m(&["甲", "乙"], &["乙"], &["甲", "乙", "丙"]), ["乙", "丙"], "written down meanwhile");
+        assert_eq!(m(&["甲", "乙"], &["甲", "乙", "丁"], &["乙"]), ["乙", "丁"], "taken away meanwhile");
+        assert_eq!(m(&["甲"], &["甲", "丙"], &["甲", "丙"]), ["甲", "丙"]);
+        assert!(m(&["甲"], &[], &["甲"]).is_empty());
     }
 
     #[test]
@@ -342,6 +555,17 @@ pub mod tests {
         assert_eq!(change(&["我的密码是 hunter2", "说人话"], &[]).1, all(&["说人话"]));
         assert_eq!(change(&[], &[1, 2, 3]).0, "");
         assert_eq!(changed("", &Change { add: all(&["说人话"]), remove: vec![1] }), ("说人话".into(), all(&["说人话"]), vec![]));
+    }
+
+    #[test]
+    fn a_long_one_is_only_changed_by_the_user() {
+        let old = written(&["少说话".into(), "周报：\n先写结论".into(), "字".repeat(LONG), "字".repeat(LONG + 1)]);
+        let spared = |remove: &[usize]| {
+            let mut c = Change { add: vec![], remove: remove.to_vec() };
+            (c.spare_long(&old), c.remove)
+        };
+        assert_eq!(spared(&[1, 3]), (false, vec![1, 3]));
+        assert_eq!(spared(&[1, 2, 4, 9]), (true, vec![1, 9]));
     }
 
     #[test]
@@ -368,12 +592,12 @@ pub mod tests {
         let today = day("2026-12-27");
         assert!(m.told(today, today, today).starts_with("no records from 2026-12-27 to 2026-12-27; nothing has been recorded yet"));
         for (d, said) in [("2026-12-19", "太久以前"), ("2026-12-20", "一周前"), ("2026-12-26", "昨天的事"), ("2026-12-27", "今天的事")] {
-            m.record(at(d, 14), at(d, 15), &entry(said)).unwrap();
+            m.record(&over(d, 14, "原话"), said).unwrap();
         }
         assert_eq!(m.days(today), [day("2026-12-20"), day("2026-12-26"), today]);
         assert!(!m.file(day("2026-12-19")).exists() && m.file(day("2026-12-20")).exists(), "the first record of a day clears up");
         let yesterday = m.told(day("2026-12-26"), day("2026-12-26"), today);
-        assert!(yesterday.contains("2026-12-26 14:05 to 15:05. The user said: 昨天的事. 3 steps. It was finished.") && !yesterday.contains("今天的事"), "{yesterday}");
+        assert!(yesterday.contains("- 2026-12-26 14:05 to 15:05: 昨天的事") && !yesterday.contains("原话") && !yesterday.contains("今天的事"), "{yesterday}");
         let both = m.told(today, day("2026-12-26"), today);
         assert!(both.find("昨天的事").unwrap() < both.find("今天的事").unwrap(), "in the order in which it was, whichever day was named first");
         let none = m.told(day("2026-12-22"), day("2026-12-23"), today);
@@ -387,21 +611,23 @@ pub mod tests {
     }
 
     #[test]
-    fn a_record_has_what_there_is_to_say_and_no_more() {
+    fn a_record_is_one_sentence() {
         let f = Folder::new("record");
-        let m = f.memory(7);
-        let d = "2026-12-27";
-        let long = format!("开头{}结尾", "很长".repeat(400));
-        let notes: Vec<String> = (0..20).map(|n| format!("第{n}条")).collect();
-        let e = Entry { said: long, name: Some("比较价格".into()), opened: vec!["Google Chrome".into()], steps: 1, notes, answers: vec!["最便宜的是第二家\n30 元".into(), "密码是 hunter2".into()], ending: "It was finished." };
-        m.record(at(d, 9), at(d, 9), &e).unwrap();
+        let (m, d) = (f.memory(7), "2026-12-27");
+        std::fs::create_dir_all(f.0.join(HISTORY)).unwrap();
+        std::fs::write(m.file(day(d)), old(d, "旧版记的")).unwrap();
+        let t = Over { name: Some("填报价".into()), ..over(d, 9, "把三家报价填进表里") };
+        m.record(&t, "表存成了 报价.xlsx，\n还差第三家。密码是 hunter2").unwrap();
+        // written later, but done before
+        m.record(&over(d, 7, "早上的"), "早上的事").unwrap();
         let t = m.told(day(d), day(d), day(d));
-        assert!(t.contains("开头") && t.contains("结尾") && t.contains("You called it: 比较价格.") && t.contains("You opened: Google Chrome."), "{t}");
-        assert!(t.contains("第19条") && !t.contains("第13条") && t.contains("第二家 / 30 元") && !t.contains("hunter2") && t.contains(" 1 step. "), "{t}");
-        assert!(t.chars().count() < 800, "{}", t.chars().count());
+        let lines: Vec<&str> = t.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(lines.len(), 3, "{t}");
+        assert!(lines[0].ends_with(": 早上的事") && lines[2].contains("09:05 to 10:05, 填报价: 表存成了 报价.xlsx， / 还差第三家") && !t.contains("hunter2"), "{t}");
+        assert!(["旧版记的", "You called it: 比较价格.", "You opened: Google Chrome.", "第二家 30 元", "3 steps"].iter().all(|w| lines[1].contains(w)), "those from before can still be read: {t}");
         // a day with a lot of tasks shows the newest, and says so
         for n in 0..100 {
-            m.record(at(d, 10), at(d, 10), &entry(&format!("第{n}件：{}", "字".repeat(100)))).unwrap();
+            m.record(&over(d, 10, ""), &format!("第{n}件：{}", "字".repeat(100))).unwrap();
         }
         let t = m.told(day(d), day(d), day(d));
         assert!(t.chars().count() < SHOWN + 300 && t.contains("第99件") && !t.contains("第1件") && t.contains("earlier ones are left out"), "{}", t.chars().count());
@@ -411,13 +637,52 @@ pub mod tests {
     }
 
     #[test]
+    fn what_is_unwritten_waits_and_can_be_looked_up() {
+        let f = Folder::new("unwritten");
+        let (m, d) = (f.memory(7), "2026-12-27");
+        let (task, words) = (Unwritten::Task(over(d, 9, "把三家报价填进表里")), Unwritten::Words(Words { before: String::new(), words: "以后少说话".into(), noticed: true }));
+        m.put(&task).unwrap();
+        m.put(&words).unwrap();
+        assert_eq!(m.unwritten().into_iter().map(|u| u.1).collect::<Vec<_>>(), [task.clone(), words], "in the order in which they came");
+        assert_eq!(m.days(day(d)), [day(d)]);
+        let t = m.told(day(d), day(d), day(d));
+        assert!(t.contains("2026-12-27 09:05 to 10:05. The user said: 把三家报价填进表里. 1 step. It was finished.") && !t.contains("少说话"), "{t}");
+        // only one can say that it is written
+        let first = m.unwritten()[0].0.clone();
+        assert!(m.take(&first) && !m.take(&first) && m.unwritten().len() == 1);
+        // cleared in the meantime
+        let last = m.unwritten()[0].0.clone();
+        m.clear().unwrap();
+        assert!(!m.take(&last) && !m.any());
+        // what nobody could write for days goes; what is no file of ours stays
+        m.put(&task).unwrap();
+        std::fs::write(f.0.join(UNWRITTEN).join("mine.json"), "{}").unwrap();
+        m.drop_old(day("2027-01-03"));
+        assert_eq!(m.unwritten().len(), 1);
+        m.drop_old(day("2027-01-04"));
+        assert!(m.unwritten().is_empty() && f.0.join(UNWRITTEN).join("mine.json").exists());
+        let now = Local::now().date_naive();
+        m.put(&Unwritten::Words(Words::default())).unwrap();
+        m.drop_old(now + Days::new(7));
+        assert_eq!(m.unwritten().len(), 1);
+        m.drop_old(now + Days::new(8));
+        assert!(m.unwritten().is_empty());
+        // there is something to forget although nothing was worth a sentence
+        assert!(!m.any());
+        m.known();
+        assert!(m.any() && !Folder::new("elsewhere").memory(7).any());
+        m.clear().unwrap();
+        assert!(!m.any());
+    }
+
+    #[test]
     fn no_days_means_no_records() {
         let f = Folder::new("none");
         let (d, today) = ("2026-12-27", day("2026-12-27"));
-        f.memory(7).record(at(d, 9), at(d, 9), &entry("之前的")).unwrap();
+        f.memory(7).record(&over(d, 9, ""), "之前的").unwrap();
         let m = f.memory(0);
-        m.record(at(d, 9), at(d, 9), &entry("不记")).unwrap();
-        assert!(m.days(today).is_empty() && m.any());
+        m.record(&over(d, 9, ""), "不记").unwrap();
+        assert!(m.days(today).is_empty() && m.any() && !std::fs::read_to_string(m.file(today)).unwrap().contains("不记"));
         m.drop_old(today);
         assert!(!m.any(), "and those from before are gone");
         // nothing but our own files is touched

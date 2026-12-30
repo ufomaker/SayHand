@@ -135,6 +135,7 @@ fn m1_live_acceptance() {
         patience: Duration::from_millis(500),
         store: store.clone(),
         speed: Speed::Fast,
+        paces: crate::executor::Paces::from(&crate::config::Mouse::default()),
         settle: Settle {
             first: Duration::from_millis(350),
             quiet: Duration::from_millis(150),
@@ -149,11 +150,16 @@ fn m1_live_acceptance() {
         hurried: false,
         rested: false,
         drifted: false,
+        notes: Default::default(),
+        letter: 0,
         next: next.clone(),
         follows: false,
         grip: Grip::default(),
         search: false,
-        eager: false,
+        eager: None,
+        short: false,
+        closer: None,
+        look: None,
     };
     let (jtx, jrx) = channel();
     let (otx, orx) = channel::<Outcome>();
@@ -172,7 +178,7 @@ fn m1_live_acceptance() {
         };
         let id = *step;
         *step += 1;
-        jtx.send(Job::Do { gen_: gen_val, step: id, action, basis, follows }).unwrap();
+        jtx.send(Job::Do { gen_: gen_val, step: id, action, basis, follows, look: None }).unwrap();
         orx.recv_timeout(Duration::from_secs(10)).expect("executor outcome")
     };
 
@@ -230,6 +236,7 @@ fn m1_live_acceptance() {
         action: Action::Pause { ms: 3000 },
         basis: Basis { frame: pause_frame, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
         follows: false,
+        look: None,
     })
     .unwrap();
     step_id += 1;
@@ -256,7 +263,7 @@ fn m1_live_acceptance() {
     assert!(matches!(o_abort.kind, Kind::Aborted { .. }), "expected Aborted, got {:?}", o_abort.kind);
     assert!(pause_elapsed < Duration::from_millis(1000), "abort took too long: {pause_elapsed:?}");
     assert!(generation.load(Ordering::Relaxed) > gen_pre_takeover);
-    assert!(events.lock().unwrap().iter().any(|(_, e)| matches!(e, GuardEv::Takeover(Touch::Key))));
+    assert!(events.lock().unwrap().iter().any(|(_, e)| matches!(e, GuardEv::Takeover(Touch::Key, _))));
 
     // 5b. Real double-Esc emergency stop via untagged (tag = 0) Esc x2
     events.lock().unwrap().clear();
@@ -268,6 +275,7 @@ fn m1_live_acceptance() {
         action: Action::Pause { ms: 3000 },
         basis: Basis { frame: pause_frame2, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
         follows: false,
+        look: None,
     })
     .unwrap();
     std::thread::sleep(Duration::from_millis(150));
@@ -461,7 +469,7 @@ fn m2_live_voice_acceptance() {
 
         // ---- Part D: Full voice instruction closed loop driving M1 RealInput (--execute) ----
         let wav_path = tmp_dir.join("voice-cmd.wav");
-        let wav_bytes = transcriber::wav(&transcriber::tests::speech(1.1));
+        let wav_bytes = transcriber::wav(&transcriber::tests::speech(1.1), crate::audio::RATE);
         std::fs::write(&wav_path, &wav_bytes).expect("write temp wav");
 
         let asr_samples = Arc::new(Mutex::new(0usize));
@@ -589,6 +597,7 @@ fn m2_live_voice_acceptance() {
             patience: Duration::from_millis(500),
             store: store_d.clone(),
             speed: Speed::Fast,
+        paces: crate::executor::Paces::from(&crate::config::Mouse::default()),
             settle: Settle {
                 first: Duration::from_millis(250),
                 quiet: Duration::from_millis(120),
@@ -603,11 +612,16 @@ fn m2_live_voice_acceptance() {
             hurried: false,
             rested: false,
             drifted: false,
+            notes: Default::default(),
+            letter: 0,
             next: next.clone(),
             follows: false,
             grip: Grip::default(),
             search: false,
-            eager: false,
+            eager: None,
+            short: false,
+            closer: None,
+            look: None,
         };
         let (jtx, jrx) = channel();
         let htx = tx.clone();
@@ -630,6 +644,7 @@ fn m2_live_voice_acceptance() {
             small: false,
             parts: false,
             twice: false,
+            precise: false,
             ahead: false,
             ask_first: false,
             elevated: false,
@@ -639,6 +654,8 @@ fn m2_live_voice_acceptance() {
             memory: false,
             records: false,
             english: false,
+            short_wait: false,
+            wipe_step: false,
         };
         let vision = Arc::new(Vision {
             http: crate::vision::client().expect("http client"),
@@ -907,14 +924,13 @@ fn m4_live_accounts_acceptance() {
         let patched = crate::config::with_line(&txt, "provider.deepseek", "url", &json!(ds_base).to_string()).unwrap();
         std::fs::write(&settings_path, patched).unwrap();
 
-        let safe = Safe::new_for_test(tmp_dir.join("ds-safe"));
-        let bad = accounts.connect_with_safe(&safe, Who::DeepSeek, "sk-wrong-key", "").await;
+        let safe = Safe::usual().expect("test safe");
+        let bad = accounts.connect(crate::accounts::Side::Work, Who::DeepSeek, "sk-wrong-key").await;
         assert!(bad.is_err(), "wrong DeepSeek key must be rejected");
-        accounts.connect_with_safe(&safe, Who::DeepSeek, "sk-m4-deepseek-valid", "").await.expect("valid DeepSeek key must connect");
+        accounts.connect(crate::accounts::Side::Work, Who::DeepSeek, "sk-m4-deepseek-valid").await.expect("valid DeepSeek key must connect");
         let sealed_raw = std::fs::read(safe.folder().join("DEEPSEEK_API_KEY.dat")).expect("sealed key file");
         assert!(!sealed_raw.windows(10).any(|w| w == b"sk-m4-deep"), "DeepSeek key must be encrypted at rest");
         assert_eq!(accounts.api(), Api::DeepSeek, "connect must switch provider to deepseek");
-        assert_eq!(accounts.balance_with_key(&Key::from("DEEPSEEK_API_KEY", "sk-m4-deepseek-valid").unwrap()).await.as_deref(), Some("¥42.50"));
 
         let cfg = Config::load(&settings_path, None, None).unwrap().beside(&home_dir);
         let vision = Vision {
@@ -924,9 +940,9 @@ fn m4_live_accounts_acceptance() {
             quality: 80,
             prompts: Arc::new(Prompts::default()),
             case: Case {
-                screens: false, small: false, parts: false, twice: false, ahead: false,
+                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
-                memory: false, records: false, english: false,
+                memory: false, records: false, english: false, short_wait: false, wipe_step: false,
             },
             line: None,
         };

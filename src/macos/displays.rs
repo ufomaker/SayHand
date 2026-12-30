@@ -50,15 +50,27 @@ pub fn display_id_for(target: &Display) -> Option<u32> {
         .map(|m| m.display_id)
 }
 
-pub fn front(displays: &[Display]) -> (u64, Option<usize>) {
+pub fn front(displays: &[Display]) -> crate::displays::Front {
+    let pos = bridge::cursor_pos();
+    let mouse = holding(displays, (pos.0, pos.1, pos.0 + 1, pos.1 + 1));
     let Some((win, _)) = bridge::front_window() else {
-        return (0, None);
+        return crate::displays::Front { window: 0, on: None, ours: false, mouse };
     };
-    if !win.has_bounds || win.is_spotlight {
-        return (win.window_id, None);
-    }
-    let on = holding(displays, (win.x, win.y, win.x + win.w, win.y + win.h));
-    (win.window_id, on)
+    let on = if !win.has_bounds || win.is_spotlight {
+        None
+    } else {
+        holding(displays, (win.x, win.y, win.x + win.w, win.y + win.h))
+    };
+    let ours = win.pid == std::process::id() as i32;
+    crate::displays::Front { window: win.window_id, on, ours, mouse }
+}
+
+pub fn taskbar(_at: (i32, i32)) -> Option<[i32; 4]> {
+    None
+}
+
+pub fn window_closed(_window: u64) -> bool {
+    false
 }
 
 pub fn front_id() -> u64 {

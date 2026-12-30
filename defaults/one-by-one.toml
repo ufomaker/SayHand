@@ -1,0 +1,12 @@
+# What is different where one question is asked after the other: when OpenAI answers, or one that speaks its protocol, for it remembers the
+# conversation, and every question less saves more than it costs time; and with all others if the user has chosen speed = "normal".
+# Built into the program. A line in settings.toml wins.
+# Any key of settings.toml can stand here, under the section it has there.
+
+[model]
+quick = false
+max_parallel = 1
+
+[live]
+act_gate = 0.6
+ask_every_ms = 2000

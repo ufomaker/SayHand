@@ -1,7 +1,8 @@
 //! The microphone is always open, but no model listens to it: this computer notices when somebody speaks, and only then anything leaves it.
 //! What was said is cut at the pauses and written down piece by piece. As long as no task is going on, somebody has to say whether it was
 //! meant for us; the first step is thought about at the same time, and waits for that word. While a task is going on all of it goes to
-//! whoever is at work, as it does with Live.
+//! whoever is at work, as it does with Live. Only DeepSeek is asked for that word. With any other model at work what was said counts as said
+//! to us, and that model sees for itself whether there is anything to do.
 use super::*;
 use crate::transcriber::{self, Transcriber};
 use crate::voice::{self, Cut, Gate};
@@ -119,21 +120,32 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
     }
 }
 
-/// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come.
-/// None: part of it could not be written down.
-pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, so_far: impl Fn(String) + Sync) -> Option<String> {
+/// What is written down of a sentence while the key is held.
+pub struct SoFar {
+    /// All of it up to here.
+    pub(super) words: String,
+    /// When the last of them was spoken.
+    pub(super) ended: Instant,
+    /// Somebody goes on speaking, or more is on its way.
+    pub(super) more: bool,
+}
+
+/// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come,
+/// and `coming` whether somebody speaks. None: part of it could not be written down.
+pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
     let all = Mutex::new((vec![], true));
     listen(by, sound, Gate::held(), ledger, log, |e| match e {
-        ListenEv::Words { text, more, .. } => {
+        ListenEv::Words { text, ended, more, .. } => {
             let words = {
                 let mut all = all.lock().unwrap();
                 all.0.push(text);
                 transcriber::join(&all.0)
             };
             if more || !over.load(Ordering::Relaxed) {
-                so_far(words);
+                so_far(SoFar { words, ended, more });
             }
         }
+        ListenEv::Coming(more) => coming(more),
         ListenEv::Warn(_) => all.lock().unwrap().1 = false,
         _ => {}
     })
@@ -158,6 +170,8 @@ pub struct Meant {
     /// So much had been heard by then.
     pub(super) heard: usize,
     pub(super) again: bool,
+    /// The model at work has seen them already and found nothing to do, see `judge_afterwards`.
+    pub(super) aside: bool,
     pub(super) ms: u64,
     pub(super) meant: Result<f64, String>,
     pub(super) clear: bool,
@@ -223,6 +237,7 @@ impl Agent {
         // it is in the hands of whoever is at work, who sees it at the next look: the pause is long enough by the time the words are here
         if self.open() && self.confirm.is_none() && self.paused.is_none() {
             self.monitor.for_us = Some(true);
+            self.announce();
             return;
         }
         self.judge(false);
@@ -262,8 +277,18 @@ impl Agent {
         Some((before, self.lines[last].text.clone()))
     }
 
+    /// Only DeepSeek is asked that on the side: it costs next to nothing there and is known within half a second.
+    pub(super) fn asks_who_is_meant(&self) -> bool {
+        self.cfg.provider.api == crate::config::Api::DeepSeek
+    }
+
     /// Ask whether the last line is meant for us. `again`: the first answer did not come.
     fn judge(&mut self, again: bool) {
+        if !self.asks_who_is_meant() {
+            // Of who has spoken nothing is known but the words, so they count as the user's. Whether there is anything to do is for the
+            // model at work to say, which may as well wait for the rest.
+            return self.on_decision(1.0, 1.0);
+        }
         let Some((before, last)) = self.last_line() else { return };
         let hold = || self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
         let Some(meant) = hold() else { return };
@@ -279,11 +304,28 @@ impl Agent {
                 }
             };
             let (meant, clear) = tokio::join!(vision.meant(&before, &last, meant), clear);
-            let _ = tx.send(Ev::Meant(Meant { task, heard, again, ms: t0.elapsed().as_millis() as u64, meant, clear }));
+            let _ = tx.send(Ev::Meant(Meant { task, heard, again, aside: false, ms: t0.elapsed().as_millis() as u64, meant, clear }));
         });
         if !again {
             self.ask_ahead();
         }
+    }
+
+    /// While a task stands by, what is said goes to whoever is at work without such a question. If there was nothing to do, it is asked after all:
+    /// only this tells half a sentence from talk with somebody else. Nobody waits for it.
+    pub(super) fn judge_afterwards(&mut self) {
+        // whoever is still speaking has the next question to come
+        if !self.open_mic() || !self.asks_who_is_meant() || self.coming || !self.stands_by() {
+            return;
+        }
+        let Some((before, last)) = self.last_line() else { return };
+        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0) else { return };
+        let (vision, tx, task, heard) = (self.vision.clone(), self.tx.clone(), self.task.id, self.task.heard.len());
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let meant = vision.meant(&before, &last, hold).await;
+            let _ = tx.send(Ev::Meant(Meant { task, heard, again: true, aside: true, ms: t0.elapsed().as_millis() as u64, meant, clear: true }));
+        });
     }
 
     /// What to do takes longer to find out than whether it is wanted at all, so both are asked at once. Nothing comes of it before that is
@@ -303,9 +345,16 @@ impl Agent {
 
     pub(super) fn on_meant(&mut self, m: Meant) {
         let current = m.task == self.task.id && m.heard == self.task.heard.len();
-        self.log.ev("meant", json!({"ms": m.ms, "meant": m.meant.as_ref().ok(), "error": m.meant.as_ref().err(), "clear": m.clear, "current": current, "after": self.task.last_heard.elapsed().as_millis() as u64}));
+        self.log.ev("meant", json!({"ms": m.ms, "meant": m.meant.as_ref().ok(), "error": m.meant.as_ref().err(), "clear": m.clear, "aside": m.aside, "current": current, "after": self.task.last_heard.elapsed().as_millis() as u64}));
         if !current {
             return; // about these words and those that have come since, somebody else has been asked
+        }
+        if m.aside {
+            let no = m.meant.is_ok_and(|p| p < self.cfg.live.deepseek_gate);
+            if let Some((_, read)) = self.task.idle.filter(|i| no && self.stands_by() && i.1 > self.task.vain.1) {
+                self.in_vain(read);
+            }
+            return;
         }
         let p = match m.meant {
             Ok(p) => p,

@@ -1,7 +1,7 @@
 //! The user holds a key to talk, or types: what is asked, what waits, and what a provider that remembers nothing gets to read.
 use super::*;
 use crate::auth::Auth;
-use crate::config::{Api, Provider, Transcribe};
+use crate::config::{Api, Pace, Provider, Transcribe};
 use crate::transcriber::{Transcriber, tests as service};
 use crate::console_input::Typed;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,6 +36,16 @@ impl Rig {
 
     fn written_down(&mut self, id: u64, words: Result<&str, &str>) {
         self.a.on(Ev::Written(id, words.map(String::from).map_err(String::from), None));
+    }
+
+    /// What was said until now, while the key is still held.
+    fn so_far(&mut self, id: u64, words: &str) {
+        self.a.on(Ev::SoFar(id, SoFar { words: words.into(), ended: Instant::now(), more: false }));
+    }
+
+    /// The same, and somebody goes on speaking.
+    fn and_goes_on(&mut self, id: u64, words: &str) {
+        self.a.on(Ev::SoFar(id, SoFar { words: words.into(), ended: Instant::now(), more: true }));
     }
 
     fn whys(&self) -> Vec<&'static str> {
@@ -139,7 +149,7 @@ async fn the_mouse_and_the_stop_button_work_while_the_user_talks() {
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "记事本".into() });
     let (talk, before) = (r.press(), r.a.generation.load(Ordering::Relaxed));
-    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
     assert!(r.a.paused.is_some() && r.a.generation.load(Ordering::Relaxed) > before, "the click counts at once");
     r.written_down(talk, Ok("不用打开了，直接写"));
     assert!(r.a.paused.is_none() && r.a.task.heard.ends_with("直接写"));
@@ -156,7 +166,7 @@ async fn he_can_turn_around_and_stop_by_voice() {
     r.written_down(talk, Ok("不对，打开计算器"));
     assert!(r.a.generation.load(Ordering::Relaxed) > before, "the step still running is broken off");
     let step = r.a.acting.as_ref().and_then(|a| a.running).unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, notes: Default::default(), started: None, acted: Instant::now() });
     assert_eq!(r.whys().len(), 1);
     // stop ends everything, and nothing is asked
     let talk = r.press();
@@ -183,6 +193,21 @@ async fn esc_twice_forgets_what_is_being_said() {
     r.a.on_guard(GuardEv::Halt);
     r.written_down(talk, Ok("打开计算器"));
     assert!(r.a.flights.is_empty());
+}
+
+/// Paused, and then only typed to: if the user changes to listening all the time now, the microphone stays closed. Not so once they have talked.
+#[tokio::test]
+async fn a_typed_line_is_no_wish_to_be_heard() {
+    let mut r = held_in_pieces("off-held");
+    r.a.off = false;
+    r.a.on_guard(GuardEv::Session(false));
+    assert!(r.a.session.is_none() && r.a.face().off);
+    // there is no money left, so no test opens the microphone or looks at the real screen
+    r.a.ledger.charge("model", 2.0, json!({}));
+    r.type_in("打开记事本");
+    assert!(r.a.face().off);
+    r.a.on_talk(true);
+    assert!(!r.a.face().off);
 }
 
 #[tokio::test]
@@ -251,7 +276,7 @@ async fn after_the_user_took_over_any_sentence_goes_on() {
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "记事本".into() });
     r.done(true);
-    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
     assert!(r.a.paused.is_some());
     // pressed by mistake: the user still has the mouse
     let talk = r.press();
@@ -327,7 +352,7 @@ async fn the_key_records_until_it_is_let_go() {
     .await;
     let mut r = held("record", Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
     let file = r.dir.join("speech.wav");
-    std::fs::write(&file, crate::transcriber::wav(&service::speech(3.0))).unwrap();
+    std::fs::write(&file, crate::transcriber::wav(&service::speech(3.0), crate::audio::RATE)).unwrap();
     r.a.opts.source = Source::Wav(file);
     let ms = Duration::from_millis;
     async fn next(r: &mut Rig) {
@@ -356,7 +381,7 @@ async fn the_key_records_until_it_is_let_go() {
     // a tap sends the same again
     r.a.opts.source = Source::Wav({
         let f = r.dir.join("silence.wav");
-        std::fs::write(&f, crate::transcriber::wav(&vec![0; 24000])).unwrap();
+        std::fs::write(&f, crate::transcriber::wav(&vec![0; 24000], crate::audio::RATE)).unwrap();
         f
     });
     r.a.on_guard(GuardEv::Talk(true));
@@ -381,13 +406,13 @@ async fn the_key_records_until_it_is_let_go() {
 #[tokio::test]
 async fn what_is_clear_begins_while_the_user_still_talks() {
     let mut r = held_in_pieces("ahead");
-    r.a.cfg.provider.ahead = true;
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (Api::DeepSeek, Pace::Fast, true);
     let so_far = |r: &mut Rig, talk: u64, words: &str, clear: bool| {
-        r.a.on(Ev::SoFar(talk, words.into()));
+        r.and_goes_on(talk, words);
         r.a.on(Ev::Clear(talk, words.len(), Ok(clear)));
     };
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "嗯。那个。".into()));
+    r.and_goes_on(talk, "嗯。那个。");
     let id = r.flight();
     r.reply(id, Action::Click { x: 100, y: 100 });
     assert!(r.presses().is_empty() && r.a.acting.is_none(), "it waits until it is known whether that was enough");
@@ -395,9 +420,9 @@ async fn what_is_clear_begins_while_the_user_still_talks() {
     assert!(r.whys().is_empty() && r.presses().is_empty(), "nothing is clear yet");
     so_far(&mut r, talk, "嗯。那个。打开记事本。", true);
     assert!(r.whys() == ["speech"] && r.a.flights.values().any(|f| f.quick));
-    assert!(r.log().contains("嗯。那个。打开记事本。\nThe user is still talking"), "{}", r.log());
+    assert!(r.log().contains("嗯。那个。打开记事本。\nThe last of these words came "), "{}", r.log());
     // one is at work by now, and hears of the rest with its next question
-    r.a.on(Ev::SoFar(talk, "嗯。那个。打开记事本。写你好。".into()));
+    r.and_goes_on(talk, "嗯。那个。打开记事本。写你好。");
     r.a.on(Ev::Clear(talk, "嗯。那个。打开记事本。".len(), Ok(true)));
     assert!(r.a.flights.values().all(|f| f.ahead.is_none()));
     let id = *r.a.flights.iter().find(|(_, f)| !f.quick && f.ahead.is_none()).unwrap().0;
@@ -416,9 +441,9 @@ async fn what_is_clear_begins_while_the_user_still_talks() {
 #[tokio::test]
 async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
     let mut r = held_in_pieces("ahead-all");
-    r.a.cfg.provider.ahead = true;
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (Api::DeepSeek, Pace::Fast, true);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "打开记事本。".into()));
+    r.and_goes_on(talk, "打开记事本。");
     let id = r.flight();
     r.written_down(talk, Ok("打开记事本。"));
     assert_eq!((r.flight(), r.whys().len()), (id, 1), "it is not asked again");
@@ -435,7 +460,7 @@ async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
     assert!(r.whys().is_empty(), "nothing more to ask");
     // too little to begin with is enough once it is all there is
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "再大一点。".into()));
+    r.and_goes_on(talk, "再大一点。");
     r.a.on(Ev::Clear(talk, "再大一点。".len(), Ok(false)));
     assert!(r.whys().is_empty());
     r.written_down(talk, Ok("再大一点。"));
@@ -447,14 +472,14 @@ async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
     r.type_in("再来一次");
     r.end(r.flight());
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "点这个。".into()));
+    r.and_goes_on(talk, "点这个。");
     let id = r.flight();
     r.reply(id, Action::Click { x: 300, y: 100 });
     r.a.on(Ev::Clear(talk, "点这个。".len(), Err("too late".into())));
     assert!(r.whys().is_empty());
     r.written_down(talk, Err("转写失败"));
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "点那个".into()));
+    r.and_goes_on(talk, "点那个");
     let id = r.flight();
     r.reply(id, Action::Click { x: 400, y: 100 });
     assert!(r.presses().is_empty());
@@ -465,6 +490,7 @@ async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
 #[tokio::test]
 async fn asked_twice_the_quicker_answer_counts() {
     let mut r = held_in_pieces("twice");
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (Api::DeepSeek, Pace::Fast);
     (r.a.cfg.provider.twice, r.a.cfg.provider.ahead) = (true, true);
     r.type_in("点这个");
     assert_eq!(r.whys(), ["speech", "speech"]);
@@ -488,7 +514,7 @@ async fn asked_twice_the_quicker_answer_counts() {
     // while the user still talks, one is enough
     r.a.task.finished = None;
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "再点那个。".into()));
+    r.and_goes_on(talk, "再点那个。");
     assert_eq!(r.a.flights.values().filter(|f| f.ahead.is_some()).count(), 1);
 }
 
@@ -636,10 +662,62 @@ async fn the_bar_is_there_from_the_last_word_until_it_is_done_and_something_in_i
     assert_eq!(bar(&mut r), None);
 }
 
+fn click_by_typing(mut r: Rig) -> Rig {
+    r.a.cfg.model.quick = false;
+    r.a.tip = crate::overlay::Tip::new(crate::overlay::NoPointer, Duration::ZERO);
+    r.a.tip.at(100, 100);
+    assert!(r.a.tip.get().is_none());
+    r.type_in("点这个");
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 100, y: 100 });
+    r.a.tip.at(100, 100);
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_some(), "it stays while at work");
+    r.done(true);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    r.a.show_bar();
+    r
+}
+
+#[tokio::test]
+async fn without_continuous_listening_the_pointer_only_rests() {
+    let mut r = held("pointer-rests", None);
+    r.a.cfg.mouse.rest_s = 5.5;
+    let mut r = click_by_typing(r);
+    r.a.task.finished = r.a.task.finished.map(|t| t - Duration::from_secs(5));
+    r.silence(5000);
+    assert!(r.a.task.steps.is_empty(), "the task is gone");
+    assert!(r.a.tip.get().is_some(), "it still rests");
+    r.a.was_done = r.a.was_done.map(|t| t - Duration::from_secs(1));
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_none(), "no extra time on standby");
+
+    let mut quiet = rig("pointer-quiet");
+    quiet.a.quiet = true;
+    for mut r in [quiet, held_in_pieces("pointer-key")] {
+        r.a.cfg.mouse.rest_s = 0.0;
+        let r = click_by_typing(r);
+        assert!(r.a.task.finished.is_some() && r.a.tip.get().is_none(), "even before the task is cleared");
+    }
+}
+
+#[tokio::test]
+async fn while_listening_the_pointer_stands_by_even_after_typing() {
+    let mut r = rig("pointer-waits");
+    r.a.cfg.mouse.rest_s = 0.0;
+    let mut r = click_by_typing(r);
+    assert!(r.a.tip.get().is_some());
+    let over = r.a.standby();
+    r.a.task.finished = r.a.task.finished.map(|t| t - over);
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_none());
+}
+
 #[tokio::test]
 async fn a_page_that_has_loaded_is_asked_about_at_once() {
     let mut r = held("afresh", None);
-    r.a.cfg.provider.twice = true;
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (Api::DeepSeek, Pace::Fast, true);
     r.type_in("打开那个网页");
     let old: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(id, _)| *id).collect();
     let rest = Duration::from_millis(r.a.cfg.screen.quiet_ms + 30);
@@ -681,13 +759,86 @@ async fn a_page_that_has_loaded_is_asked_about_at_once() {
     std::thread::sleep(rest);
     r.a.on_tick();
     assert_eq!(r.whys(), ["screen", "screen", AFRESH]);
-    // whoever wants to spend less waits for the answer
-    let mut r = held("afresh-not", None);
+    // it has nothing to do with how often each question goes out
+    let mut r = held("afresh-once", None);
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (Api::DeepSeek, Pace::Fast);
     r.type_in("打开那个网页");
     r.a.store.push(flat(1920, 1080, 90));
     std::thread::sleep(rest);
     r.a.on_tick();
-    assert_eq!(r.whys(), ["speech"]);
+    assert_eq!(r.whys(), ["speech", AFRESH]);
+}
+
+/// Whoever wants to spend less has one question at a time, and the one before is not read to its end for nothing.
+#[tokio::test]
+async fn at_the_normal_speed_one_question_follows_the_other() {
+    let begin = |name: &str, api: Api| {
+        let mut r = held(name, None);
+        (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (api, Pace::Normal);
+        (r.a.cfg.model.quick, r.a.cfg.model.max_parallel) = (false, 1);
+        r.type_in("打开那个网页");
+        assert_eq!(r.whys(), ["speech"]);
+        // the program itself keeps the conversation, as with every service that remembers nothing
+        let id = r.flight();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let f = r.a.flights.get_mut(&id).unwrap();
+        (f.abort, f.cancel) = (None, Some(task.abort_handle()));
+        (r, id, task)
+    };
+    let changes = |r: &mut Rig, v: u8| {
+        r.a.store.push(flat(1920, 1080, v));
+        std::thread::sleep(Duration::from_millis(r.a.cfg.screen.quiet_ms + 30));
+        r.a.on_tick();
+    };
+    for api in [Api::DeepSeek, Api::Custom] {
+        // something moves meanwhile: the answer may be right all the same
+        let (mut r, first, task) = begin(&format!("normal-{}", api.name()), api);
+        changes(&mut r, 90);
+        assert_eq!((r.whys(), r.flight()), (vec!["speech"], first));
+        r.answers(first, vec![Action::Click { x: 100, y: 100 }, Action::Wait { on: WaitFor::Screen }]);
+        assert!(!task.is_finished());
+        r.hands_done(true);
+        r.hands_done(false);
+        // what the last step was to wait for comes after the question: that one cannot know it
+        assert_eq!(r.whys(), ["next step"]);
+        let old = r.flight();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let f = r.a.flights.get_mut(&old).unwrap();
+        (f.abort, f.cancel) = (None, Some(task.abort_handle()));
+        changes(&mut r, 200);
+        assert_eq!(r.whys(), ["screen"]);
+        assert!(task.await.unwrap_err().is_cancelled());
+        let off = overtaken_tests::lines(&r, "called_off");
+        assert!(off.len() == 1 && off[0]["id"] == old, "{off:?}");
+
+        // nothing is heard of it: it is given up first, and later than where a second one may simply be sent after it
+        let (mut r, first, task) = begin(&format!("silent-{}", api.name()), api);
+        let pass = |r: &mut Rig, ms: u64| {
+            let ms = Duration::from_millis(ms);
+            r.a.flights.values_mut().for_each(|f| (f.t0, f.heard_of) = (f.t0 - ms, f.heard_of - ms));
+            r.a.on_tick();
+        };
+        let silent = 3 * r.a.cfg.model.hedge_ms;
+        pass(&mut r, silent - 500);
+        assert_eq!(r.flight(), first);
+        pass(&mut r, 600);
+        assert_eq!(r.whys(), ["hedge"]);
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(overtaken_tests::lines(&r, "called_off")[0]["for"], SILENT);
+        let second = r.flight();
+        pass(&mut r, silent + 100);
+        assert_eq!((r.whys(), r.flight()), (vec!["hedge"], second), "the next time it is twice as long");
+        pass(&mut r, silent);
+        assert!(r.whys() == ["hedge"] && r.flight() != second, "and again only one");
+    }
+
+    // an answer that has done something is read to its end, for the conversation goes on from it
+    let (mut r, first, task) = begin("normal-won", Api::DeepSeek);
+    r.reply(first, Action::Click { x: 100, y: 100 });
+    assert!(r.a.flights[&first].won);
+    r.a.drop_flights(|_| true);
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished() && r.a.tails.contains_key(&first));
 }
 
 /// One question at a time, but the whole sentence is asked about as soon as it is there.
@@ -696,9 +847,9 @@ async fn the_whole_sentence_does_not_wait_for_the_answer_to_its_beginning() {
     let mut r = held("ahead-one", None);
     (r.a.cfg.provider.ahead, r.a.cfg.model.max_parallel) = (true, 1);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "打开记事本。".into()));
+    r.so_far(talk, "打开记事本。");
     r.a.on(Ev::Clear(talk, "打开记事本。".len(), Ok(true)));
-    r.a.on(Ev::SoFar(talk, "打开记事本。写你好。".into()));
+    r.so_far(talk, "打开记事本。写你好。");
     r.a.on(Ev::Clear(talk, "打开记事本。写你好。".len(), Ok(true)));
     let id = r.flight();
     assert_eq!(r.whys(), ["speech"], "one at a time while the user talks");
@@ -720,13 +871,13 @@ async fn while_it_is_at_work_new_words_go_along() {
     r.end(id);
     let before = r.a.generation.load(Ordering::Relaxed);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "再加二。".into()));
+    r.so_far(talk, "再加二。");
     assert_eq!(r.a.task.heard, "算一加一\n再加二。");
     r.hands_done(true);
     assert_eq!(r.presses(), ["click(100, 100)", "click(200, 100)"], "the key is still down, and what was decided goes on");
     r.hands_done(true);
     assert_eq!((r.whys(), r.a.generation.load(Ordering::Relaxed)), (vec!["next step"], before));
-    assert!(r.log().contains("再加二。\nThe user is still talking"), "{}", r.log());
+    assert!(r.log().contains("再加二。\nSilence since the last word: "), "{}", r.log());
     // that question knows all of it, so nobody has to ask again
     let id = r.flight();
     r.written_down(talk, Ok("再加二。"));
@@ -736,14 +887,14 @@ async fn while_it_is_at_work_new_words_go_along() {
     r.reply(id, click(400));
     r.end(id);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "不用加了。".into()));
+    r.so_far(talk, "不用加了。");
     r.written_down(talk, Ok("不用加了。"));
     r.hands_done(true);
     assert_eq!((r.presses().len(), r.whys()), (1, vec!["next step"]));
     // words that turn it around do not wait for the key either
     r.reply(r.flight(), click(500));
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "不对。".into()));
+    r.so_far(talk, "不对。");
     assert!(r.a.generation.load(Ordering::Relaxed) > before);
     assert!(r.a.key_is_down());
 }
@@ -754,8 +905,8 @@ async fn while_the_key_is_held_it_is_asked_as_with_an_open_microphone() {
     let mut r = held("held-open", None);
     (r.a.cfg.provider.ahead, r.a.cfg.live.ask_every_ms) = (false, 1000);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "打开".into()));
-    r.a.on(Ev::SoFar(talk, "打开记事本".into()));
+    r.so_far(talk, "打开");
+    r.so_far(talk, "打开记事本");
     r.a.on_tick();
     assert!(r.whys().is_empty(), "not for every word");
     r.a.task.unseen = Some(Instant::now() - Duration::from_millis(1100));
@@ -770,7 +921,7 @@ async fn while_the_key_is_held_it_is_asked_as_with_an_open_microphone() {
     r.end(id);
     assert!(r.whys().is_empty());
     // more words, and then nothing while the key stays down
-    r.a.on(Ev::SoFar(talk, "打开记事本，写你好".into()));
+    r.so_far(talk, "打开记事本，写你好");
     r.silence(800);
     r.a.on_tick();
     assert_eq!(r.whys(), ["silence"]);
@@ -793,7 +944,7 @@ async fn stop_counts_before_the_key_is_let_go() {
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
     let before = r.a.generation.load(Ordering::Relaxed);
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "停".into()));
+    r.so_far(talk, "停");
     r.a.on_tick();
     assert_eq!(r.a.generation.load(Ordering::Relaxed), before, "it might become a longer word");
     let settle = |r: &mut Rig| {
@@ -804,20 +955,20 @@ async fn stop_counts_before_the_key_is_let_go() {
     assert!(r.a.generation.load(Ordering::Relaxed) > before && r.a.task.heard.is_empty() && r.a.flights.is_empty());
     assert!(r.a.key_is_down(), "but the user may go on talking");
     // what follows is a new task, and does not begin with "stop"
-    r.a.on(Ev::SoFar(talk, "停。打开记事本".into()));
+    r.so_far(talk, "停。打开记事本");
     assert_eq!(r.a.task.heard, "打开记事本");
     r.written_down(talk, Ok("停。打开记事本。"));
     assert_eq!((r.a.task.heard.as_str(), r.whys()), ("打开记事本。", vec!["speech"]));
     // and nothing more than that is no task
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "停。".into()));
+    r.so_far(talk, "停。");
     settle(&mut r);
     r.written_down(talk, Ok("停。"));
     assert!(r.a.task.heard.is_empty() && !r.a.task.engaged && r.a.flights.is_empty());
     // "停车场" is no stop, nor is one in the middle of a sentence
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "停".into()));
-    r.a.on(Ev::SoFar(talk, "停车场在哪".into()));
+    r.so_far(talk, "停");
+    r.so_far(talk, "停车场在哪");
     assert!(r.a.talks[0].stop.is_none() && r.a.task.heard == "停车场在哪");
 }
 
@@ -827,13 +978,13 @@ async fn talking_goes_on_after_the_mouse_was_taken() {
     let mut r = held("mouse-held", None);
     r.type_in("算一加一");
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
-    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
     assert!(r.a.paused.is_some());
     let talk = r.press();
-    r.a.on(Ev::SoFar(talk, "继续，点右边".into()));
+    r.so_far(talk, "继续，点右边");
     assert!(r.a.paused.is_none() && r.a.task.heard.ends_with("继续，点右边"));
     r.a.paused = Some((Instant::now(), 0));
-    r.a.on(Ev::SoFar(talk, "继续，点右边那个".into()));
+    r.so_far(talk, "继续，点右边那个");
     assert!(r.a.paused.is_some() && r.a.task.heard.ends_with("点右边"), "not while the user is still talking");
     r.written_down(talk, Ok("继续，点右边那个。"));
     assert!(r.a.paused.is_none() && r.a.task.heard.ends_with("继续，点右边那个。"));
@@ -857,7 +1008,7 @@ async fn a_pause_is_enough_to_write_down_the_beginning() {
     r.a.cfg.provider.ahead = true;
     let file = r.dir.join("speech.wav");
     let quiet = vec![0; 12000];
-    std::fs::write(&file, crate::transcriber::wav(&[service::speech(0.8), quiet, service::speech(0.8)].concat())).unwrap();
+    std::fs::write(&file, crate::transcriber::wav(&[service::speech(0.8), quiet, service::speech(0.8)].concat(), crate::audio::RATE)).unwrap();
     r.a.opts.source = Source::Wav(file);
     r.a.on_guard(GuardEv::Talk(true));
     let t0 = Instant::now();
@@ -992,6 +1143,14 @@ fn deepseek(r: &mut Rig, url: String) {
     r.a.cfg.provider = provider;
 }
 
+/// The same, and every second look asks three times.
+fn deepseek_votes(r: &mut Rig, url: String) {
+    deepseek(r, url);
+    let v = &r.a.vision;
+    r.a.cfg.provider.second_look_times = 3;
+    r.a.vision = Arc::new(Vision { http: v.http.clone(), auth: v.auth.clone(), provider: r.a.cfg.provider.clone(), quality: v.quality, prompts: v.prompts.clone(), case: v.case, line: v.line.clone() });
+}
+
 /// Where a click on the picture that DeepSeek gets lands on a screen of 1920x1080.
 fn there(x: i32, y: i32) -> String {
     let (x, y) = crate::frame::to_native(x, y, (1722, 966), (1920, 1080));
@@ -1066,15 +1225,15 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
         vec![("done", json!({}))],
     ])
     .await;
-    deepseek(&mut r, url);
+    deepseek_votes(&mut r, url);
     r.type_in("存一下");
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
     // 960x540 pixels show 480x270 of the screen: 20 to the right and 10 down of the middle are 10 and 5 there
-    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0 };
+    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0, limit: crate::crops::Limit::Known };
     let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
     assert_eq!((x - 400, y - 300), (9, 4));
-    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300), there(900, 300), there(1000, 300)];
-    assert_eq!(did, first, "in the order in which it wrote them; where the second look fails, the place stays");
+    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300), there(1000, 300)];
+    assert_eq!(did, first, "in the order in which it wrote them; what is not there is not pressed; where the second look fails, the place stays");
     let all: Vec<Value> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
     let (looks, asks): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["tools"][0]["name"] == "point");
     assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small, and three times each");
@@ -1091,10 +1250,10 @@ async fn one_not_here_does_not_short_circuit_the_other_second_looks() {
     let mut r = held("not-here", None);
     let click = |what: &str, x: i32| ("click", json!({"target": what, "small": true, "x": x, "y": 300}));
     let (url, mut asked) = pretend_deepseek(vec![vec![click("漏一个的图标", 400)], vec![("done", json!({}))]]).await;
-    deepseek(&mut r, url);
+    deepseek_votes(&mut r, url);
     r.type_in("点一下图标");
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0 };
+    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0, limit: crate::crops::Limit::Known };
     let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
     assert_eq!(did, [there(x, y)], "two agreeing points still win after a fast not_here");
     let looks = std::iter::from_fn(|| asked.try_recv().ok()).filter(|q| q["tools"][0]["name"] == "point").count();
@@ -1108,10 +1267,10 @@ async fn keys_close_together_are_looked_at_twice_whatever_it_says() {
     let mut r = held("keypad", None);
     let key = |what: &str, x: i32, y: i32| ("click", json!({"target": what, "small": false, "x": x, "y": y}));
     let (url, mut asked) = pretend_deepseek(vec![vec![key("数字 1", 300, 420), key("很慢的数字 8", 400, 300), key("搜索框", 900, 100)], vec![("done", json!({}))]]).await;
-    deepseek(&mut r, url);
+    deepseek_votes(&mut r, url);
     r.type_in("按 18");
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0 };
+    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0, limit: crate::crops::Limit::Known };
     let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
     assert_eq!(did, [there(300, 420), there(x, y), there(900, 100)]);
     let (looks, asks): (Vec<_>, Vec<_>) = std::iter::from_fn(|| asked.try_recv().ok()).partition(|q| q["tools"][0]["name"] == "point");
@@ -1231,7 +1390,7 @@ fn deepseek_alone_is_enough() {
     std::fs::write(dir.join("s.toml"), include_str!("../defaults/settings.toml")).unwrap();
     let c = Config::load(&dir.join("s.toml"), Some("deepseek"), None).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    let Transcribe { url, key_env, api, .. } = c.transcriber().unwrap();
+    let Transcribe { url, key_env, api, .. } = c.transcriber().unwrap().unwrap();
     assert!(c.duplex().is_none() && api == Api::DeepSeek);
     assert_eq!((c.provider.key_env.as_str(), key_env.as_str()), ("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"));
     assert!([&c.provider.url, &url].iter().all(|u| u.starts_with("https://api.deepseek.com")));
@@ -1266,3 +1425,6 @@ async fn with_a_key_nothing_changes_when_tasks_decide_who_listens() {
     };
     assert_eq!(run("key-off", false), run("key-on", true));
 }
+
+#[path = "own_service_tests.rs"]
+mod own_service_tests;

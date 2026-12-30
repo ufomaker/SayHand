@@ -29,6 +29,7 @@ fn known_at(model: &str, now: DateTime<Utc>) -> Option<[f64; 4]> {
         }
         m if m.contains("terra") => [1.0, 0.05, 1.25, 5.0],
         m if m.contains("luna") => [0.1, 0.01, 0.125, 0.5],
+        m if m.contains("6.2-sol") => [2.0, 0.1, 2.5, 10.0],
         m if m.contains("sol") => [8.0, 0.4, 10.0, 40.0],
         _ => return None,
     })
@@ -53,6 +54,10 @@ fn tier_factor(tier: &str) -> f64 {
 }
 
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
+    // some say themselves what it has cost
+    if let Some(usd) = usage["cost"].as_f64() {
+        return usd;
+    }
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
     let d = &usage["input_tokens_details"];
     let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
@@ -81,6 +86,17 @@ struct Inner {
     by: HashMap<String, f64>,
     /// What this run's requests on the ChatGPT plan would have cost with an API key.
     worth: f64,
+}
+
+impl Inner {
+    /// On another day nothing has been spent yet. Asked before every look at a limit: once it is reached, nothing is booked any more that
+    /// would show that the day is over.
+    fn new_day(&mut self) {
+        let day = today();
+        if self.day != day {
+            (self.day, self.today) = (day, 0.0);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -170,11 +186,7 @@ impl Ledger {
 
     pub fn charge(&self, kind: &str, usd: f64, info: Value) {
         let mut i = self.inner.lock().unwrap();
-        let day = today();
-        if i.day != day {
-            i.day = day;
-            i.today = 0.0;
-        }
+        i.new_day();
         i.total += usd;
         i.today += usd;
         i.run += usd;
@@ -188,6 +200,7 @@ impl Ledger {
     pub fn hold(&self, model: &str, tier: &str, images: usize) -> Option<Hold> {
         let est = if self.plan { 0.0 } else { estimate(model, &self.price, tier, images) };
         let mut i = self.inner.lock().unwrap();
+        i.new_day();
         let over = |limit: f64, spent: f64| limit > 0.0 && spent + i.held + est > limit;
         if over(self.budget.daily_usd, i.today) || over(self.budget.total_usd, i.total) {
             return None;
@@ -198,7 +211,8 @@ impl Ledger {
     }
 
     pub fn exhausted(&self) -> bool {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
+        i.new_day();
         let b = &self.budget;
         (b.daily_usd > 0.0 && i.today >= b.daily_usd) || (b.total_usd > 0.0 && i.total >= b.total_usd)
     }
@@ -215,7 +229,8 @@ impl Ledger {
 
     /// (this run, today, whole ledger)
     pub fn spent(&self) -> (f64, f64, f64) {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
+        i.new_day();
         (i.run, i.today, i.total)
     }
 }
@@ -321,6 +336,7 @@ mod tests {
         assert!((token_cost("gpt-6.1-terra", &Price::default(), "fast", &u) - 2.0 * std).abs() < 1e-12);
         let own = Price { input: 2.0, cached: 1.0, written: 0.0, output: 10.0 };
         assert!((token_cost("somebody-else", &own, "default", &u) - (4000.0 + 1000.0 + 1000.0) / 1e6).abs() < 1e-12);
+        assert_eq!(known("gpt-6.2-sol"), Some([2.0, 0.1, 2.5, 10.0]));
         assert!(known("gpt-6.1-sol").is_some() && known("somebody-else").is_none());
     }
 
@@ -350,6 +366,26 @@ mod tests {
         assert!((l.model() - one).abs() < 1e-12, "without what the listener cost");
         let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         assert!(again.exhausted());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn the_limit_of_a_day_ends_with_the_day() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-midnight-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
+        l.charge("model", 2.0, json!({}));
+        let yesterday = || l.inner.lock().unwrap().day = "2026-01-01".into();
+        assert!(l.exhausted() && l.hold("gpt-6.1-terra", "fast", 1).is_none());
+        yesterday();
+        assert!(!l.exhausted());
+        // whoever asks first
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        drop(l.hold("gpt-6.1-terra", "fast", 1).expect("it is another day"));
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        assert_eq!(l.spent().1, 0.0);
         std::fs::remove_file(&p).unwrap();
     }
 

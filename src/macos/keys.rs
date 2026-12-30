@@ -428,14 +428,14 @@ mod tests {
         let shift_ralt = FLAG_SHIFT | DEV_LSHIFT | FLAG_ALT | DEV_RALT;
         let held = flags_to_held(flags_before_modifier(RIGHT_ALT, true, shift_ralt));
         assert_eq!(held, 4);
-        assert_eq!(core.press((RIGHT_ALT, 0), true, false, held, now).0, vec![GuardEv::Takeover(crate::input_hook::Touch::Key)]);
+        assert_eq!(core.press((RIGHT_ALT, 0), true, false, held, now).0, vec![GuardEv::Takeover(crate::input_hook::Touch::Key, None)]);
 
         // 3. Left Option + Right Option is NOT Talk (treated as foreground shortcut / Takeover).
         let mut core = make(to_hold("right_option"));
         let both_alt = FLAG_ALT | DEV_LALT | DEV_RALT;
         let held = flags_to_held(flags_before_modifier(RIGHT_ALT, true, both_alt));
         assert_eq!(held, 2);
-        assert_eq!(core.press((RIGHT_ALT, 0), true, false, held, now).0, vec![GuardEv::Takeover(crate::input_hook::Touch::Key)]);
+        assert_eq!(core.press((RIGHT_ALT, 0), true, false, held, now).0, vec![GuardEv::Takeover(crate::input_hook::Touch::Key, None)]);
 
         // 4. Ctrl + Option chord triggers Talk(true) on second key and Talk(false) on release.
         let mut core = make(to_hold("ctrl+option"));

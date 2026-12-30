@@ -1,5 +1,25 @@
 # TASK_STATE
 
+## 当前状态（macOS `mac-port` `v0.3.0` 与原版 Windows `upstream/main` `b4b66d0` 1:1 对齐完成，已签名装机，未推送）
+- **合并上游 `upstream/main`（`b4b66d0`，含 v0.3.0 全部 32 个提交）**：
+  - `assets/settings.html`、`defaults/SETTINGS.md`、`defaults/设置说明.md`、`src/accounts.rs`、`src/settings_window.rs` **1:1 采用原版 Windows**（多服务 `services.rs`、独立操作/听写模型、模型探测 `probe`/`offers`、精确点击 `precise_click`、长自定义指令、ChatGPT 换号与错误提示、任务完成后按 `rest_s` 收回指针、`Qwen Token Plan` 听写）；
+  - 保留 macOS 原生平台桥接（`src/macos/*`），并补齐全部 v0.3.0 新接口：`capture::News` + `capture.news()`、`displays::Front`（含 `ours` 检测）/ `taskbar` / `window_closed`、`input::real_buttons_held`、`type_box::focus`、`input_hook` 新 `GuardEv::Takeover` 签名，以及 `src/macos/settings_window.rs` 全量 1:1 对齐（`refresh`、`drawn`、`cancel`、`test`、`models`、`use`、`pick`、`rename`、`drop`、`privacy`、`services`、`more`、`offered`、`called_anew`、`tried`、`why_not`）；
+  - 清理旧 `feat-live-split` 残留（`Provider.live_url` / `live_key_env`）与遗留测试；`src/quota.rs` 暂留兼容编译但不在原版 `assets/settings.html` 暴露，保持 1:1 原版界面。
+- **验证与打包**：
+  - 宿主机全量单测：**`680 passed; 0 failed; 7 ignored`**（首轮并行 677 过 3 败；`both_halves_go_along_if_wanted` 单独复跑 2.83s 通过；修复 `config.rs` 与 `macos/settings_window.rs` 2 处测试断言后 2/2 通过）；
+  - `macos/Info.plist` 升至 **`0.3.0`**，使用 **`WeChatMoments Local`**（`21AB8D740F1D17617EBE616A4D95EFAF720B09B1`）固定证书签名打包（不再掉 TCC 权限）；
+  - 已安装至 `~/Applications/SayHand.app`（`CFBundleShortVersionString = 0.3.0`，`codesign --verify --deep --strict` 通过）；
+  - 产物：
+    - `dist/SayHand-0.3.0-macos-arm64.zip`（11M，SHA-256 `386c76f5e83f8eff0aafda88b904e0bd5ec3efbe30a97fe74b9a47d069e1188b`）
+    - `dist/SayHand-0.3.0-macos-arm64.dmg`（12M，SHA-256 `2e71d62f1d0c8e12421c249b0c0cc318f1cac51f3a7a64ce174ad3679afd66c6`，`hdiutil verify` VALID）
+  - `440×672` 精确渲染视觉核验：首页与原版 Windows v0.3.0 1:1 一致，无空白/裁切/溢出。
+- **安全清理**：已从合并提交中剔除误暂存的 `.signing/`、`android/` 与 `.DS_Store` 并补充 `.gitignore`，树校验零敏感文件。
+- **未推送远端**：`mac-port` 与 `android-port` 均为本地提交，等待用户确认后再推 `origin`。
+
+---
+
+## 历史状态（`mac-port` `v0.2.0`）
+
 ## 当前状态
 - **M0–M5、`fix-permission-prompt` 及 `feat-quota-display` 全部已完成，合并至 `mac-port`，重打 `dist/` 包并推送至 `origin`**（`upstream` 保持 `no_push` 未触碰）。
 

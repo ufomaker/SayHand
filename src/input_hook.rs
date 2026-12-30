@@ -54,7 +54,8 @@ impl std::fmt::Display for Touch {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuardEv {
-    Takeover(Touch),
+    /// Where the mouse was with it; None for a key, and for a click that was held back and so reached no program.
+    Takeover(Touch, Option<(i32, i32)>),
     Stop,
     Toggle,
     Confirm,
@@ -105,11 +106,13 @@ pub struct Core {
     ours: u8,
     /// Buttons whose press was hidden, so the release has to be hidden too.
     hidden: u8,
+    /// This press is on a menu that belongs to what the user types for us.
+    on_our_menu: bool,
 }
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0 }
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -220,7 +223,8 @@ impl Core {
         if crate::type_box::is_open() {
             return (None, hide);
         }
-        (Some(GuardEv::Takeover(Touch::Key)), hide)
+        self.lease.touched(true, now);
+        (Some(GuardEv::Takeover(Touch::Key, None)), hide)
     }
 
     /// What a press on the mouse means for the keys that are held: `mouse` says what it means for everything else.
@@ -253,9 +257,17 @@ impl Core {
             Mouse::Button(b, false) => {
                 let hide = self.hidden & (1 << b) != 0;
                 self.hidden &= !(1 << b);
+                if !hide {
+                    // whoever has dragged something is done only now
+                    self.lease.touched(false, now);
+                }
                 (None, Verdict { hide, warp: None })
             }
             Mouse::Button(b, true) => {
+                // such as paste. It may lie on our buttons, and what is typed for us is no takeover
+                if self.on_our_menu {
+                    return (None, Verdict::default());
+                }
                 // while the pointer is on loan the user's mouse is where it was borrowed
                 let hand = self.lease.home().unwrap_or(at);
                 if b <= 1 && let Some(p) = self.stop.at(hand.0, hand.1) {
@@ -281,12 +293,12 @@ impl Core {
                 let mut v = self.lease.on_press(now);
                 v.hide |= self.lease.keys_held();
                 self.hidden |= (v.hide as u8) << b;
-                (Some(GuardEv::Takeover(Touch::Button)), v)
+                (Some(GuardEv::Takeover(Touch::Button, (!v.hide).then_some(at))), v)
             }
             Mouse::Wheel => {
                 let mut v = self.lease.on_press(now);
                 v.hide |= self.lease.keys_held();
-                (Some(GuardEv::Takeover(Touch::Wheel)), v)
+                (Some(GuardEv::Takeover(Touch::Wheel, (!v.hide).then_some(at))), v)
             }
         }
     }
@@ -362,6 +374,8 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         let v = STATE.with_borrow_mut(|s| {
             let (Some((core, sink)), Some(ev)) = (s, ev) else { return Verdict::default() };
             let now = Instant::now();
+            // whoever opens a menu anywhere else leaves the line they type in, and that closes it
+            core.on_our_menu = matches!(ev, Mouse::Button(0 | 1, true)) && crate::type_box::is_open() && crate::type_box::menu_at(m.pt.x, m.pt.y);
             core.clicked(ev, injected, now).into_iter().for_each(&mut *sink);
             let (g, v) = core.mouse(ev, (m.pt.x, m.pt.y), injected, now);
             if let Some(g) = g {
@@ -405,7 +419,7 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let sink = move |ev| {
-            if matches!(ev, GuardEv::Takeover(_) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
+            if matches!(ev, GuardEv::Takeover(..) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
                 generation.fetch_add(1, Ordering::Relaxed);
             }
             on(ev)
@@ -470,12 +484,12 @@ mod tests {
         let stop = StopButton::default();
         let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
         let (press, release) = (Mouse::Button(0, true), Mouse::Button(0, false));
-        let normal = (Some(GuardEv::Takeover(Touch::Button)), Verdict::default());
-        assert_eq!(c.c.mouse(press, (110, 110), false, t), normal, "no button there");
+        let normal = |x, y| (Some(GuardEv::Takeover(Touch::Button, Some((x, y)))), Verdict::default());
+        assert_eq!(c.c.mouse(press, (110, 110), false, t), normal(110, 110), "no button there");
         c.c.mouse(release, (110, 110), false, t);
         stop.set(Some([100, 100, 120, 120]));
         assert_eq!(c.c.mouse(press, (110, 110), true, t), (None, Verdict::default()), "our own click on what lies below it goes through");
-        assert_eq!(c.c.mouse(press, (130, 110), false, t), normal, "beside it");
+        assert_eq!(c.c.mouse(press, (130, 110), false, t), normal(130, 110), "beside it");
         c.c.mouse(release, (130, 110), false, t);
         let hidden = || Verdict { hide: true, warp: None };
         assert_eq!(c.c.mouse(press, (110, 110), false, t), (Some(GuardEv::Halt), hidden()));
@@ -486,7 +500,29 @@ mod tests {
         c.c.mouse(release, (700, 700), false, t);
         c.c.lease.end();
         c.c.lease.begin(|| (500, 500), Duration::from_secs(5));
-        assert_eq!(c.c.mouse(press, (110, 110), false, t).0, Some(GuardEv::Takeover(Touch::Button)), "our click is there, not the user's hand");
+        assert_eq!(c.c.mouse(press, (110, 110), false, t).0, Some(GuardEv::Takeover(Touch::Button, None)), "our click is there, not the user's hand");
+    }
+
+    /// Paste is picked from a menu that may lie on our buttons. That is no takeover either: it is for the line the user types to us.
+    #[test]
+    fn the_menu_of_the_line_gets_its_clicks() {
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Mic, [160, 100, 200, 144]), (Press::Field, [0, 100, 200, 144])]);
+        let (mut c, t) = (with(Watch::default(), stop), Instant::now());
+        let hidden = || Verdict { hide: true, warp: None };
+        for (b, at, meant) in [(0, (170, 110), Some(GuardEv::Front(Press::Mic))), (1, (170, 110), Some(GuardEv::Front(Press::Menu))), (0, (170, 200), Some(GuardEv::Takeover(Touch::Button, Some((170, 200)))))] {
+            let v = if at.1 < 144 { hidden() } else { Verdict::default() };
+            assert_eq!(c.c.mouse(Mouse::Button(b, true), at, false, t), (meant, v));
+            c.c.mouse(Mouse::Button(b, false), at, false, t);
+            c.c.on_our_menu = true;
+            assert_eq!(c.c.mouse(Mouse::Button(b, true), at, false, t), (None, Verdict::default()));
+            assert_eq!(c.c.mouse(Mouse::Button(b, false), at, false, t), (None, Verdict::default()));
+            c.c.on_our_menu = false;
+        }
+        for b in [0, 1] {
+            assert_eq!(c.c.mouse(Mouse::Button(b, true), (20, 110), false, t), (None, Verdict::default()), "the strip gets its clicks itself");
+            c.c.mouse(Mouse::Button(b, false), (20, 110), false, t);
+        }
     }
 
     #[test]
@@ -496,8 +532,8 @@ mod tests {
         ink.run(text("t1", (100.0, 100.0), "点这里"));
         let (mut c, t) = (with_marks(ink.watch.clone()), Instant::now());
         let (press, release) = (Mouse::Button(0, true), Mouse::Button(0, false));
-        let normal = (Some(GuardEv::Takeover(Touch::Button)), Verdict::default());
-        assert_eq!(c.c.mouse(press, (110, 110), false, t), normal, "no button yet, and the text lets the click through");
+        let normal = |x, y| (Some(GuardEv::Takeover(Touch::Button, Some((x, y)))), Verdict::default());
+        assert_eq!(c.c.mouse(press, (110, 110), false, t), normal(110, 110), "no button yet, and the text lets the click through");
         c.c.mouse(release, (110, 110), false, t);
         // the mouse moves onto the text; the button appears on the corner
         c.c.mouse(Mouse::Move(1, 0), (110, 110), false, t);
@@ -506,10 +542,10 @@ mod tests {
             (100..400).find(|&x| ink.watch.button_at(x, 100).is_some()).map(|x| (x + 11, 100))
         });
         let corner = corner.expect("a button is shown");
-        assert_eq!(c.c.mouse(press, (110, 125), false, t), normal, "the rest of the text still lets clicks through");
+        assert_eq!(c.c.mouse(press, (110, 125), false, t), normal(110, 125), "the rest of the text still lets clicks through");
         c.c.mouse(release, (110, 125), false, t);
         assert_eq!(c.c.mouse(press, corner, true, t), (None, Verdict::default()), "our own clicks never close anything");
-        assert_eq!(c.c.mouse(Mouse::Button(1, true), corner, false, t), normal, "nor does the right button");
+        assert_eq!(c.c.mouse(Mouse::Button(1, true), corner, false, t), normal(corner.0, corner.1), "nor does the right button");
         c.c.mouse(Mouse::Button(1, false), corner, false, t);
         let hidden = || Verdict { hide: true, warp: None };
         assert_eq!(c.c.mouse(press, corner, false, t), (Some(GuardEv::Close("t1".into())), Verdict { hide: true, warp: None }));
@@ -517,14 +553,14 @@ mod tests {
         assert_eq!(c.c.mouse(release, corner, false, t), (None, Verdict::default()));
         // while the executor has the pointer, the user's press is about something else
         c.c.lease.begin(|| (7, 7), Duration::from_secs(5));
-        assert_eq!(c.c.mouse(press, corner, false, t).0, Some(GuardEv::Takeover(Touch::Button)));
+        assert_eq!(c.c.mouse(press, corner, false, t).0, Some(GuardEv::Takeover(Touch::Button, None)));
     }
 
     #[test]
     fn an_incomplete_hotkey_is_explained_and_never_pauses() {
         let (mut c, t) = (core(), Instant::now());
         let f9 = vk("f9").unwrap();
-        assert_eq!(c.key(f9, true, false, t), (Some(GuardEv::Takeover(Touch::Key)), false), "plain F9 is for the program in front");
+        assert_eq!(c.key(f9, true, false, t), (Some(GuardEv::Takeover(Touch::Key, None)), false), "plain F9 is for the program in front");
         c.key(0xA2, true, false, t);
         c.key(0xA4, true, false, t);
         assert_eq!(c.key(f9, true, false, t), (Some(GuardEv::Miss { missing: 4, extra: 0 }), false));
@@ -539,7 +575,7 @@ mod tests {
     fn the_key_to_talk_is_ours_from_press_to_release() {
         let mut c = core();
         let (t, ms, f8) = (Instant::now(), Duration::from_millis, vk("f8").unwrap());
-        assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Takeover(Touch::Key)), false), "nobody talks with it while Live listens");
+        assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Takeover(Touch::Key, None)), false), "nobody talks with it while Live listens");
         c.c = c.c.talking_with(vk("f8").map(Hold::Key));
         assert_eq!(c.key(f8, false, false, t), (None, false));
         assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Talk(true)), true));
@@ -547,7 +583,7 @@ mod tests {
             assert_eq!(c.key(f8, true, false, t + ms(500 + n * 33)), (None, true), "it repeats while it is down");
         }
         let t = t + ms(2600);
-        assert_eq!(c.key(vk("a").unwrap(), true, false, t).0, Some(GuardEv::Takeover(Touch::Key)), "other keys mean what they always do");
+        assert_eq!(c.key(vk("a").unwrap(), true, false, t).0, Some(GuardEv::Takeover(Touch::Key, None)), "other keys mean what they always do");
         assert_eq!(c.key(f8, false, false, t), (Some(GuardEv::Talk(false)), true));
         assert_eq!(c.key(f8, false, false, t), (None, false));
         // nobody saw it go up
@@ -556,7 +592,7 @@ mod tests {
         c.key(f8, false, false, t + ms(9100));
         // shift+F8 is for the program in front; but we may be holding shift for the model
         c.key(0xA0, true, false, t);
-        assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key)));
+        assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key, None)));
         c.c.lease.hold_keys(true);
         assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Talk(true)), true));
         assert_eq!(c.key(f8, false, true, t), (None, false), "the model lets go of its own");
@@ -580,12 +616,12 @@ mod tests {
         c.c = c.c.talking_with(Some(Hold::Key(MOUSE5)));
         let hidden = |e| (Some(e), Verdict { hide: true, warp: None });
         assert_eq!(c.mouse(Mouse::Button(4, true), false, t), hidden(GuardEv::Talk(true)));
-        assert_eq!(c.mouse(Mouse::Button(0, true), false, t).0, Some(GuardEv::Takeover(Touch::Button)));
+        assert_eq!(c.mouse(Mouse::Button(0, true), false, t).0, Some(GuardEv::Takeover(Touch::Button, Some((0, 0)))));
         c.c.lease.begin(|| (7, 7), Duration::from_secs(5));
         assert_eq!(c.mouse(Mouse::Button(4, false), false, t), hidden(GuardEv::Talk(false)), "also while the pointer is on loan");
         c.c.lease.end();
         assert_eq!(c.mouse(Mouse::Button(4, false), false, t), (None, Verdict::default()));
-        assert_eq!(c.mouse(Mouse::Button(3, true), false, t), (Some(GuardEv::Takeover(Touch::Button)), Verdict::default()), "the other one");
+        assert_eq!(c.mouse(Mouse::Button(3, true), false, t), (Some(GuardEv::Takeover(Touch::Button, Some((0, 0)))), Verdict::default()), "the other one");
         assert_eq!(c.mouse(Mouse::Button(4, true), true, t), (None, Verdict::default()), "the model cannot talk for the user");
     }
 
@@ -607,7 +643,7 @@ mod tests {
         c.press((0xA2, 0), true, false, 0, t);
         c.press((0xA4, 0), true, false, 1, t);
         let a = vk("a").unwrap();
-        assert_eq!(c.press((a, 0), true, false, 0, t), (vec![GuardEv::NoTalk, GuardEv::Takeover(Touch::Key)], true, vec![(0xA2, true), (0xA4, true), (a, true)]));
+        assert_eq!(c.press((a, 0), true, false, 0, t), (vec![GuardEv::NoTalk, GuardEv::Takeover(Touch::Key, None)], true, vec![(0xA2, true), (0xA4, true), (a, true)]));
         assert_eq!(c.press((a, 0), false, false, 3, t), (vec![], false, vec![]));
     }
 
@@ -623,7 +659,7 @@ mod tests {
         assert_eq!(c.key(f8, false, false, t), (Some(GuardEv::Talk(false)), true));
         // the user's own Ctrl still makes it a shortcut for the program in front
         c.key(ctrl, true, false, t);
-        assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key)));
+        assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key, None)));
     }
 
     #[test]
@@ -643,11 +679,30 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(c.mouse(Mouse::Move(90, 40), false, t), (None, Verdict::default()));
         }
-        assert_eq!(c.mouse(Mouse::Button(0, true), false, t).0, Some(GuardEv::Takeover(Touch::Button)));
+        assert_eq!(c.mouse(Mouse::Button(0, true), false, t).0, Some(GuardEv::Takeover(Touch::Button, Some((0, 0)))));
         assert_eq!(c.mouse(Mouse::Button(0, false), false, t), (None, Verdict::default()), "letting go is not a second click");
-        assert_eq!(c.mouse(Mouse::Wheel, false, t).0, Some(GuardEv::Takeover(Touch::Wheel)));
-        assert_eq!(c.key(vk("a").unwrap(), true, false, t), (Some(GuardEv::Takeover(Touch::Key)), false));
+        assert_eq!(c.mouse(Mouse::Wheel, false, t).0, Some(GuardEv::Takeover(Touch::Wheel, Some((0, 0)))));
+        assert_eq!(c.key(vk("a").unwrap(), true, false, t), (Some(GuardEv::Takeover(Touch::Key, None)), false));
         assert_eq!(c.key(0xAF, true, false, t), (None, false), "volume");
+    }
+
+    #[test]
+    fn the_last_touch_is_remembered_but_no_movement() {
+        let long = Duration::from_secs(9);
+        let used = |c: &Desk| (c.c.lease.just_used(long, Duration::ZERO), c.c.lease.just_used(Duration::ZERO, long));
+        let (mut c, t) = (core(), Instant::now());
+        c.mouse(Mouse::Move(90, 40), false, t);
+        c.mouse(Mouse::Button(0, true), true, t);
+        c.key(vk("a").unwrap(), true, true, t);
+        assert!(used(&c) == (false, false) && c.c.lease.in_use(long), "neither a movement nor what we do ourselves");
+        c.key(vk("a").unwrap(), true, false, t);
+        assert_eq!(used(&c), (false, true));
+        c.mouse(Mouse::Wheel, false, t);
+        assert_eq!(used(&c), (true, true));
+        // a button that is let go after a long way counts again
+        let mut c = core();
+        c.mouse(Mouse::Button(0, false), false, t);
+        assert_eq!(used(&c), (true, false));
     }
 
     #[test]
@@ -655,7 +710,7 @@ mod tests {
         let (mut c, t) = (core(), Instant::now());
         c.c.lease.begin(|| (7, 7), Duration::from_secs(5));
         let (ev, v) = c.mouse(Mouse::Button(1, true), false, t);
-        assert_eq!((ev, v), (Some(GuardEv::Takeover(Touch::Button)), Verdict { hide: true, warp: None }));
+        assert_eq!((ev, v), (Some(GuardEv::Takeover(Touch::Button, None)), Verdict { hide: true, warp: None }));
         assert_eq!(c.c.lease.end(), Some((7, 7)));
         assert!(c.mouse(Mouse::Button(1, false), false, t).1.hide);
         assert!(!c.mouse(Mouse::Button(1, false), false, t).1.hide);
@@ -668,14 +723,14 @@ mod tests {
         c.c.lease.hold_keys(true);
         let w = vk("w").unwrap();
         assert_eq!(c.key(w, true, true, t), (None, false), "our own keys go through");
-        assert_eq!(c.key(w, true, false, t), (Some(GuardEv::Takeover(Touch::Key)), true), "ctrl+w would have closed something");
+        assert_eq!(c.key(w, true, false, t), (Some(GuardEv::Takeover(Touch::Key, None)), true), "ctrl+w would have closed something");
         // the executor lets go at once, and only this one press is lost
         c.c.lease.hold_keys(false);
         assert_eq!((c.key(w, true, false, t), c.key(w, false, false, t)), ((None, true), (None, true)));
-        assert_eq!(c.key(w, true, false, t), (Some(GuardEv::Takeover(Touch::Key)), false));
+        assert_eq!(c.key(w, true, false, t), (Some(GuardEv::Takeover(Touch::Key, None)), false));
         c.c.lease.hold_keys(true);
         let (ev, v) = c.mouse(Mouse::Button(0, true), false, t);
-        assert_eq!((ev, v.hide), (Some(GuardEv::Takeover(Touch::Button)), true));
+        assert_eq!((ev, v.hide), (Some(GuardEv::Takeover(Touch::Button, None)), true));
         c.c.lease.hold_keys(false);
         assert!(c.mouse(Mouse::Button(0, false), false, t).1.hide && !c.mouse(Mouse::Button(0, true), false, t).1.hide);
         c.c.lease.hold_keys(true);

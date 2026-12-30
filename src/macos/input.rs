@@ -266,6 +266,14 @@ pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
     (pos, held)
 }
 
+/// Whether a real mouse button is held, other than those in `but`.
+pub fn real_buttons_held(but: &[Button]) -> bool {
+    let btns = unsafe { bridge::sh_current_buttons() };
+    [(Button::Left, 1u32), (Button::Right, 2), (Button::Middle, 4)]
+        .iter()
+        .any(|(b, mask)| !but.contains(b) && (btns & mask) != 0)
+}
+
 pub fn real_untouched() -> Duration {
     let s = unsafe { bridge::sh_seconds_since_last_input() };
     if s.is_finite() && s > 0.0 {

@@ -97,6 +97,13 @@ impl TypeBox {
             unsafe { ui_bridge::sh_typebox_set_frame(self.ptr, x0, y0, x1, y1) };
         }
     }
+
+    pub fn focus(&self) {
+        let [x0, y0, x1, y1] = self.at.get();
+        if x1 > x0 && y1 > y0 {
+            unsafe { ui_bridge::sh_typebox_set_frame(self.ptr, x0, y0, x1, y1) };
+        }
+    }
 }
 
 impl Drop for TypeBox {
