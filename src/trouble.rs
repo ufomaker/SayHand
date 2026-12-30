@@ -3,6 +3,9 @@
 use crate::config::Api;
 use crate::ui::t;
 
+/// An error with this in it is about a service the user has brought along, whoever else is asked besides.
+pub const OWN: &str = "自定义 API：";
+
 /// What the user is told. Whatever is none of these keeps the words of the place where it happened.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trouble {
@@ -22,6 +25,10 @@ pub enum Trouble {
     Offline,
     /// It has, but the service does not answer.
     Unreachable(Api),
+    /// The service that the user has brought along is there, and cannot be used for this: the address, the model or what it can do is wrong.
+    Unfit,
+    /// The question has arrived, and nothing comes back.
+    Quiet(Api),
     /// The microphone delivers silence.
     Silent,
     /// It cannot be opened, or there is none.
@@ -35,8 +42,8 @@ pub enum Trouble {
 /// What a press on the button beside the words does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cure {
-    /// Open the settings on this page.
-    Settings(&'static str),
+    /// Open the settings, on the page that is about it.
+    Settings,
     /// Open this address in the browser.
     Web(&'static str),
     /// Try once more.
@@ -46,7 +53,8 @@ pub enum Cure {
 impl Trouble {
     /// What stands behind the text of an error. `api`: whose service was asked. None: it is something else.
     pub fn of(error: &str, api: Api) -> Option<Self> {
-        let low = error.to_lowercase();
+        let own = error.contains(OWN);
+        let (low, api) = (error.to_lowercase(), if own { Api::Custom } else { api });
         let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
         // a number that stands alone, and not one inside an id
         let code = |n: &str| low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == n);
@@ -57,21 +65,30 @@ impl Trouble {
             _ if has(&["country, region", "unsupported_country"]) => Self::Region(api),
             _ if has(&["invalid_api_key", "incorrect api key", "authentication fails", "已在设置中断开", "不是有效的 key"]) || code("401") => Self::Key(api),
             _ if has(&["rate_limit", "overloaded", "server is busy", "server_error"]) || ["429", "500", "502", "503", "529"].iter().any(|n| code(n)) => Self::Busy(api),
-            _ if has(&["error sending request", "dns", "connect", "timed out", "os error", "超时", "连接", "中断", "无响应"]) => {
+            // it was reached, and then nothing came back
+            _ if has(&["请求超时", "回答中断", "无响应", "回答超时", "took too long"]) && online() => Self::Quiet(api),
+            _ if has(&["error sending request", "dns", "连不上", "connect", "timed out", "os error", "超时", "连接", "中断", "无响应"]) => {
                 if online() { Self::Unreachable(api) } else { Self::Offline }
             }
+            _ if own => Self::Unfit,
             _ => return None,
         })
     }
 
     /// Asking again does not help: the user has to do something first.
     pub fn lasts(self) -> bool {
-        matches!(self, Self::Key(_) | Self::Money(_) | Self::Used | Self::Login | Self::Region(_))
+        matches!(self, Self::Key(_) | Self::Money(_) | Self::Used | Self::Login | Self::Region(_) | Self::Unfit)
     }
 
     pub fn text(self) -> String {
-        let who = |a: Api| if a == Api::DeepSeek { "DeepSeek" } else { "OpenAI" };
+        let who = |a: Api| match a {
+            Api::OpenAi => "OpenAI",
+            Api::DeepSeek => "DeepSeek",
+            Api::Custom => t("自定义 API", "Your API"),
+        };
         match self {
+            Self::Key(Api::Custom) => t("自定义 API 的 Key 无效", "Your API’s key is invalid").into(),
+            Self::Unreachable(Api::Custom) => t("无法连接自定义 API", "Can’t reach your API").into(),
             Self::Key(a) => format!("{} {}", who(a), t("API Key 无效", "API key is invalid")),
             Self::Money(a) => t(format!("{} 余额不足", who(a)), format!("{} balance is empty", who(a))),
             Self::Used => t("ChatGPT 额度已用完", "ChatGPT usage limit reached").into(),
@@ -80,6 +97,8 @@ impl Trouble {
             Self::Region(a) => t(format!("{} 在当前地区不可用", who(a)), format!("{} isn’t available here", who(a))),
             Self::Offline => t("网络未连接", "No internet connection").into(),
             Self::Unreachable(a) => t(format!("无法连接 {}", who(a)), format!("Can’t reach {}", who(a))),
+            Self::Unfit => t("自定义 API 无法使用", "Your API can’t be used").into(),
+            Self::Quiet(a) => t(format!("{} 没有回应", who(a)), format!("{} isn’t responding", who(a))),
             Self::Silent => t("麦克风没有声音", "No sound from the microphone").into(),
             Self::NoMic => t("无法使用麦克风", "The microphone can’t be used").into(),
             Self::Lost => t("未能完成", "Couldn’t finish").into(),
@@ -89,12 +108,13 @@ impl Trouble {
 
     pub fn cure(self) -> Option<Cure> {
         Some(match self {
-            Self::Key(_) | Self::Login | Self::Region(_) => Cure::Settings("account"),
+            Self::Key(_) | Self::Login | Self::Region(_) | Self::Unfit | Self::Silent | Self::NoMic => Cure::Settings,
             Self::Money(Api::DeepSeek) => Cure::Web("pay-deepseek"),
-            Self::Money(_) => Cure::Web("pay-api"),
+            Self::Money(Api::OpenAi) => Cure::Web("pay-api"),
+            // where that is paid for is known to nobody here
+            Self::Money(Api::Custom) => Cure::Again,
             Self::Used => Cure::Web("usage"),
-            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Lost => Cure::Again,
-            Self::Silent | Self::NoMic => Cure::Settings("speak"),
+            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Quiet(_) | Self::Lost => Cure::Again,
             Self::Budget => return None,
         })
     }
@@ -102,8 +122,8 @@ impl Trouble {
     /// What stands on the button.
     pub fn button(self) -> &'static str {
         match (self, self.cure()) {
-            (Self::Money(_), _) => t("充值", "Top up"),
-            (_, Some(Cure::Settings(_))) => t("设置", "Settings"),
+            (Self::Money(_), Some(Cure::Web(_))) => t("充值", "Top up"),
+            (_, Some(Cure::Settings)) => t("设置", "Settings"),
             (_, Some(Cure::Web(_))) => t("查看", "View"),
             (_, Some(Cure::Again)) => t("重试", "Try again"),
             (_, None) => "",
@@ -148,9 +168,16 @@ mod tests {
             (r#"HTTP 403 Forbidden: {"error":{"code":"unsupported_country_region_territory"}}"#, OpenAi, Some(Trouble::Region(OpenAi))),
             ("HTTP 503 Service Unavailable: ", DeepSeek, Some(Trouble::Busy(DeepSeek))),
             ("error sending request for url (https://api.deepseek.com/chat/completions)", DeepSeek, Some(Trouble::Unreachable(DeepSeek))),
-            ("请求超时", OpenAi, Some(Trouble::Unreachable(OpenAi))),
+            ("请求超时: deadline has elapsed", OpenAi, Some(Trouble::Quiet(OpenAi))),
+            ("回答中断: deadline has elapsed", DeepSeek, Some(Trouble::Quiet(DeepSeek))),
+            ("连接超时: deadline has elapsed", OpenAi, Some(Trouble::Unreachable(OpenAi))),
             ("ChatGPT 订阅额度已用完，或达到为本程序设置的上限：https://x", OpenAi, Some(Trouble::Used)),
             ("凭据续期失败", OpenAi, None),
+            // whoever else is at work
+            ("自定义 API：HTTP 401 Key 无效", DeepSeek, Some(Trouble::Key(Api::Custom))),
+            ("自定义 API：连不上", OpenAi, Some(Trouble::Unreachable(Api::Custom))),
+            ("自定义 API：回答超时", OpenAi, Some(Trouble::Quiet(Api::Custom))),
+            ("自定义 API：这个模型看不了图，不能用来操作电脑", OpenAi, Some(Trouble::Unfit)),
             // part of an id
             ("no such thing: req_a401f4290", OpenAi, None),
             ("无法识别的动作 jump", OpenAi, None),
@@ -161,7 +188,7 @@ mod tests {
 
     #[test]
     fn the_words_fit_beside_the_ball() {
-        for w in [Trouble::Key(Api::DeepSeek), Trouble::Region(Api::OpenAi), Trouble::Silent, Trouble::Budget] {
+        for w in [Trouble::Key(Api::DeepSeek), Trouble::Unfit, Trouble::Region(Api::OpenAi), Trouble::Silent, Trouble::Budget] {
             assert!(w.text().chars().count() < 40 && !w.text().contains(['。', '，']));
             assert_eq!(w.cure().is_none(), w.button().is_empty());
         }

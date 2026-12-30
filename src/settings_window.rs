@@ -2,12 +2,13 @@
 //! program, so it opens without the network. Everything here lives on a thread of its own that ends with the window, and with it goes all the
 //! memory the page needed.
 //! The library for WebView2 uses an older version of the windows crate. Only this file knows both.
-use crate::accounts::Who;
+use crate::accounts::{Side, Who};
 use crate::app::App;
 use crate::audio::{self, AudioEv, Source};
+use crate::auth::Auth;
 use crate::overlay::scaling;
 use crate::ui::t;
-use crate::{chatgpt, keys, level_meter, prompts, tray};
+use crate::{chatgpt, hearing, keys, level_meter, offers, probe, prompts, tray};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, WebMessageReceivedEventHandler, take_pwstr};
+use webview2_com::{CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, take_pwstr};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
@@ -48,6 +49,14 @@ const GO: u32 = WM_APP + 3;
 /// If the page is not there by then, the window is shown without it.
 const LATE: usize = 1;
 const LATE_MS: u32 = 1500;
+/// If the page is still not there after this time, it is loaded once more, each time with twice the patience. After that it is not going to come.
+const AGAIN: usize = 2;
+const AGAIN_MS: u32 = 4000;
+const LOADS: u32 = 3;
+/// What drew the page has ended.
+const LOST: u32 = WM_APP + 4;
+/// Something the page shows has turned out differently while it is open.
+const ANEW: u32 = WM_APP + 5;
 
 const HTML: &str = include_str!("../assets/settings.html");
 
@@ -58,12 +67,13 @@ pub fn is_open() -> bool {
 /// The one that is open; 0: none, -1: it is just being made.
 static OPEN: AtomicIsize = AtomicIsize::new(0);
 
-/// The page that is wanted: "account", "speak", or "" for the first one.
+/// The page that is wanted: "work", "hear", "speak", or "" for the first one.
 static WANTED: Mutex<&str> = Mutex::new("");
 
 /// Show it, or bring it to the front.
 pub fn open(app: Arc<App>, page: &'static str) {
     *WANTED.lock().unwrap() = page;
+    crate::fast::settings_opened();
     match OPEN.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => drop(std::thread::spawn(move || {
             let end = serve(app.clone());
@@ -92,16 +102,17 @@ pub fn close() {
     }
 }
 
-pub fn push_quota(_snap: &crate::quota::Snapshot) {}
-
 pub fn complain(what: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(what), w!("SayHand"), MB_OK | MB_ICONERROR) };
 }
 
+/// Where it is written what is sent to whom, in Chinese and in English. The Chinese heading is "隐私".
+const PRIVACY: [&str; 2] = ["https://github.com/Lenfaa/SayHand/blob/main/README.md#%E9%9A%90%E7%A7%81", "https://github.com/Lenfaa/SayHand/blob/main/README.en.md#privacy"];
+
 /// Opens in the browser of the user. The page only names what it wants, it cannot name an address.
 pub fn show(what: &str) {
     let url = match what {
-        "privacy" => t(concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.zh-CN.md#%E9%9A%90%E7%A7%81"), concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.md#privacy")),
+        "privacy" => t(PRIVACY[0], PRIVACY[1]),
         "key-deepseek" => "https://platform.deepseek.com/api_keys",
         "key-api" => "https://platform.openai.com/api-keys",
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
@@ -111,6 +122,14 @@ pub fn show(what: &str) {
         _ => return,
     };
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+}
+
+/// What the page shows is not true any more, if it is open.
+pub fn refresh() {
+    let h = OPEN.load(Ordering::SeqCst);
+    if h > 0 {
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), ANEW, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 /// The text on the clipboard, as far as it can be a key.
@@ -283,16 +302,23 @@ struct Window {
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
     news: (Sender<News>, Receiver<News>),
-    /// None: they are still being looked for. The page waits for them.
+    /// None: they are still being looked for. The page comes without them at first.
     mics: Option<Vec<String>>,
     /// The page is there.
     ready: bool,
+    /// How often it was loaded.
+    loads: u32,
     ear: Option<Ear>,
     hooks: Option<Hooks>,
-    login: Option<tokio::task::AbortHandle>,
+    /// The user is signing in, or a service of theirs is being tried. Whoever goes somewhere else does not want it any more.
+    doing: Option<tokio::task::AbortHandle>,
+    /// A service of theirs is being asked which models it has.
+    asking: Option<tokio::task::AbortHandle>,
 }
 
 thread_local! {
+    /// The next page that is asked for is our own.
+    static OURS: Cell<bool> = const { Cell::new(false) };
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
 
@@ -303,8 +329,30 @@ impl Window {
     }
 
     fn state(&self) {
-        if let Some(mics) = self.mics.as_ref().filter(|_| self.ready) {
-            self.say(&json!({"say": "state", "state": state_of(&self.app, mics)}));
+        if self.ready {
+            let mut state = state_of(&self.app, self.mics.as_deref().unwrap_or_default());
+            state["talk"]["looking"] = json!(self.mics.is_none());
+            self.say(&json!({"say": "state", "state": state}));
+        }
+    }
+
+    /// Load the page, and look later whether it has come.
+    fn load(&mut self) -> Result<()> {
+        self.ready = false;
+        self.loads += 1;
+        let html = CoTaskMemPWSTR::from(with_pictures(HTML).as_str());
+        OURS.set(true);
+        unsafe {
+            SetTimer(Some(self.hwnd), AGAIN, AGAIN_MS << (self.loads - 1), None);
+            Ok(self.web.NavigateToString(*html.as_ref().as_pcwstr())?)
+        }
+    }
+
+    /// An empty window is of no use to anybody: try again, and in the end say so instead.
+    fn load_again(&mut self) {
+        if self.loads >= LOADS || self.load().is_err() {
+            self.loads = LOADS + 1;
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
     }
 
@@ -379,16 +427,31 @@ impl Window {
         self.app.runtime.spawn(async move { tell(News::Say(f.await)) }).abort_handle()
     }
 
+    fn give_up(&mut self) {
+        if let Some(d) = self.doing.take() {
+            d.abort();
+        }
+    }
+
     /// Something was pressed.
     fn on(&mut self, m: &Value) {
         let s = |k: &str| m[k].as_str().unwrap_or("");
-        let who = Who::named(s("who"));
+        let (who, side) = (Who::named(s("who")), Side::named(s("side")));
         match s("do") {
             "ready" => {
                 self.ready = true;
+                let _ = unsafe { KillTimer(Some(self.hwnd), AGAIN) };
                 self.state();
-                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
                 let _ = self.fit(m["scale"].as_f64().unwrap_or(1.0));
+                let (tell, app) = (self.teller(), self.app.clone());
+                self.app.runtime.spawn(async move {
+                    if called_anew(&app).await {
+                        tell(News::Say(json!({"say": "full", "services": services(&app)})));
+                    }
+                });
+            }
+            // there is something to see now
+            "drawn" => {
                 self.appear();
                 let _ = unsafe { SetForegroundWindow(self.hwnd) };
                 self.focus();
@@ -414,38 +477,92 @@ impl Window {
                 self.state();
             }
             "connect" => {
-                let (Some(who), app, key, to) = (who, self.app.clone(), s("key").to_string(), s("as").to_string()) else { return };
+                let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
                 let mics = self.mics.clone().unwrap_or_default();
                 self.later(async move {
                     let (all, first) = (app.accounts(), !app.accounts().ready());
-                    match all.connect(who, &key, &to).await {
-                        Ok(()) => connected(&app, &mics, s_of(who), first),
+                    match all.connect(side, who, &key).await {
+                        Ok(()) => connected(&app, &mics, side, who, first),
                         Err(why) => json!({"say": "failed", "why": why}),
                     }
                 });
             }
             "login" => {
-                if let Some(login) = self.login.take() {
-                    login.abort();
-                }
+                self.give_up();
                 let fresh = m["fresh"].as_bool().unwrap_or(false);
                 let (app, mics) = (self.app.clone(), self.mics.clone().unwrap_or_default());
-                self.login = Some(self.later(async move {
+                self.doing = Some(self.later(async move {
                     let first = !app.accounts().ready();
-                    let done = chatgpt::login(fresh).await.and_then(|_| app.accounts().signed_in());
-                    match done {
-                        Ok(()) => connected(&app, &mics, "plan", first),
+                    let done = async {
+                        let plan = chatgpt::login(fresh).await?;
+                        if let Err(e) = plan.allowed().await {
+                            // of no use here, so it does not stand there as if it were connected
+                            let _ = chatgpt::logout().await;
+                            return Err(e);
+                        }
+                        app.accounts().signed_in()
+                    };
+                    match done.await {
+                        Ok(()) => connected(&app, &mics, Side::Work, Who::Plan, first),
                         Err(e) => {
-                            let other = format!("{e:#}").contains("另一个账号");
-                            json!({"say": "failed", "why": if other { t("请选择「更换账号或工作区」", "Choose “Switch account or workspace”") } else { t("登录失败", "Sign-in failed") }})
+                            let why = format!("{e:#}");
+                            crate::say!("登录失败：{why}");
+                            json!({"say": "failed", "why": why_not(&why), "cure": if other_account(&why) { "other" } else { "again" }})
                         }
                     }
                 }));
             }
-            "cancel" => {
-                if let Some(l) = self.login.take() {
-                    l.abort();
+            "cancel" => self.give_up(),
+            "test" => {
+                self.give_up();
+                let (Some(side), app, [id, url, key, model]) = (side, self.app.clone(), ["id", "url", "key", "model"].map(|k| s(k).to_string())) else { return };
+                self.doing = Some(self.later(async move { tried(&app, side, &id, &url, &key, &model).await }));
+            }
+            "models" => {
+                if let Some(a) = self.asking.take() {
+                    a.abort();
                 }
+                let (Some(side), n, app, [id, url, key]) = (side, m["n"].clone(), self.app.clone(), ["id", "url", "key"].map(|k| s(k).to_string())) else { return };
+                self.asking = Some(self.later(async move { json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key).await.into_iter().map(|o| [o.id, o.full]).collect::<Vec<_>>()}) }));
+            }
+            "use" => {
+                let Some(side) = side else { return };
+                let first = !self.app.accounts().ready();
+                match self.app.accounts().enter(side, s("id"), s("name"), s("url"), s("key"), s("model")) {
+                    Ok(id) => {
+                        // only to be shown: it works without
+                        if let Some(full) = m["full"].as_str() {
+                            let _ = offers::keep(s("url"), s("model"), full);
+                        }
+                        let mut done = connected(&self.app, self.mics.as_deref().unwrap_or_default(), side, Who::Custom, first);
+                        done["id"] = id.into();
+                        self.say(&done);
+                    }
+                    Err(e) => self.say(&tested(false, &format!("{e:#}"), "")),
+                }
+            }
+            // whoever is at work finishes with the one from before
+            "pick" => {
+                let Some(side) = side else { return };
+                match self.app.accounts().pick(side, s("id")) {
+                    Ok(()) => self.app.changed(false),
+                    Err(e) => complain(&format!("{e:#}")),
+                }
+                self.state();
+            }
+            "rename" => {
+                if let Err(e) = self.app.accounts().rename(s("id"), s("name")) {
+                    complain(&format!("{e:#}"));
+                }
+                self.state();
+            }
+            // without its key nobody can go on with it, so if it is in use, it stops now
+            "drop" => {
+                match self.app.accounts().drop_service(s("id")) {
+                    Ok(used) => self.app.changed(used),
+                    Err(e) => complain(&format!("{e:#}")),
+                }
+                self.state();
             }
             "cut" => {
                 let (Some(who), app, mics) = (who, self.app.clone(), self.mics.clone().unwrap_or_default()) else { return };
@@ -454,63 +571,6 @@ impl Window {
                     app.changed(true);
                     json!({"say": "state", "state": state_of(&app, &mics)})
                 });
-            }
-            "balance" => {
-                let app = self.app.clone();
-                self.later(async move { json!({"say": "balance", "text": app.accounts().balance().await.unwrap_or_default()}) });
-            }
-            "quota" => {
-                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
-            }
-            "quota_refresh" => {
-                let app = self.app.clone();
-                self.later(async move {
-                    let snap = app.quota.refresh_now().await;
-                    json!({"say": "quota", "quota": snap})
-                });
-            }
-            "quota_budget" => {
-                let total_usd = m["total_usd"].as_f64().unwrap_or(0.0);
-                let since = m["since"].as_str().unwrap_or("");
-                let refresh_s = m["refresh_s"].as_u64().unwrap_or(300);
-                let show_on_ball = m["show_on_ball"].as_bool().unwrap_or(true);
-                match self.app.accounts().set_budget(total_usd, since, refresh_s, show_on_ball) {
-                    Ok(()) => {
-                        self.app.changed(false);
-                        self.app.quota.sync_local();
-                        self.state();
-                        self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
-                        let app = self.app.clone();
-                        self.later(async move {
-                            let snap = app.quota.refresh_now().await;
-                            json!({"say": "quota", "quota": snap})
-                        });
-                    }
-                    Err(e) => {
-                        self.say(&json!({"say": "quota_err", "why": format!("{e:#}")}));
-                    }
-                }
-            }
-            "quota_admin_key" => {
-                let clear = m["clear"].as_bool().unwrap_or(false);
-                let res = if clear {
-                    self.app.accounts().cut_admin_key()
-                } else {
-                    self.app.accounts().set_admin_key(s("key"))
-                };
-                match res {
-                    Ok(()) => {
-                        self.app.quota.poke();
-                        let app = self.app.clone();
-                        self.later(async move {
-                            let snap = app.quota.refresh_now().await;
-                            json!({"say": "quota", "quota": snap})
-                        });
-                    }
-                    Err(e) => {
-                        self.say(&json!({"say": "quota_err", "why": crate::quota::redact_secrets(&format!("{e:#}"))}));
-                    }
-                }
             }
             "paste" => {
                 if let Some(text) = clipboard(self.hwnd).filter(|t| !t.is_empty()) {
@@ -525,10 +585,15 @@ impl Window {
             }
             // whoever is at work reads these again by itself
             "prefs" => {
-                if let Err(e) = self.app.accounts().set_preferences(s("text")) {
+                let all = |k: &str| Some(m[k].as_array()?.iter().filter_map(|l| l.as_str().map(String::from)).collect::<Vec<_>>());
+                let done = self.app.accounts().set_preferences(all("was").as_deref(), &all("now").unwrap_or_default());
+                if let Err(e) = &done {
                     complain(&format!("{e:#}"));
                 }
                 self.state();
+                if done.is_err() {
+                    self.say(&json!({"say": "unsaved"}));
+                }
             }
             "forget" => {
                 if let Err(e) = self.app.accounts().clear_history() {
@@ -565,8 +630,9 @@ impl Window {
     fn appear(&self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), LATE);
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            // the page first, so that there is something to see as soon as the window is there
             let _ = self.controller.SetIsVisible(true);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
         }
     }
 
@@ -603,11 +669,96 @@ impl Window {
     }
 }
 
-fn s_of(who: Who) -> &'static str {
-    match who {
-        Who::DeepSeek => "deepseek",
-        Who::Plan => "plan",
-        Who::Api => "api",
+/// They have signed in with one that is not the one of the last time, or that may not be used here: only another one helps.
+fn other_account(why: &str) -> bool {
+    ["另一个账号", "不支持在第三方程序中使用订阅"].iter().any(|w| why.contains(w))
+}
+
+/// What came of a try. `bad`: the line that is to blame, if it is one of them.
+fn tested(ok: bool, text: &str, bad: &str) -> Value {
+    json!({"say": "tested", "ok": ok, "text": text, "bad": bad})
+}
+
+/// The models a service of the user's own says it has. Empty: it does not say, or does not answer.
+async fn offered(app: &App, side: Side, id: &str, url: &str, key: &str) -> Vec<offers::Offer> {
+    let (Ok(key), Ok(http)) = (app.accounts().key_for(id, url, key), crate::vision::client()) else { return vec![] };
+    let auth = key.map(Auth::Key);
+    match side {
+        Side::Work => probe::offers(&http, url, auth.as_ref()).await,
+        Side::Hear => hearing::offers(&http, url, auth.as_ref()).await,
+    }
+}
+
+/// Ask the services of the user's own what they call the models that are used there: the same id may be a newer version than the last time.
+/// Those whose ids say everything are not asked again. Returns whether there is something new.
+async fn called_anew(app: &App) -> bool {
+    let Ok(http) = crate::vision::client() else { return false };
+    let mut new = false;
+    for x in services(app).as_array().into_iter().flatten() {
+        let s = |k: &str| x[k].as_str().unwrap_or_default();
+        let models: Vec<&str> = [s("work"), s("hear")].into_iter().filter(|m| !m.is_empty() && offers::kept(s("url"), m).is_none_or(|full| !full.is_empty())).collect();
+        if models.is_empty() {
+            continue;
+        }
+        let Ok(key) = app.accounts().key_for(s("id"), s("url"), "") else { continue };
+        for o in offers::all(&http, s("url"), key.map(Auth::Key).as_ref()).await.iter().filter(|o| models.contains(&o.id.as_str())) {
+            if offers::kept(s("url"), &o.id).as_ref() != Some(&o.full) {
+                new |= offers::keep(s("url"), &o.id, &o.full).is_ok();
+            }
+        }
+    }
+    new
+}
+
+/// Try a service of the user's own: a few small questions, and what comes of them in one sentence.
+async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str) -> Value {
+    let key = match app.accounts().key_for(id, url, key) {
+        Ok(k) => k,
+        Err(why) => return tested(false, &why, "key"),
+    };
+    let auth = key.map(Auth::Key);
+    let http = match crate::vision::client() {
+        Ok(h) => h,
+        Err(e) => return tested(false, &format!("{e:#}"), ""),
+    };
+    // kept as soon as it is known: whoever uses this address and this model later need not find out again
+    let done = match side {
+        Side::Work => probe::probe(&http, url, model, auth.as_ref(), |_| {}).await.map(|f| (f.text(), probe::keep(&f, url, model))),
+        Side::Hear => hearing::probe(&http, url, model, auth.as_ref()).await.map(|h| (h.text(), hearing::keep(&h, url, model))),
+    };
+    match done {
+        Ok((text, Ok(()))) => tested(true, &text, ""),
+        Ok((_, Err(e))) => tested(false, &format!("{e:#}"), ""),
+        Err(why) => tested(false, &why.text(), why.field()),
+    }
+}
+
+/// Why a sign-in did not work, short enough for the one line there is for it. `why`: everything that is known about it.
+fn why_not(why: &str) -> String {
+    let known = [
+        ("另一个账号", "这不是上次登录的账号。要换成它，请选择「换个账号」", "This is not the account you used last time. To change to it, use another account"),
+        ("不支持在第三方程序中使用订阅", "这个账号或工作区不能在其他程序里使用订阅。\n可以找管理员开通，或者换个账号", "The plan of this account or workspace can’t be used in other apps.\nAsk its admin, or use another account"),
+        ("等待登录超时", "等了太久没有登录，请再试一次", "It took too long, please try again"),
+        ("授权被拒绝", "你在网页上没有同意授权", "Access was not allowed in the browser"),
+        ("未授权使用订阅", "没有同意使用订阅，请重新登录并同意", "Please sign in again and allow the use of the plan"),
+        ("unsupported_country", "OpenAI 不支持当前网络所在的地区", "OpenAI does not support the region you are in"),
+        ("无法连接登录服务", "连不上登录服务，请检查网络或代理", "No connection, check the network or the proxy"),
+        ("无法获取登录服务的公钥", "连不上登录服务，请检查网络或代理", "No connection, check the network or the proxy"),
+        ("另一个进程占用", "另一个 SayHand 正在登录", "Another SayHand is signing in"),
+        ("无法监听本地端口", "本机收不到登录结果，可能被安全软件拦住", "The result can’t be received, security software may block it"),
+        ("无法写入", "登录信息无法保存到这台电脑", "The sign-in can’t be saved on this PC"),
+        ("无法读取", "这台电脑上的登录信息无法读取", "The sign-in saved on this PC can’t be read"),
+        ("登录结果", "登录结果没有通过检查，请再试一次", "The result could not be verified, please try again"),
+        ("登录服务返回", "登录结果没有通过检查，请再试一次", "The result could not be verified, please try again"),
+    ];
+    if let Some(k) = known.iter().find(|k| why.contains(k.0)) {
+        return t(k.1, k.2).into();
+    }
+    // a code tells those who help more than nothing
+    let after = |what: &str| why.split_once(what).map(|(_, s)| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(26).collect::<String>()).filter(|s| !s.is_empty());
+    match (after("HTTP "), after("登录失败：")) {
+        (Some(code), _) | (_, Some(code)) => format!("{}{code}{}", t("OpenAI 没有接受登录（", "OpenAI refused the sign-in ("), t("）", ")")),
+        _ => t("登录失败，请再试一次", "Sign-in failed, please try again").into(),
     }
 }
 
@@ -616,7 +767,23 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
+    s["services"] = more(app, s["services"].take());
     s
+}
+
+fn services(app: &App) -> Value {
+    more(app, app.accounts().state(&[])["services"].take())
+}
+
+/// What the page shows of the services besides what is in the settings.
+fn more(app: &App, mut services: Value) -> Value {
+    for x in services.as_array_mut().into_iter().flatten() {
+        let full = |side: &str| offers::kept(x["url"].as_str().unwrap_or_default(), x[side].as_str().unwrap_or_default()).unwrap_or_default();
+        let full = json!({"work": full("work"), "hear": full("hear")});
+        x["after"] = app.accounts().after(x["id"].as_str().unwrap_or_default());
+        x["full"] = full;
+    }
+    services
 }
 
 /// The same name twice is of no use: the settings know them by their names.
@@ -630,12 +797,12 @@ fn names(all: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn connected(app: &App, mics: &[String], who: &str, first: bool) -> Value {
+fn connected(app: &App, mics: &[String], side: Side, who: Who, first: bool) -> Value {
     if first {
         app.first_account();
     }
     app.changed(false);
-    json!({"say": "connected", "who": who, "state": state_of(app, mics)})
+    json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, mics)})
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -680,6 +847,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let _ = ShowWindow(h, SW_SHOW);
             with(&mut |x| x.appear());
         },
+        WM_TIMER if w.0 == AGAIN => {
+            let _ = unsafe { KillTimer(Some(h), AGAIN) };
+            with(&mut |x| {
+                if !x.ready {
+                    x.load_again();
+                }
+            });
+        }
+        LOST => with(&mut |x| x.load_again()),
+        ANEW => with(&mut |x| x.state()),
         WM_SIZE => with(&mut |x| x.fill()),
         WM_SETFOCUS => with(&mut |x| x.focus()),
         WM_MOVE => with(&mut |x| drop(unsafe { x.controller.NotifyParentWindowPositionChanged() })),
@@ -775,7 +952,7 @@ fn inside(app: Arc<App>) -> Result<()> {
             return Err(e.context(t("无法打开设置窗口", "The settings window can’t be opened")));
         }
     };
-    WINDOW.set(Some(Window { app, hwnd, controller: controller.clone(), web: web.clone(), news: channel(), mics: None, ready: false, ear: None, hooks: None, login: None }));
+    WINDOW.set(Some(Window { app, hwnd, controller: controller.clone(), web: web.clone(), news: channel(), mics: None, ready: false, loads: 0, ear: None, hooks: None, doing: None, asking: None }));
     WINDOW.with_borrow(|x| {
         let x = x.as_ref().expect("just set");
         x.look_for_mics();
@@ -786,9 +963,9 @@ fn inside(app: Arc<App>) -> Result<()> {
         }
     });
     OPEN.store(hwnd.0 as isize, Ordering::SeqCst);
-    let html = CoTaskMemPWSTR::from(with_pictures(HTML).as_str());
+    // if that fails, it is tried again like a page that does not come
+    WINDOW.with_borrow_mut(|x| drop(x.as_mut().expect("just set").load()));
     unsafe {
-        web.NavigateToString(*html.as_ref().as_pcwstr())?;
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);
@@ -797,10 +974,15 @@ fn inside(app: Arc<App>) -> Result<()> {
         // the processes behind the page end with this
         let _ = controller.Close();
     }
-    if let Some(l) = WINDOW.take().and_then(|w| w.login) {
-        l.abort();
+    let window = WINDOW.take();
+    let never = window.as_ref().is_some_and(|w| w.loads > LOADS);
+    if let Some(d) = window.and_then(|w| w.doing) {
+        d.abort();
     }
     let _ = unsafe { DestroyWindow(hwnd) };
+    if never {
+        return Err(anyhow!(t("无法打开设置窗口", "The settings window can’t be opened")));
+    }
     Ok(())
 }
 
@@ -889,11 +1071,24 @@ fn page(hwnd: HWND) -> Result<(ICoreWebView2Controller, ICoreWebView2)> {
             &mut token,
         )?;
         // our own page is the only one that is ever shown
-        let mut first = true;
         web.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                if !std::mem::take(&mut first) && let Some(args) = args {
+                if !OURS.take() && let Some(args) = args {
                     args.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        web.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+                if let Some(args) = args {
+                    args.ProcessFailedKind(&mut kind)?;
+                }
+                // the others come back by themselves
+                if [COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED].contains(&kind) {
+                    let _ = PostMessageW(Some(hwnd), LOST, WPARAM(0), LPARAM(0));
                 }
                 Ok(())
             })),
@@ -915,8 +1110,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn privacy_opens_the_text_in_the_language_of_the_user() {
+        let read = |name: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).unwrap().replace("\r\n", "\n");
+        for (url, name, end, heading) in [(PRIVACY[0], "README.md", "隐私", "## 隐私"), (PRIVACY[1], "README.en.md", "privacy", "## Privacy")] {
+            let url = reqwest::Url::parse(url).unwrap();
+            assert_eq!(url.path(), format!("/Lenfaa/SayHand/blob/main/{name}"));
+            // as a browser writes the heading into the address
+            let mut same = url.clone();
+            same.set_fragment(Some(end));
+            assert_eq!(url, same);
+            assert!(read(name).contains(&format!("\n{heading}\n")), "{name}");
+        }
+    }
+
+    #[test]
+    fn it_says_why_a_sign_in_did_not_work() {
+        for (why, said) in [
+            ("登录的是另一个账号，原登录保持不变。更换账号请运行 sayhand login --new", "这不是上次登录的账号。要换成它，请选择「换个账号」"),
+            ("等待登录超时: deadline has elapsed", "等了太久没有登录，请再试一次"),
+            ("授权被拒绝", "你在网页上没有同意授权"),
+            ("无法连接登录服务: error sending request for url (https://auth.openai.com/)", "连不上登录服务，请检查网络或代理"),
+            ("换取凭据失败：HTTP 403 Forbidden unsupported_country_region_territory", "OpenAI 不支持当前网络所在的地区"),
+            ("换取凭据失败：HTTP 400 Bad Request invalid_grant", "OpenAI 没有接受登录（400）"),
+            ("登录失败：server_error", "OpenAI 没有接受登录（server_error）"),
+            ("登录结果校验失败: 签名无效", "登录结果没有通过检查，请再试一次"),
+            ("缺少 USERPROFILE", "登录失败，请再试一次"),
+        ] {
+            assert_eq!(why_not(why), said);
+        }
+        assert!(other_account("登录的是另一个账号，原登录保持不变") && !other_account("授权被拒绝"));
+    }
+
+    #[test]
     fn the_page_needs_nothing_from_outside() {
-        let page = with_pictures(HTML);
+        // how an address begins, in the field where the user writes one
+        let page = with_pictures(HTML).replace("placeholder: \"https://\"", "");
         assert!(!page.contains("{{") && page.contains("default-src 'none'"));
         for outside in ["http://", "https://", "src=\"", "@import"] {
             assert!(!page.contains(outside), "{outside}");

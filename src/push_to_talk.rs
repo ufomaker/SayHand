@@ -1,6 +1,7 @@
-//! The microphone is only open while the user holds a key, or they type a line. All of it is meant for us, and what they say is written down
-//! while they say it: whoever is at work hears of it at once, and what is clear can begin before the key is let go. Once it is, nothing more
-//! of it is to come. What had been decided without the last words is not begun any more.
+//! The microphone is only open while the user holds a key, or they type a line. All of it is meant for us. As long as the key is held it is the
+//! same as with a microphone that is always open: what they say is written down while they say it, whoever is at work hears of it at once, and
+//! after a pause it is taken for what it is. That the key is still down says nothing about whether more is to come. Letting it go does: that was
+//! all, so nobody has to wait for a pause, and what had been decided without the last words is not begun any more.
 use super::*;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
@@ -42,6 +43,10 @@ pub(super) struct Talk {
     words: Option<Result<String, String>>,
     /// What is written down while the user is still talking.
     so_far: String,
+    /// When the last word of that was spoken.
+    pub(super) ended: Instant,
+    /// Somebody is speaking, or what they said is not written down yet.
+    more: bool,
     /// So much of that is known to the task already.
     passed: String,
     /// The last thing they have said is that all of it should stop.
@@ -114,6 +119,11 @@ impl Agent {
         self.whole() && !self.key_is_down()
     }
 
+    /// A voice can be heard, or what it said is not written down yet. A key that is held down is no voice.
+    pub(super) fn speaking(&self) -> bool {
+        self.coming || self.talks.iter().any(|t| t.words.is_none() && t.more)
+    }
+
     /// The user is talking, or what they said is being written down.
     pub(super) fn listening(&self) -> bool {
         !self.talks.is_empty()
@@ -138,7 +148,7 @@ impl Agent {
         match &self.hearing {
             Hearing::Held(Some(_)) => format!("按住 {} 说话或{typing}", keys::pretty(&self.cfg.hotkeys.talk)),
             Hearing::Held(None) => typing.into(),
-            Hearing::Always { .. } | Hearing::Open(_) => "直接说话".into(),
+            Hearing::Always { .. } | Hearing::Open(_) => "持续聆听".into(),
         }
     }
 
@@ -193,6 +203,7 @@ impl Agent {
             return;
         }
         let Some(transcriber) = transcriber.clone() else { return };
+        self.off = false;
         if self.session.is_none() {
             self.open_session();
             if self.session.is_none() {
@@ -203,10 +214,12 @@ impl Agent {
         let (source, ledger, log, by) = (self.opts.source.clone(), self.ledger.clone(), self.log.clone(), transcriber.clone());
         self.write_down(transcriber, Some(held), move |id| async move {
             let ((to, sound), over) = (mpsc::unbounded_channel(), Arc::new(AtomicBool::new(false)));
-            let so_far = move |t: String| if !t.is_empty() { drop(so_far.send(Ev::SoFar(id, t))) };
+            let coming = { let to = so_far.clone(); move |more| drop(to.send(Ev::Speaks(id, more))) };
+            let so_far = move |s: SoFar| if !s.words.is_empty() { drop(so_far.send(Ev::SoFar(id, s))) };
             let words = async {
-                let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), so_far).await };
-                let said = line.write(sound, so_far).await;
+                let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
+                // word by word, so whoever goes on speaking is heard anyway
+                let said = line.write(sound, move |words| so_far(SoFar { words, ended: Instant::now(), more: false })).await;
                 by.went_along(said.is_ok());
                 match said {
                     Ok(s) => {
@@ -281,8 +294,8 @@ impl Agent {
     }
 
     pub(super) fn talk_begins(&mut self, typed: bool, held: Option<oneshot::Sender<()>>, words: Option<Result<String, String>>) -> u64 {
-        let id = self.next_id();
-        self.talks.push_back(Talk { id, since: Instant::now(), typed, held, open: false, words, so_far: String::new(), passed: String::new(), stop: None });
+        let (id, now) = (self.next_id(), Instant::now());
+        self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), ended: now, more: false, passed: String::new(), stop: None });
         id
     }
 
@@ -321,55 +334,85 @@ impl Agent {
         });
     }
 
-    /// The user is still talking, and this much of it is written down.
-    pub(super) fn on_so_far(&mut self, id: u64, words: String) {
+    /// The key is held, and this much is written down.
+    pub(super) fn on_so_far(&mut self, id: u64, s: SoFar) {
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.words.is_none()) else { return };
-        t.stop = rest(&words, &t.passed).is_some_and(phrases::ends_in_stop).then(Instant::now);
-        t.so_far = words;
+        t.stop = rest(&s.words, &t.passed).is_some_and(phrases::ends_in_stop).then_some(s.ended);
+        (t.so_far, t.ended, t.more) = (s.words, s.ended, s.more);
         self.last_voice = Instant::now();
         self.follow();
+    }
+
+    /// The key is held, and somebody speaks or has stopped speaking.
+    pub(super) fn on_speaks(&mut self, id: u64, more: bool) {
+        let first = self.talks.front().map(|t| t.id);
+        let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.words.is_none()) else { return };
+        t.more = more;
+        if first == Some(id) && !t.passed.is_empty() {
+            self.task.open = more;
+        }
+        if more {
+            self.last_voice = Instant::now();
+        }
     }
 
     /// What the user has said so far belongs to the task at once: whoever is at work hears of it with the next question, and if nobody is,
     /// what is clear can begin.
     fn follow(&mut self) {
-        // a question is answered with all of it
+        // what answers a question is no new wish: see `alone`
         if self.session.is_none() || self.confirm.is_some() {
             return;
         }
-        let paused = self.paused.map(|(t, _)| t);
-        let Some(t) = self.talks.front_mut().filter(|t| t.words.is_none() && t.stop.is_none() && !phrases::is_finished(&t.so_far)) else { return };
+        let (paused, idle) = (self.paused.map(|(t, _)| t), self.acting.is_none());
+        let Some(t) = self.talks.front_mut().filter(|t| t.words.is_none() && t.stop.is_none()) else { return };
         // whoever takes the mouse while talking goes on when they have said it
         if paused.is_some_and(|p| p > t.since) {
             return;
         }
-        let Some(new) = rest(&t.so_far, &t.passed).filter(|n| n.contains(char::is_alphanumeric)) else { return };
+        let Some(new) = rest(&t.so_far, &t.passed).filter(|n| n.contains(char::is_alphanumeric) && !(idle && phrases::is_finished(n))) else { return };
         // what follows a "stop" is a new task, and does not begin with the full stop
         let new = if self.task.heard.is_empty() { new.trim_start_matches(|c: char| c.is_whitespace() || "，。！？、；,.!?;".contains(c)) } else { new };
-        let (first, new, now) = (t.passed.is_empty(), new.to_string(), Instant::now());
+        let (first, new, now, (ended, more)) = (t.passed.is_empty(), new.to_string(), Instant::now(), (t.ended, t.more));
         t.passed = t.so_far.clone();
         self.log.ev("said_so_far", json!({"text": self.log.private(&new)}));
         self.stopped = false;
         self.go_on_again();
-        self.take_in(&new, first, true);
+        self.take_in(&new, first, Some((ended, more)));
         self.task.unseen.get_or_insert(now);
         self.task.silence_looks = 0;
-        if phrases::turned_around(&new, new.len()) && (self.acting.is_some() || !self.flights.is_empty()) {
-            self.log.ev("turned_around", json!({}));
-            self.interrupt();
-            self.halted = true;
+        if phrases::turned_around(&new, new.len()) {
+            self.task.thinks_anew();
+            if self.acting.is_some() || !self.flights.is_empty() {
+                self.log.ev("turned_around", json!({}));
+                self.interrupt();
+                self.halted = true;
+            }
         }
         self.ask_quick(false);
-        let busy = self.acting.is_some() || self.marking.is_some() || self.flights.values().any(|f| !f.quick && f.ahead.is_none());
-        // word by word that would be a question for every word
-        let pieces = matches!(&self.hearing, Hearing::Held(Some(t)) if t.along(&self.ledger).is_none());
-        if busy || !pieces || !self.cfg.provider.ahead {
+        // word by word that would be a question for every word; there it goes by the pauses and by the time
+        if !matches!(&self.hearing, Hearing::Held(Some(t)) if t.along(&self.ledger).is_none()) {
+            return;
+        }
+        let at_work = self.acting.is_some() || self.marking.is_some();
+        if at_work || self.flights.values().any(|f| !f.quick && f.ahead.is_none()) {
+            // whoever is at work sees them with the next picture, and whoever has nothing to do is asked again at once
+            self.dirty |= !at_work;
+            return;
+        }
+        // whoever has paused has said something that can be taken for what it is. And where nobody is asked on the side, the model sees for
+        // itself whether that is enough
+        if !more || !self.asks_who_is_meant() {
+            if !self.go_ahead(self.task.heard.len()) {
+                self.ask("speech");
+            }
             return;
         }
         // the answer takes longer than finding out whether it is wanted, so both are asked at once
-        let before = self.counter;
-        self.ask("speech");
-        self.flights.iter_mut().filter(|(id, f)| **id > before && !f.quick).for_each(|(_, f)| f.ahead = Some(vec![]));
+        if self.cfg.provider.ahead {
+            let before = self.counter;
+            self.ask("speech");
+            self.flights.iter_mut().filter(|(id, f)| **id > before && !f.quick).for_each(|(_, f)| f.ahead = Some(vec![]));
+        }
         let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0) else { return };
         let (vision, tx, t) = (self.vision.clone(), self.tx.clone(), self.talks.front().expect("found above"));
         let (id, len, words) = (t.id, t.passed.len(), t.passed.clone());
@@ -390,6 +433,37 @@ impl Agent {
         self.stop_task(SAID_STOP);
     }
 
+    /// Nor to answer a question or to say that it is over: words that stand alone count after the same short pause as with a microphone that is
+    /// always open.
+    pub(super) fn alone(&mut self, now: Instant) {
+        let teaching = self.teaching();
+        let Some(t) = self.talks.front_mut().filter(|t| t.held.is_some() && !t.more && t.stop.is_none() && now.saturating_duration_since(t.ended) >= PHRASE_SETTLED) else { return };
+        let Some(new) = rest(&t.so_far, &t.passed).filter(|n| n.contains(char::is_alphanumeric)).map(String::from) else { return };
+        let Some(c) = &self.confirm else {
+            if phrases::is_finished(&new) && self.acting.is_none() && !teaching {
+                t.passed = t.so_far.clone();
+                self.stop_task("用户结束");
+            }
+            return;
+        };
+        // it came up while the user was talking about something else
+        if t.ended < c.since {
+            return;
+        }
+        let letters = new.chars().filter(|c| c.is_alphanumeric()).count();
+        if phrases::is_confirm(&new) {
+            t.passed = t.so_far.clone();
+            self.answer(true, CONFIRMED);
+        } else if phrases::is_refusal(&new) && letters <= REFUSAL {
+            t.passed = t.so_far.clone();
+            self.answer(false, "the user refused");
+            self.task.ends();
+        } else if letters > REFUSAL {
+            self.answer(false, "the user did not confirm and said something else");
+            self.follow();
+        }
+    }
+
     fn go_on_again(&mut self) {
         if self.paused.take().is_some() {
             self.log.ev("resume", json!({}));
@@ -401,10 +475,11 @@ impl Agent {
     pub(super) fn on_clear(&mut self, id: u64, len: usize, clear: Result<bool, String>) {
         let current = self.talks.front().is_some_and(|t| t.id == id && t.passed.len() == len);
         self.log.ev("clear", json!({"clear": clear.as_ref().ok(), "error": clear.as_ref().err(), "current": current}));
-        if !current || !self.task.open {
+        if !current {
             return;
         }
-        if clear != Ok(true) {
+        // whoever has paused meanwhile has said something that can be taken for what it is
+        if clear != Ok(true) && self.task.open {
             return self.drop_flights(|f| f.ahead.is_some());
         }
         if !self.go_ahead(self.task.heard.len()) {
@@ -430,16 +505,24 @@ impl Agent {
         true
     }
 
-    /// Words become part of the task. `first`: they begin a new line. `open`: more of them are to come.
-    fn take_in(&mut self, words: &str, first: bool, open: bool) {
+    /// Words become part of the task. `first`: they begin a new line. `held`: so is the key; when the last of them was spoken, and whether
+    /// somebody goes on speaking.
+    fn take_in(&mut self, words: &str, first: bool, held: Option<(Instant, bool)>) {
         let (t, now) = (&mut self.task, Instant::now());
+        let ended = held.map_or(now, |h| h.0);
         if first && !t.heard.is_empty() {
             t.heard.push('\n');
         }
+        if words.contains(char::is_alphanumeric) {
+            self.laps.words(ended, ended);
+        }
         t.heard += words;
-        (t.last_heard, t.touched, t.finished) = (now, now, None);
-        (t.engaged, t.addressed, t.think, t.open) = (true, 1.0, false, open);
-        t.spoken_to();
+        // whoever adds something still needs the plan that is not made yet
+        t.think &= t.finished.is_none();
+        (t.last_heard, t.touched, t.finished) = (ended, now, None);
+        (t.engaged, t.addressed, t.open, t.whole) = (true, 1.0, held.is_some_and(|h| h.1), held.is_none());
+        self.spoken_to();
+        self.announce();
     }
 
     pub(super) fn on_written(&mut self, id: u64, words: Result<String, String>, left: Unwritten) {
@@ -458,10 +541,12 @@ impl Agent {
             Typed::Line(words) => {
                 if self.session.is_none() {
                     // whoever has switched the listening off does not want the microphone because of a typed line
+                    let off = self.off;
                     self.quiet = !self.whole();
                     self.reopen = None;
                     self.task.whole = true;
                     self.open_session();
+                    self.off = off;
                 }
                 if self.session.is_some() {
                     self.talk_begins(true, None, Some(Ok(words)));
@@ -526,7 +611,7 @@ impl Agent {
             }
             return self.announce();
         }
-        self.drop_flights(|_| true);
+        self.drop_for(overtaken::WORDS, |_| true);
         self.acting = None;
         (self.dirty, self.held) = (false, None);
     }
@@ -565,18 +650,21 @@ impl Agent {
             return self.stop_task("用户结束");
         }
         // nothing decided before these words may still be carried out if the request is turning around
-        if !answers && phrases::turned_around(words, new.len()) && (self.acting.is_some() || !self.flights.is_empty()) {
-            self.log.ev("turned_around", json!({}));
-            self.interrupt();
-            self.halted = true;
-            self.unname();
+        if !answers && phrases::turned_around(words, new.len()) {
+            self.task.thinks_anew();
+            if self.acting.is_some() || !self.flights.is_empty() {
+                self.log.ev("turned_around", json!({}));
+                self.interrupt();
+                self.halted = true;
+                self.unname();
+            }
         }
         // all of it was known while the user was still talking
         if !first && !new.contains(char::is_alphanumeric) && self.confirm.is_none() && !over {
             return self.all_said(new);
         }
         self.stand_still();
-        self.take_in(new, first, false);
+        self.take_in(new, first, None);
         if answers {
             if phrases::is_confirm(words) {
                 return self.answer(true, CONFIRMED);
@@ -607,9 +695,13 @@ impl Agent {
             // the last of them was "stop"
             return;
         }
-        self.take_in(end, false, false);
+        self.take_in(end, false, None);
         if done.is_some() {
             self.task.finished = done;
+            return;
+        }
+        if self.task.answered() && self.flights.values().all(|f| f.quick) {
+            // it has said something to all of it, and waits for an answer
             return;
         }
         if self.go_ahead(len) {

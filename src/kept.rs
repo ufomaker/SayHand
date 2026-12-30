@@ -1,19 +1,31 @@
-//! What is kept about the user, as whoever is at work uses it. Their preferences go along with the first question of a conversation, so that
-//! nothing of what the model has read already has to be read anew when they change. What the user says about them is worked in once they have
-//! stopped talking, by a question of its own, which gets to see their words and nothing else. And a task that is over is written down.
+//! What is kept about the user, as whoever is at work uses it. What they want from now on goes along with the first question of a
+//! conversation, so that nothing of what the model has read already has to be read anew when it changes.
+//!
+//! The model at work writes none of it. When a task is over, two small questions are asked in the background: one gets to see nothing but
+//! the user's own words, and finds what they want from now on or want to be remembered; the other makes one sentence of what was done, if
+//! it is worth one. If the model at work notices that the user wants something to be remembered, the first of them is asked as soon as they
+//! have stopped talking, and not only at the end. Until then what is to be written lies on the disk, see `memory.rs`.
 use super::*;
-use crate::memory::{self, Change, Entry, MOST, Memory};
+use crate::afterwards::{self, Over};
+use crate::config::Lang;
+use crate::memory::{self, HIDDEN, MOST, Memory, Unwritten, Words, hide};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// Whoever has said nothing for so long has said all of it.
 const SETTLED: Duration = Duration::from_millis(1200);
 /// More words were announced, but after so long nobody waits for them any more.
 const NO_MORE: Duration = Duration::from_secs(5);
-/// So many characters of the newest words, and of those before them, which only help to understand these.
-const WORDS: usize = 600;
+/// So many characters of the newest words, more than most tasks have, and of those before them, which only help to understand these.
+const WORDS: usize = 3000;
 const WORDS_BEFORE: usize = 200;
 const TASKS_BEFORE: usize = 2;
+/// After so many that could not be written, the rest is not even tried this time.
+const VAIN: usize = 3;
 /// Of what was added or taken away, so much is shown to the user.
 const NOTE: usize = 40;
 
@@ -23,23 +35,14 @@ pub(super) struct Kept {
     /// The file they were read from, as it was then.
     stamp: Option<(SystemTime, u64)>,
     cleared: u64,
-    /// The task in which the user has said how they want things from now on.
-    wish: Option<u64>,
-    /// So much of what was said in this task has been worked in.
-    done: (u64, usize),
-    busy: bool,
-}
-
-/// What became of the question about the user's wishes.
-pub struct Wishes {
-    ms: u64,
-    /// It was the second try.
-    again: bool,
-    before: String,
-    words: String,
-    /// The preferences it was about.
-    was: String,
-    change: Result<Change, String>,
+    /// The task in which the model has noticed that something is to be remembered.
+    wish: Cell<Option<u64>>,
+    /// So much of what was said in this task has been handed on.
+    done: Cell<(u64, usize)>,
+    /// Somebody is at the words, and somebody at the tasks.
+    busy: Arc<Mutex<[bool; 2]>>,
+    /// The program is about to end, or goes on with somebody else, who will find what is left.
+    leaving: bool,
 }
 
 impl Kept {
@@ -49,12 +52,23 @@ impl Kept {
             m.drop_old(Local::now().date_naive());
             cleared = m.cleared();
         }
-        Self { memory, preferences: "".into(), stamp: None, cleared, wish: None, done: (0, 0), busy: false }
+        Self { memory, preferences: "".into(), stamp: None, cleared, wish: Cell::new(None), done: Cell::new((0, 0)), busy: Default::default(), leaving: false }
     }
 
-    /// There is still something to be worked in.
+    /// Something is being written, or will be in a moment.
     pub(super) fn pending(&self) -> bool {
-        self.busy || self.wish.is_some()
+        self.wish.get().is_some() || self.busy.lock().unwrap().contains(&true)
+    }
+
+    pub(super) fn leaves(&mut self) {
+        self.leaving = true;
+    }
+
+    /// The program itself still knows what was done, whatever is written about it.
+    pub(super) fn known(&self) {
+        if let Some(m) = &self.memory {
+            m.known();
+        }
     }
 
     /// Some users want another program than the one everybody means.
@@ -63,7 +77,7 @@ impl Kept {
     }
 
     fn list(&self) -> String {
-        memory::lines(&self.preferences).map(|l| format!("- {l}\n")).collect()
+        memory::items(&self.preferences).iter().map(|l| format!("- {}\n", memory::indented(l))).collect()
     }
 }
 
@@ -73,13 +87,138 @@ fn end(s: &str, n: usize) -> String {
     if more == 0 { s.trim().into() } else { format!("…{}", s.chars().skip(more).collect::<String>().trim()) }
 }
 
+/// Writes in the background what is still unwritten.
+struct Clerk {
+    memory: Memory,
+    vision: Arc<Vision>,
+    ledger: Ledger,
+    log: Log,
+    lang: Lang,
+    busy: Arc<Mutex<[bool; 2]>>,
+}
+
+impl Clerk {
+    /// One after the other, until nothing is left. What could not be written stays where it is, for the next time there is something to
+    /// write or the program is started.
+    async fn work(self, tasks: bool) {
+        let mut vain: HashSet<PathBuf> = HashSet::new();
+        loop {
+            let next = {
+                let mut busy = self.busy.lock().unwrap();
+                let next = self.memory.unwritten().into_iter().find(|(p, u)| matches!(u, Unwritten::Task(_)) == tasks && !vain.contains(p) && vain.len() < VAIN);
+                // whoever has something new sees either that somebody is at it, who will look again, or that nobody is
+                busy[tasks as usize] = next.is_some();
+                next
+            };
+            let Some((path, what)) = next else { return };
+            let written = match what {
+                Unwritten::Words(w) => self.words(&path, w).await,
+                Unwritten::Task(t) => self.task(&path, t).await,
+            };
+            if !written {
+                vain.insert(path);
+            }
+        }
+    }
+
+    fn hold(&self) -> Option<Hold> {
+        let p = &self.vision.provider;
+        self.ledger.hold(afterwards::writer(p, &self.vision.auth), &p.tier, 0)
+    }
+
+    /// Whether there is something in it that the user wants from now on, or wants to be remembered.
+    async fn words(&self, path: &Path, w: Words) -> bool {
+        let tell = |text: &str| {
+            say!("◆ {text}");
+            ui::note(text);
+        };
+        let mut error = String::new();
+        for again in [false, true] {
+            let Some(hold) = self.hold() else { return false };
+            let (was, t0) = (self.memory.preferences(), Instant::now());
+            let change = self.vision.wishes(&was, &w.before, &w.words, hold).await;
+            let mut out = json!({"ms": t0.elapsed().as_millis() as u64, "again": again, "noticed": w.noticed});
+            // the numbers belong to the lines as they were
+            let change = change.and_then(|mut c| if self.memory.preferences() == was { Ok((c.spare_long(&was), memory::changed(&was, &c))) } else { Err("自定义指令刚被改过".into()) });
+            let (spared, (text, new, gone)) = match change {
+                Ok(c) => c,
+                Err(e) => {
+                    out["error"] = json!(e);
+                    self.log.ev("wishes", out);
+                    error = e;
+                    continue;
+                }
+            };
+            if !self.memory.take(path) {
+                return true;
+            }
+            (out["added"], out["removed"]) = (self.log.private(&new.join("\n")), self.log.private(&gone.join("\n")));
+            let failed = if new.is_empty() && gone.is_empty() { None } else { self.memory.set_preferences(&text).err() };
+            if let Some(e) = &failed {
+                out["error"] = json!(format!("{e:#}"));
+            }
+            self.log.ev("wishes", out);
+            let l = self.lang;
+            match failed {
+                Some(e) => {
+                    say!("！{e:#}");
+                    // the user has to make room for it; nothing they have written is shortened for that
+                    let full = memory::size(&memory::items(&text)) > MOST;
+                    tell(if full { l.pick("自定义指令已满，没有记下", "Custom instructions are full, not saved") } else { l.pick("自定义指令没有记下", "Custom instruction not saved") });
+                }
+                None if !new.is_empty() => tell(&format!("{}{}", l.pick("已记住：", "Remembered: "), clip(&new.join("；"), NOTE))),
+                None if !gone.is_empty() => tell(&format!("{}{}", l.pick("已去掉：", "Forgotten: "), clip(&gone.join("；"), NOTE))),
+                None if spared => tell(l.pick("较长的自定义指令请在设置里改", "Edit longer custom instructions in Settings")),
+                // most of what is said is about the task at hand, and nobody has asked for anything else
+                None if !w.noticed => {}
+                None if w.words.contains(HIDDEN) => tell(l.pick("密码和 key 不会记下", "Passwords and keys are not saved")),
+                None => tell(l.pick("自定义指令没有变化", "Custom instructions unchanged")),
+            }
+            return true;
+        }
+        if w.noticed {
+            say!("！{error}");
+            tell(self.lang.pick("自定义指令没有记下", "Custom instruction not saved"));
+            // it is tried again later, but the user has been told; unless they have cleared it meanwhile
+            if path.exists() {
+                let _ = self.memory.put_at(path, &Unwritten::Words(Words { noticed: false, ..w }));
+            }
+        }
+        false
+    }
+
+    /// What came of it all, in one sentence, if anybody may ever ask about it.
+    async fn task(&self, path: &Path, t: Over) -> bool {
+        let Some(hold) = self.hold() else { return false };
+        let t0 = Instant::now();
+        let note = self.vision.note(&t, hold).await;
+        let mut out = json!({"ms": t0.elapsed().as_millis() as u64, "steps": t.steps.len()});
+        let written = note.is_ok();
+        match note {
+            // cleared in the meantime, or somebody else was faster
+            Ok(_) if !self.memory.take(path) => {}
+            Ok(None) => out["note"] = json!(null),
+            Ok(Some(text)) => {
+                out["note"] = self.log.private(&text);
+                if let Err(e) = self.memory.record(&t, &text) {
+                    say!("！使用记录未写入：{e:#}");
+                    out["error"] = json!(format!("{e:#}"));
+                }
+            }
+            Err(e) => out["error"] = json!(e),
+        }
+        self.log.ev("note", out);
+        written
+    }
+}
+
 impl Agent {
     /// Before anything is asked: the user may have changed or cleared something in the meantime.
     pub(super) fn look_up_what_is_kept(&mut self) {
         let Some(m) = &self.kept.memory else { return };
         let stamp = m.stamp();
         if stamp != self.kept.stamp {
-            self.kept.preferences = m.preferences().chars().take(MOST).collect::<String>().trim().into();
+            self.kept.preferences = memory::used(&m.preferences()).into();
             self.kept.stamp = stamp;
         }
         let cleared = m.cleared();
@@ -132,100 +271,77 @@ impl Agent {
         if self.kept.memory.is_none() {
             return "failed: nothing can be kept here";
         }
-        self.kept.wish = Some(self.task.id);
+        self.kept.wish.set(Some(self.task.id));
         "ok, the program keeps it in the user's words and shows it to them"
     }
 
-    /// Work it in, once the user has said all of it and nobody else is at it.
-    pub(super) fn work_in(&mut self) {
-        let Some(id) = self.kept.wish.filter(|_| !self.kept.busy) else { return };
+    /// Hand it on, once the user has said all of it. When the task ends, that happens anyway.
+    pub(super) fn work_in(&self) {
         let quiet = self.task.last_heard.elapsed();
-        if id == self.task.id && (quiet < SETTLED || self.coming || self.listening() || self.task.open && quiet < NO_MORE) {
+        if self.kept.wish.get() != Some(self.task.id) || quiet < SETTLED || self.coming || self.listening() || self.task.open && quiet < NO_MORE {
             return;
         }
-        self.kept.wish = None;
-        let said: Vec<(u64, &str)> = self.past.iter().map(|p| &p.task).chain([&self.task]).map(|t| (t.id, t.heard.as_str())).collect();
-        // whatever has been cleared meanwhile is nothing to go by
-        let Some(at) = said.iter().position(|s| s.0 == id) else { return };
-        let heard = said[at].1;
-        let from = if self.kept.done.0 == id { heard.floor_char_boundary(self.kept.done.1) } else { 0 };
-        let (old, new) = heard.split_at(from);
+        self.hand_on(&self.task, self.task.heard.len());
+        self.write_up();
+    }
+
+    /// The words of this task that nobody has looked at yet, as far as this.
+    fn hand_on(&self, t: &Task, to: usize) {
+        let noticed = self.kept.wish.get() == Some(t.id);
+        if noticed {
+            self.kept.wish.set(None);
+        }
+        let Some(m) = &self.kept.memory else { return };
+        let all = &t.heard[..t.heard.floor_char_boundary(to)];
+        let (id, done) = self.kept.done.get();
+        let (old, new) = all.split_at(if id == t.id { all.floor_char_boundary(done) } else { 0 });
         if new.trim().is_empty() {
-            return; // the model has said it twice
+            return; // the model has noticed it twice
         }
-        let before = said[at.saturating_sub(TASKS_BEFORE)..at].iter().map(|s| s.1).chain([old]).filter(|s| !s.trim().is_empty()).map(|s| end(s, WORDS_BEFORE)).collect::<Vec<_>>().join("\n");
-        let (words, len) = (end(new, WORDS), heard.len());
-        self.kept.done = (id, len);
-        self.ask_wishes(before, words, false);
+        self.kept.done.set((t.id, all.len()));
+        let earlier = self.past.iter().skip(self.past.len().saturating_sub(TASKS_BEFORE)).map(|p| p.task.heard.as_str());
+        let before = earlier.chain([old]).filter(|s| !s.trim().is_empty()).map(|s| end(s, WORDS_BEFORE)).collect::<Vec<_>>().join("\n");
+        self.put(m, Unwritten::Words(Words { before: hide(&before), words: end(&hide(new), WORDS), noticed }));
     }
 
-    fn ask_wishes(&mut self, before: String, words: String, again: bool) {
-        let Some(m) = &self.kept.memory else { return };
-        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0) else { return };
-        self.kept.busy = true;
-        let (vision, tx, was, t0) = (self.vision.clone(), self.tx.clone(), m.preferences(), Instant::now());
-        tokio::spawn(async move {
-            let change = vision.wishes(&was, &before, &words, hold).await;
-            let _ = tx.send(Ev::Wishes(Wishes { ms: t0.elapsed().as_millis() as u64, again, before, words, was, change }));
-        });
+    fn put(&self, m: &Memory, u: Unwritten) {
+        if let Err(e) = m.put(&u) {
+            say!("！使用记录未写入：{e:#}");
+            self.log.ev("record_failed", json!({"error": format!("{e:#}")}));
+        }
     }
 
-    pub(super) fn on_wishes(&mut self, w: Wishes) {
-        self.kept.busy = false;
-        let Some(m) = &self.kept.memory else { return };
-        let now = m.preferences();
-        let mut out = json!({"ms": w.ms, "again": w.again});
-        // the numbers belong to the lines as they were
-        let change = w.change.and_then(|c| if now == w.was { Ok(c) } else { Err("偏好刚被改过".into()) });
-        let done = change.and_then(|c| {
-            let (text, new, gone) = memory::changed(&now, &c);
-            (out["added"], out["removed"]) = (self.log.private(&new.join("\n")), self.log.private(&gone.join("\n")));
-            if !(new.is_empty() && gone.is_empty()) {
-                m.set_preferences(&text).map_err(|e| format!("{e:#}"))?;
+    /// Have everything written that is still unwritten. Nobody waits for that.
+    pub(super) fn write_up(&self) {
+        let Some(m) = self.kept.memory.as_ref().filter(|_| !self.kept.leaving) else { return };
+        for tasks in [false, true] {
+            if std::mem::replace(&mut self.kept.busy.lock().unwrap()[tasks as usize], true) {
+                continue;
             }
-            Ok((new, gone))
-        });
-        if let Err(e) = &done {
-            out["error"] = json!(e);
+            let clerk = Clerk { memory: m.clone(), vision: self.vision.clone(), ledger: self.ledger.clone(), log: self.log.clone(), lang: self.cfg.lang(), busy: self.kept.busy.clone() };
+            tokio::spawn(clerk.work(tasks));
         }
-        self.log.ev("wishes", out);
-        let l = self.cfg.lang();
-        let note = match done {
-            Ok((new, gone)) if new.is_empty() && gone.is_empty() && memory::hide(&w.words) != w.words => l.pick("密码和 key 不会记下", "Passwords and keys are not saved").to_string(),
-            Ok((new, gone)) if new.is_empty() && gone.is_empty() => l.pick("偏好没有变化", "Preferences unchanged").to_string(),
-            Ok((new, gone)) if new.is_empty() => format!("{}{}", l.pick("已去掉：", "Forgotten: "), clip(&gone.join("；"), NOTE)),
-            Ok((new, _)) => format!("{}{}", l.pick("已记住：", "Remembered: "), clip(&new.join("；"), NOTE)),
-            Err(_) if !w.again => return self.ask_wishes(w.before, w.words, true),
-            Err(e) => {
-                say!("！{e}");
-                l.pick("偏好没有记下", "Preference not saved").into()
-            }
-        };
-        say!("◆ {note}");
-        ui::note(&note);
     }
 
     // ---- what was done ----
 
     /// All of it is there when a task ends. What was typed is not kept.
-    pub(super) fn put_on_record(&self, t: &Task, ending: &'static str) {
-        let Some(m) = self.kept.memory.as_ref().filter(|m| m.records() && !self.practice && !t.steps.is_empty()) else { return };
-        let at = |i: Instant| Local::now() - TimeDelta::from_std(i.elapsed()).unwrap_or_default();
-        let to: DateTime<Local> = at(t.touched);
-        let from = t.begun.map_or(to, |b| at(b.0).min(to));
-        let acts: Vec<&Action> = t.steps.iter().filter(|s| !s.mark && s.result.starts_with(DONE)).flat_map(|s| &s.acts).collect();
-        let mut opened: Vec<String> = vec![];
-        for a in &acts {
-            if let Action::OpenApp { name } = a && !opened.contains(name) {
-                opened.push(name.clone());
-            }
+    /// `to`: so much of it, in words and steps. What was another task before that stands on record already.
+    pub(super) fn put_on_record(&self, t: &Task, to: (usize, usize), ending: &str) {
+        let Some(m) = self.kept.memory.as_ref().filter(|_| !self.practice) else { return };
+        self.hand_on(t, to.0);
+        let steps = t.steps.get(t.recorded.1..to.1).unwrap_or_default();
+        let said = t.heard.get(t.recorded.0..to.0).unwrap_or(&t.heard);
+        if m.records() && !steps.is_empty() && !said.trim().is_empty() {
+            let at = |i: Instant| Local::now() - TimeDelta::from_std(i.elapsed()).unwrap_or_default();
+            let to: DateTime<Local> = at(t.finished.unwrap_or(t.touched));
+            let from = t.begun.map_or(to, |b| at(b.0).min(to));
+            let done = steps.iter().filter(|s| !s.mark && s.result.starts_with(DONE));
+            let acts = done.flat_map(|s| s.acts.iter().filter_map(|a| afterwards::step(a, s.what.as_deref()))).collect();
+            let texts = steps.iter().filter(|s| ["take_note(", "reply("].iter().any(|k| s.text.starts_with(k))).filter_map(|s| s.words.clone()).collect();
+            self.put(m, Unwritten::Task(Over::new(from, to, t.called.as_deref(), said, acts, texts, ending)));
         }
-        let words = |kind: &str| t.steps.iter().filter(|s| s.text.starts_with(kind)).filter_map(|s| s.words.clone()).collect();
-        let e = Entry { said: t.heard.clone(), name: t.called.clone(), opened, steps: acts.len(), notes: words("take_note("), answers: words("reply("), ending };
-        if let Err(e) = m.record(from, to, &e) {
-            say!("！使用记录未写入：{e:#}");
-            self.log.ev("record_failed", json!({"error": format!("{e:#}")}));
-        }
+        self.write_up();
     }
 
     /// The model wants to know what the user did on these days.

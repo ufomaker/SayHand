@@ -2,6 +2,7 @@
 //! https://developers.openai.com/siwc for the flow (OAuth with PKCE, dynamic registration, a loopback redirect).
 //! The access token lasts an hour and is renewed here. Tokens are kept in memory and in one file encrypted with DPAPI.
 //! No type here has Debug, so none can end up in a log by accident.
+use crate::fast::{Fast, is_fast};
 use crate::wincrypt;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -14,7 +15,6 @@ use std::fs::{File, OpenOptions};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -173,23 +173,25 @@ impl Store {
 }
 
 /// What went wrong, in the words of the server. Its answers come in several shapes.
-struct Trouble {
-    code: String,
-    param: String,
-    text: String,
+pub struct Trouble {
+    pub code: String,
+    pub param: String,
+    pub text: String,
 }
 
-fn trouble(v: &Value) -> Trouble {
+pub fn trouble(v: &Value) -> Trouble {
     let e = if v["error"].is_object() { &v["error"] } else { v };
     let first = |keys: &[&str]| keys.iter().find_map(|k| e[k].as_str()).unwrap_or("").to_string();
     Trouble { code: first(&["code", "error", "type"]), param: first(&["param"]), text: first(&["message", "error_description", "detail"]) }
 }
 
+const NOT_ELIGIBLE: &str = "subscription_sharing_user_not_eligible";
+
 /// Errors after which asking again is of no use until the user has done something.
 fn final_word(code: &str) -> Option<String> {
     Some(match code {
         "subscription_sharing_usage_limit_exceeded" => format!("ChatGPT 订阅额度已用完，或达到为本程序设置的上限：{USAGE}"),
-        "subscription_sharing_user_not_eligible" => "该 ChatGPT 账号或工作区不支持在第三方程序中使用订阅".into(),
+        NOT_ELIGIBLE => "该 ChatGPT 账号或工作区不支持在第三方程序中使用订阅".into(),
         "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => {
             format!("登录时未授权使用订阅，{LOGIN} 并在网页上同意")
         }
@@ -226,8 +228,10 @@ pub struct Plan {
     renewing: tokio::sync::Mutex<Option<Instant>>,
     /// Why no more requests are sent.
     stop: Mutex<Option<String>>,
-    /// The server did not want to hear about a faster tier.
-    plain: AtomicBool,
+    /// Whether this plan has the fast tier.
+    pub fast: Fast,
+    /// The models that come with a list of tiers, and whether the fast one is on it.
+    tiers: Mutex<Vec<(String, bool)>>,
 }
 
 impl Plan {
@@ -243,7 +247,7 @@ impl Plan {
 
     fn with(store: Store, saved: Saved) -> Result<Arc<Self>> {
         let (renewing, stop) = (tokio::sync::Mutex::new(None), Mutex::new(None));
-        Ok(Arc::new(Self { http: http()?, renew_at: TOKEN.into(), store, saved: Mutex::new(saved), renewing, stop, plain: AtomicBool::new(false) }))
+        Ok(Arc::new(Self { http: http()?, renew_at: TOKEN.into(), store, saved: Mutex::new(saved), renewing, stop, fast: Fast::default(), tiers: Mutex::default() }))
     }
 
     /// The header for the next request. Renews the token early and in the background, so that no request has to wait for it.
@@ -262,6 +266,20 @@ impl Plan {
             });
         }
         bearer(&self.saved.lock().unwrap().access)
+    }
+
+    /// Get a new token although the old one is still good: that one may be from before the user changed something in the account. OpenAI does not
+    /// say whether a token knows of the plan or not. Ok(false): it is too early for that.
+    pub async fn renew_early(&self) -> Result<bool> {
+        let used = {
+            let s = self.saved.lock().unwrap();
+            if now() < s.renew_from {
+                return Ok(false);
+            }
+            s.access.clone()
+        };
+        self.renew(&used).await?;
+        Ok(true)
     }
 
     async fn renew_quietly(&self) -> Result<()> {
@@ -328,20 +346,24 @@ impl Plan {
         *self.stop.lock().unwrap() = None;
     }
 
-    /// The same request in the form the plan takes: no plain text as input, functions only in a group, `priority` for the fast tier.
+    /// The same request in the form the plan takes: no plain text as input, no limit for the answer, functions only in a group, `priority` for the
+    /// fast tier.
     /// Err: nothing more is to be sent, and why.
     pub fn fit(&self, body: &mut Value) -> Result<()> {
         if let Some(why) = self.stopped() {
             bail!(why);
         }
         let b = body.as_object_mut().context("请求格式错误")?;
-        if let Some(text) = b["input"].as_str() {
-            b["input"] = json!([{"role": "user", "content": text}]);
+        if let Some(text) = b.get("input").and_then(Value::as_str) {
+            let text = json!([{"role": "user", "content": text}]);
+            b.insert("input".into(), text);
         }
-        let all = b["tools"].take();
-        b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
-        let fast = b.remove("service_tier").is_some_and(|t| t == "fast" || t == "priority");
-        if fast && !self.plain.load(Relaxed) {
+        b.remove("max_output_tokens");
+        if let Some(all) = b.remove("tools") {
+            b.insert("tools".into(), json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]));
+        }
+        let fast = b.remove("service_tier").is_some_and(|t| t.as_str().is_some_and(is_fast));
+        if fast && !self.fast.off() {
             b.insert("service_tier".into(), json!("priority"));
         }
         Ok(())
@@ -354,20 +376,17 @@ impl Plan {
 
     /// An error that came on an open connection. Err if nothing more should be sent.
     pub fn told(&self, error: &Value) -> Result<()> {
-        let t = trouble(error);
-        if t.param.contains("service_tier") {
-            self.plain.store(true, Relaxed);
-        }
-        self.hear(&t.code)
+        self.fast.refused(error);
+        self.hear(&trouble(error).code)
     }
 
     /// The server refused a request. Ok(true): it was put right, send it again. Err: what to tell the user.
     pub async fn refused(&self, status: StatusCode, answer: &str, body: &mut Value, used: &HeaderValue, renewed: &mut bool) -> Result<bool> {
-        let t = trouble(&serde_json::from_str(answer).unwrap_or(Value::Null));
+        let error = serde_json::from_str(answer).unwrap_or(Value::Null);
+        let t = trouble(&error);
         self.hear(&t.code)?;
-        if status == StatusCode::BAD_REQUEST && t.param.contains("service_tier") {
-            self.plain.store(true, Relaxed);
-            return Ok(body.as_object_mut().is_some_and(|b| b.remove("service_tier").is_some()));
+        if status == StatusCode::BAD_REQUEST && self.fast.refused(&error) {
+            return Ok(self.fast.leave_out(body));
         }
         if status == StatusCode::UNAUTHORIZED {
             if std::mem::replace(renewed, true) {
@@ -397,7 +416,22 @@ impl Plan {
             let t = trouble(&v);
             bail!("无法获取模型列表：HTTP {st} {} {}", t.code, self.redact(&t.text));
         }
+        *self.tiers.lock().unwrap() = with_tiers(&v);
         listed(&v)
+    }
+
+    /// Whether the fast tier is named with this model. None: the list has not come, or says nothing about tiers.
+    pub fn lists_fast(&self, model: &str) -> Option<bool> {
+        self.tiers.lock().unwrap().iter().find(|(m, _)| m == model).map(|(_, fast)| *fast)
+    }
+
+    /// Whether this account may be used here at all, as far as the service says so without being asked for work: a workspace may not allow it.
+    /// Anything else that goes wrong is no reason to turn the user away.
+    pub async fn allowed(self: &Arc<Self>) -> Result<()> {
+        match tokio::time::timeout(Duration::from_secs(8), self.models()).await {
+            Ok(Err(e)) if format!("{e:#}").contains(NOT_ELIGIBLE) => bail!(final_word(NOT_ELIGIBLE).unwrap_or_default()),
+            _ => Ok(()),
+        }
     }
 
     pub fn redact(&self, s: &str) -> String {
@@ -410,6 +444,12 @@ fn listed(v: &Value) -> Result<Vec<(String, String)>> {
     let all = v["models"].as_array().context("模型列表格式未知")?;
     let shown = all.iter().filter(|m| m["visibility"] == "list");
     Ok(shown.filter_map(|m| Some((m["slug"].as_str()?.into(), m["display_name"].as_str().unwrap_or("").into()))).collect())
+}
+
+/// Each model with a list of tiers, and whether the fast one is there. OpenAI's own Codex goes by the same list.
+fn with_tiers(v: &Value) -> Vec<(String, bool)> {
+    let fast = |m: &Value| Some((m["slug"].as_str()?.into(), m["service_tiers"].as_array()?.iter().any(|t| t["id"].as_str().is_some_and(is_fast))));
+    v["models"].as_array().into_iter().flatten().filter_map(fast).collect()
 }
 
 async fn post(http: &Client, url: &str, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -658,13 +698,16 @@ pub async fn logout() -> Result<()> {
     Ok(())
 }
 
-pub fn registered() -> bool {
-    Store::usual().and_then(|store| store.load()).is_ok_and(|s| s.is_some_and(|s| !s.client.is_empty()))
-}
-
 /// Somebody is signed in and has agreed to the use of the plan. Does not go online.
 pub fn signed_in() -> bool {
     Plan::open().is_ok()
+}
+
+/// Whose account it is, as the user knows it; empty if that was not told. None: nobody is signed in.
+pub fn mail() -> Option<String> {
+    let p = Plan::open().ok()?;
+    let s = p.saved.lock().unwrap();
+    Some(s.email.clone())
 }
 
 /// One line for `check`; does not go online.
@@ -678,6 +721,7 @@ pub fn status() -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fast::Why;
 
     /// A small web server on this machine. `f` gets each request (head and body) and says what to answer.
     pub async fn server(f: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> String {
@@ -728,6 +772,25 @@ pub mod tests {
         let mut p = Plan::with(store, s).unwrap();
         Arc::get_mut(&mut p).unwrap().renew_at = renew_at.into();
         p
+    }
+
+    #[tokio::test]
+    async fn a_new_token_can_be_had_before_the_old_one_ends() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = n.clone();
+        let url = server(move |_| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            (200, json!({"access_token": format!("new{n}"), "refresh_token": "r2", "token_type": "Bearer", "expires_in": 3600, "earliest_refresh_at": if n == 2 { now() + 1800 } else { 0 }}).to_string())
+        })
+        .await;
+        let (p, dir) = signed_in("early", 3000, &url);
+        p.bearer().await.unwrap();
+        assert_eq!(token(&p), "old", "it would do for a long time");
+        assert!(p.renew_early().await.unwrap() && token(&p) == "new1");
+        assert!(p.renew_early().await.unwrap() && token(&p) == "new2");
+        assert!(!p.renew_early().await.unwrap() && token(&p) == "new2", "OpenAI has said that it is too early");
+        assert_eq!((n.load(std::sync::atomic::Ordering::SeqCst), token(&again(&dir, &url))), (2, "new2".into()), "and it is kept");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn token(p: &Plan) -> String {
@@ -892,6 +955,26 @@ pub mod tests {
         assert_eq!(wait.await.unwrap().unwrap(), ("c1".into(), "oaiapp_1".into()));
     }
 
+    #[tokio::test]
+    async fn a_refused_fast_tier_is_told_once() {
+        let (plan, dir) = signed_in("slowed", 3600, "");
+        let mut b = json!({"service_tier": "fast"});
+        plan.fit(&mut b).unwrap();
+        assert!(b["service_tier"] == "priority" && plan.fast.news().is_none());
+        let error = json!({"code": "unsupported", "param": "service_tier", "message": "not on this plan"});
+        let (used, no) = (bearer("old").unwrap(), json!({"error": error}).to_string());
+        assert!(plan.refused(StatusCode::BAD_REQUEST, &no, &mut b, &used, &mut false).await.unwrap() && b.get("service_tier").is_none());
+        assert_eq!(plan.fast.news(), Some((Some(Why::Refused), "unsupported not on this plan".into())));
+        // the same again on the open connection is nothing new
+        plan.told(&error).unwrap();
+        assert_eq!(plan.fast.news(), None);
+        // and it is not asked for again
+        let mut b = json!({"service_tier": "fast"});
+        plan.fit(&mut b).unwrap();
+        assert!(b.get("service_tier").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn answers_of_the_server_are_understood_in_every_shape() {
         let c = |v: Value| trouble(&v).code;
@@ -902,6 +985,8 @@ pub mod tests {
         let m = json!({"models": [{"slug": "gpt-6.1-terra", "display_name": "Terra", "visibility": "list"}, {"slug": "x", "display_name": "X", "visibility": "hide"}]});
         assert_eq!(listed(&m).unwrap(), [("gpt-6.1-terra".to_string(), "Terra".to_string())]);
         assert!(listed(&json!({"data": []})).is_err());
+        let m = json!({"models": [{"slug": "a", "service_tiers": [{"id": "priority", "name": "Fast"}]}, {"slug": "b", "service_tiers": []}, {"slug": "c"}]});
+        assert_eq!(with_tiers(&m), [("a".to_string(), true), ("b".to_string(), false)], "of the last one nothing is known");
     }
 
     #[test]
@@ -994,6 +1079,7 @@ pub mod tests {
 
         // 4. Mock token refresh + Vision Responses endpoint (tests priority tier, namespace:pc, 401 rotation, revoke)
         let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        use std::sync::atomic::Ordering::Relaxed;
         let saw_priority = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_namespace = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_revoke = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1057,9 +1143,9 @@ pub mod tests {
             quality: 80,
             prompts: Arc::new(Prompts::default()),
             case: Case {
-                screens: false, small: false, parts: false, twice: false, ahead: false,
+                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
-                memory: false, records: false, english: false,
+                memory: false, records: false, english: false, short_wait: false, wipe_step: false,
             },
             line: None,
         };

@@ -2,7 +2,7 @@
 use crate::frame::{Frame, FrameStore};
 use crate::displays::{Display, View};
 use anyhow::{Context, Result, bail};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -20,6 +20,8 @@ struct Duplicator {
     turn: DXGI_MODE_ROTATION,
     /// Nothing delivered yet: the first picture is taken even if Windows reports no new content.
     fresh: bool,
+    /// The first picture, if there was nothing on it.
+    empty: Option<Frame>,
     ctx: ID3D11DeviceContext,
     dev: ID3D11Device,
     dup: IDXGIOutputDuplication,
@@ -97,6 +99,17 @@ fn upright(px: Vec<u8>, w: u32, h: u32, turn: DXGI_MODE_ROTATION) -> (Vec<u8>, u
     (out, w, h)
 }
 
+/// Black all over. A display that has just been opened may deliver that although there is something on it.
+fn blank(bgra: &[u8]) -> bool {
+    bgra.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3])
+}
+
+/// Whether the first picture is taken the other way now. That one counts whatever is on it, so a screen that is really black is not waited for.
+fn other_way(fresh: bool, empty: bool, open_for: Duration) -> bool {
+    // a display that shows nothing new may never deliver a first picture
+    fresh && (empty || open_for > Duration::from_millis(150))
+}
+
 impl Duplicator {
     fn new(at: Display, index: usize) -> Result<Self> {
         let (adapter, output) = output(&at)?;
@@ -115,7 +128,7 @@ impl Duplicator {
             )?;
             let dev: ID3D11Device = dev.context("D3D11 设备创建失败")?;
             let dup = output.DuplicateOutput(&dev).context("桌面复制不可用")?;
-            Ok(Self { at, index, turn: dup.GetDesc().Rotation, fresh: true, ctx: ctx.context("D3D11 上下文创建失败")?, dev, dup, staging: None })
+            Ok(Self { at, index, turn: dup.GetDesc().Rotation, fresh: true, empty: None, ctx: ctx.context("D3D11 上下文创建失败")?, dev, dup, staging: None })
         }
     }
 
@@ -129,9 +142,16 @@ impl Duplicator {
             }
             // LastPresentTime == 0: only the pointer moved
             let frame = if info.LastPresentTime != 0 || self.fresh { res.map(|r| self.read(&r.cast()?)).transpose() } else { Ok(None) };
-            self.fresh &= !matches!(frame, Ok(Some(_)));
             self.dup.ReleaseFrame()?;
-            frame
+            match frame? {
+                Some(f) if self.fresh && blank(&f.bgra) => self.empty = Some(f),
+                Some(f) => {
+                    self.fresh = false;
+                    return Ok(Some(f));
+                }
+                None => {}
+            }
+            Ok(None)
         }
     }
 
@@ -171,12 +191,64 @@ impl Duplicator {
     }
 }
 
+/// Where the pictures come from.
+enum Source {
+    Fast(Duplicator),
+    /// Through GDI, over and over again, for a graphics card that does not let this program duplicate the display.
+    Slow { at: Display, index: usize },
+}
+
+/// How long it takes from one picture through GDI to the next. Each of them is copied as a whole, whether something has changed or not.
+const SLOW_GAP: Duration = Duration::from_millis(100);
+
+/// On a PC with two graphics cards, Windows may run this program on the one the display does not belong to. Asking again does not help then.
+fn unsupported(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code() == DXGI_ERROR_UNSUPPORTED)
+}
+
+impl Source {
+    fn new(at: Display, index: usize) -> Result<Self> {
+        match Duplicator::new(at, index) {
+            Ok(d) => Ok(Self::Fast(d)),
+            Err(e) if unsupported(&e) => {
+                if gdi(&at, index).is_none() {
+                    return Err(e.context("GDI 也截不到"));
+                }
+                Ok(Self::Slow { at, index })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// What the user should know about it.
+#[derive(Debug, PartialEq)]
+pub enum News {
+    /// The usual way does not work on this PC, the slow one does.
+    Slow,
+    /// There has not been a single picture yet, and why.
+    Nothing(String),
+}
+
+/// If there is no picture by then, the user is told.
+const NOTHING_AFTER: Duration = Duration::from_secs(3);
+
 /// Capture runs only while this exists.
-pub struct Capture(Arc<AtomicBool>);
+pub struct Capture {
+    stop: Arc<AtomicBool>,
+    news: Arc<Mutex<Vec<News>>>,
+}
+
+impl Capture {
+    /// Everything is told once.
+    pub fn news(&self) -> Vec<News> {
+        std::mem::take(&mut *self.news.lock().unwrap())
+    }
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -185,11 +257,13 @@ const LIST_AGAIN: Duration = Duration::from_secs(1);
 
 /// Captures the display the view wants, and moves the view along with the window in front.
 pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
-    let stop = Arc::new(AtomicBool::new(false));
-    let s = stop.clone();
+    let capture = Capture { stop: Arc::default(), news: Arc::default() };
+    let (s, news) = (capture.stop.clone(), capture.news.clone());
     std::thread::spawn(move || {
         let gap = Duration::from_millis(1000 / fps.clamp(5, 60) as u64);
-        let mut told = false;
+        let tell = |n: News| news.lock().unwrap().push(n);
+        // nothing is told twice; `seen`: there has been a picture
+        let (begun, mut told, mut told_slow, mut told_nothing, mut seen) = (Instant::now(), false, false, false, false);
         let renew = || {
             let new = view.renew(crate::displays::list());
             if new {
@@ -199,21 +273,28 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
         };
         'open: while !s.load(Ordering::Relaxed) {
             renew();
-            let (fg, on) = crate::displays::front(&view.displays());
-            view.follow(fg, on);
+            view.look();
             let want = view.want();
-            let mut d = match Duplicator::new(view.displays()[want], want) {
+            let mut d = match Source::new(view.displays()[want], want) {
                 Ok(d) => d,
                 Err(e) => {
                     // the secure desktop (UAC, lock screen) refuses capture for a while
                     if !std::mem::replace(&mut told, true) {
                         crate::say!("截屏不可用：{e:#}");
                     }
+                    if !seen && !told_nothing && begun.elapsed() > NOTHING_AFTER {
+                        told_nothing = true;
+                        tell(News::Nothing(format!("{e:#}")));
+                    }
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
                 }
             };
-            told = false;
+            (told, seen) = (false, true);
+            if matches!(d, Source::Slow { .. }) && !std::mem::replace(&mut told_slow, true) {
+                crate::say!("这台电脑不让本程序用快速方式截屏（0x887A0004），改用 GDI，每秒最多 10 张");
+                tell(News::Slow);
+            }
             let opened = Instant::now();
             let mut listed = opened;
             while !s.load(Ordering::Relaxed) {
@@ -223,19 +304,29 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
                         continue 'open;
                     }
                 }
-                let (fg, on) = crate::displays::front(&view.displays());
-                if view.follow(fg, on).is_some() || view.want() != want {
+                if view.look().is_some() || view.want() != want {
                     continue 'open;
                 }
                 let t = Instant::now();
+                let d = match &mut d {
+                    Source::Fast(d) => d,
+                    Source::Slow { at, index } => {
+                        // none for a while: the secure desktop is in front. What there is to do about it is found out above
+                        let Some(f) = gdi(at, *index) else { continue 'open };
+                        if store.latest().is_none_or(|l| l.display != f.display || l.bgra != f.bgra) {
+                            store.push(f);
+                        }
+                        std::thread::sleep(SLOW_GAP.saturating_sub(t.elapsed()));
+                        continue;
+                    }
+                };
                 match d.next(Duration::from_millis(50)) {
                     Ok(Some(f)) => {
                         store.push(f);
                         std::thread::sleep(gap.saturating_sub(t.elapsed()));
                     }
-                    Ok(None) if d.fresh && opened.elapsed() > Duration::from_millis(150) => {
-                        // a display that shows nothing new may never deliver a first picture
-                        if let Some(f) = gdi(&d.at, want) {
+                    Ok(None) if other_way(d.fresh, d.empty.is_some(), opened.elapsed()) => {
+                        if let Some(f) = gdi(&d.at, want).or_else(|| d.empty.take()) {
                             store.push(f);
                         }
                         d.fresh = false;
@@ -246,7 +337,7 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
             }
         }
     });
-    Capture(stop)
+    capture
 }
 
 #[cfg(test)]
@@ -255,6 +346,69 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 
     /// The picture as the user sees it is turned into the one Windows delivers, by the rule in Microsoft's own sample, and has to come back.
+    #[test]
+    fn only_a_card_that_cannot_do_it_at_all_goes_the_slow_way() {
+        let error = |code| anyhow::Error::from(windows::core::Error::from_hresult(code)).context("桌面复制不可用");
+        assert!(unsupported(&error(DXGI_ERROR_UNSUPPORTED)) && format!("{:#}", error(DXGI_ERROR_UNSUPPORTED)).contains("0x887A0004"));
+        // UAC, the lock screen, another program that captures: these pass
+        for code in [DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, windows::Win32::Foundation::E_ACCESSDENIED] {
+            assert!(!unsupported(&error(code)));
+        }
+        assert!(!unsupported(&anyhow::anyhow!("未找到显示器")));
+    }
+
+    #[test]
+    fn an_empty_first_picture_is_replaced_and_a_black_screen_is_not_waited_for() {
+        let mut px = vec![0u8; 64 * 4];
+        assert!(blank(&px));
+        px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        assert!(blank(&px), "whatever the fourth byte says");
+        px[4 * 63] = 1;
+        assert!(!blank(&px), "a single dot is something");
+
+        let ms = Duration::from_millis;
+        assert!(other_way(true, true, ms(0)), "at once");
+        assert!(!other_way(true, false, ms(100)) && other_way(true, false, ms(151)), "nothing at all has come: not for ever");
+        assert!(!other_way(false, true, ms(9000)), "only the first one; a film may turn black later");
+    }
+
+    /// How often the first picture is empty, and whether what is taken instead has something on it. Nothing is kept.
+    #[test]
+    #[ignore = "takes pictures of the real screen"]
+    fn first_pictures_of_the_real_displays() {
+        for (i, at) in crate::displays::list().iter().enumerate() {
+            let (mut empty, mut black, mut ms) = (0, 0, vec![]);
+            for _ in 0..10 {
+                let (t, mut d) = (Instant::now(), Duplicator::new(*at, i).unwrap());
+                let opened = Instant::now();
+                let f = loop {
+                    match d.next(Duration::from_millis(50)).unwrap() {
+                        Some(f) => break f,
+                        None if other_way(d.fresh, d.empty.is_some(), opened.elapsed()) => break gdi(at, i).unwrap(),
+                        None => {}
+                    }
+                };
+                empty += d.empty.is_some() as u32;
+                black += blank(&f.bgra) as u32;
+                ms.push(t.elapsed().as_millis());
+            }
+            println!("{}x{} at {},{}: {empty} of 10 empty at first, {black} black in the end, ms {ms:?}", at.w, at.h, at.x, at.y);
+            assert_eq!(black, 0);
+        }
+    }
+
+    /// Only the time it takes is shown, nothing is kept.
+    #[test]
+    #[ignore = "takes pictures of the real screen"]
+    fn pictures_through_gdi_take_this_long() {
+        for (i, d) in crate::displays::list().iter().enumerate() {
+            let t = Instant::now();
+            let n = (0..20).filter(|_| gdi(d, i).is_some()).count();
+            println!("{}x{}: {n} of 20, {:.0} ms each", d.w, d.h, t.elapsed().as_secs_f64() * 50.0);
+            assert_eq!(n, 20);
+        }
+    }
+
     #[test]
     fn pictures_of_turned_displays_are_put_upright() {
         // an odd shape, larger than one square, and every pixel different

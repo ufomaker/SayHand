@@ -1,13 +1,13 @@
 //! An open microphone without Live: what is sent and when, what the words lead to, and who has to agree before anything is done.
 use super::*;
-use crate::config::Api;
+use crate::config::{Api, Pace};
 use crate::transcriber::{Transcriber, tests as service};
 use crate::voice::{self, tests::noise};
 
 fn open(name: &str) -> Rig {
     let mut r = rig(name);
     r.a.hearing = Hearing::Open(Arc::new(Transcriber::new(service::to(Api::DeepSeek, "http://127.0.0.1:9/"), Key::fake("k")).unwrap()));
-    r.a.cfg.provider.ahead = true;
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (Api::DeepSeek, Pace::Fast, true);
     // it has been listening for a while
     r.a.deaf_until -= Duration::from_secs(60);
     r
@@ -25,7 +25,7 @@ impl Rig {
     /// Whether all of it so far was meant for us, and whether it is enough to begin with.
     fn verdict(&mut self, meant: f64, clear: bool) {
         let (task, heard) = (self.a.task.id, self.a.task.heard.len());
-        self.a.on(Ev::Meant(Meant { task, heard, again: false, ms: 400, meant: Ok(meant), clear }));
+        self.a.on(Ev::Meant(Meant { task, heard, again: false, aside: false, ms: 400, meant: Ok(meant), clear }));
         self.a.on_tick();
     }
     /// Why each question with a picture was asked, and whether its answer still has to wait.
@@ -126,14 +126,14 @@ async fn a_verdict_counts_only_for_all_of_the_words() {
     r.said("他说", 500, true);
     let (task, heard) = (r.a.task.id, r.a.task.heard.len());
     r.said("把窗口关了", 500, false);
-    r.a.on(Ev::Meant(Meant { task, heard, again: false, ms: 400, meant: Ok(0.99), clear: true }));
+    r.a.on(Ev::Meant(Meant { task, heard, again: false, aside: false, ms: 400, meant: Ok(0.99), clear: true }));
     assert_eq!(r.asked_now(), [("ahead", true)], "asked with all of them, and still waiting");
     assert!(r.a.task.heard == "他说把窗口关了" && !r.a.task.engaged);
     // no answer: asked once more, and then it is not for us
     let heard = r.a.task.heard.len();
-    r.a.on(Ev::Meant(Meant { task, heard, again: false, ms: 2000, meant: Err("超时".into()), clear: true }));
+    r.a.on(Ev::Meant(Meant { task, heard, again: false, aside: false, ms: 2000, meant: Err("超时".into()), clear: true }));
     assert_eq!(r.asked_now(), [("ahead", true)]);
-    r.a.on(Ev::Meant(Meant { task, heard, again: true, ms: 2000, meant: Err("超时".into()), clear: true }));
+    r.a.on(Ev::Meant(Meant { task, heard, again: true, aside: false, ms: 2000, meant: Err("超时".into()), clear: true }));
     assert!(r.a.flights.is_empty() && !r.a.task.engaged);
 }
 
@@ -142,7 +142,7 @@ async fn nobody_has_paused_while_somebody_speaks() {
     let mut r = open("open-more");
     r.a.cfg.live.ask_every_ms = 0;
     r.said("帮我在那个", 900, true);
-    assert!(r.log().contains("still talking"), "{}", r.log());
+    assert!(r.log().contains("somebody is speaking right now"), "{}", r.log());
     r.verdict(0.99, false);
     for _ in 0..3 {
         r.a.on_tick();
@@ -158,6 +158,215 @@ async fn nobody_has_paused_while_somebody_speaks() {
     r.verdict(0.99, false);
     later_on(&mut r, 3000);
     assert_eq!(r.asked_now(), [("ahead", false)]);
+}
+
+/// The same with another model at work: with a ChatGPT plan, or one that the user has brought along.
+fn open_for(name: &str, api: Api) -> Rig {
+    let mut r = open(name);
+    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (api, Pace::Fast, false);
+    r
+}
+
+#[tokio::test]
+async fn with_another_model_at_work_what_was_said_was_said_to_us() {
+    for (name, api) in [("open-plan", Api::OpenAi), ("open-own", Api::Custom)] {
+        let mut r = open_for(name, api);
+        r.said("点一下这个按钮。", 900, false);
+        assert_eq!(r.asked_now(), [("speech", false)], "{name}: at once, and nobody is asked whether it was meant for us");
+        let id = r.flight();
+        r.reply(id, CLICK);
+        assert_eq!(r.presses(), ["click(100, 100)"]);
+        assert!(!r.written().contains("\"meant\"") && r.written().contains("\"decision\""));
+        // it is not a request at all: that is for the model to say, and then nothing has happened
+        let mut r = open_for(&format!("{name}-talk"), api);
+        r.said("晚上吃什么。", 900, false);
+        r.wait_answer(WaitFor::User);
+        r.silence(2500);
+        assert!(r.presses().is_empty() && r.asked_now().is_empty(), "{name}: and it is not asked again because nobody says anything: {:?}", r.asked_now());
+        assert!(r.a.bar().is_none_or(|b| b.text == "聆听中"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_plan_comes_first_where_one_is_needed() {
+    let hard = |r: &mut Rig, hard| {
+        let (task, steps) = (r.a.task.id, r.a.task.steps.len());
+        r.a.on(Ev::Weighed(Weighed { task, steps, ms: 300, hard }));
+    };
+    let thinks = |r: &Rig| r.a.flights.values().filter(|f| !f.quick && !f.used).map(|f| (f.think, f.ahead.is_some())).collect::<Vec<_>>();
+    const LONG: &str = "查一下明天去上海的高铁，挑最便宜的那班。";
+    // with DeepSeek it is not even known yet whether it was meant for us
+    let mut r = open("open-plan-first");
+    r.said(LONG, 900, false);
+    assert_eq!((thinks(&r), r.a.task.weighed), (vec![(false, true)], LONG.len()));
+    hard(&mut r, Ok(true));
+    assert_eq!(thinks(&r), [(true, true)]);
+    assert!(r.a.notes("speech", true, false).contains("先把整条路想一遍"));
+    r.verdict(0.99, true);
+    assert_eq!(thinks(&r), [(true, false)]);
+    // the first step is on its way already: then the next one is thought about
+    let mut r = open_for("open-plan-late", Api::Custom);
+    r.said(LONG, 900, false);
+    let id = r.flight();
+    r.reply(id, CLICK);
+    hard(&mut r, Ok(true));
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    r.done(true);
+    r.a.ask("next step");
+    assert!(!thinks(&r).is_empty() && thinks(&r).iter().all(|t| *t == (true, false)), "{:?}", thinks(&r));
+    // more is said before anything has come of it: the plan is still wanted
+    let mut r = open_for("open-plan-more-words", Api::Custom);
+    r.said(LONG, 900, false);
+    hard(&mut r, Ok(true));
+    r.said("要靠窗的。", 900, false);
+    assert!(r.a.task.think && !thinks(&r).is_empty() && thinks(&r).iter().all(|t| t.0), "{:?}", thinks(&r));
+    // it turns around, or is called off: that is another matter
+    r.said("不对，先打开记事本。", 900, false);
+    assert!(thinks(&r).iter().all(|t| !t.0), "{:?}", thinks(&r));
+    assert_eq!(r.a.task.weighed, r.a.task.heard.len(), "and it is asked about all of it");
+    hard(&mut r, Ok(true));
+    r.a.task.last_heard -= Duration::from_secs(3);
+    r.said("停。", 700, false);
+    assert!(!r.a.task.think && r.a.task.weighed == 0);
+    // a few words more about the same thing are asked about, but not a mere yes
+    let mut r = open_for("open-plan-few-words", Api::Custom);
+    r.said(LONG, 900, false);
+    let at = r.a.task.weighed;
+    r.said("嗯，确认。", 900, false);
+    assert_eq!(r.a.task.weighed, at);
+    r.said("要靠窗的。", 900, false);
+    assert_eq!(r.a.task.weighed, r.a.task.heard.len());
+    // it needs none, or nobody knows: nothing changes
+    for (n, no) in [Ok(false), Err("too late".into())].into_iter().enumerate() {
+        let mut r = open_for(&format!("open-no-plan-{n}"), Api::OpenAi);
+        r.said(LONG, 900, false);
+        let id = r.flight();
+        hard(&mut r, no);
+        assert!(thinks(&r) == [(false, false)] && r.flight() == id);
+    }
+    // a short one is not even asked about, nor is one that is not complete
+    let mut r = open_for("open-plan-short", Api::Custom);
+    r.said("点一下这个按钮。", 900, false);
+    assert_eq!(r.a.task.weighed, 0);
+    let mut r = open_for("open-plan-more", Api::Custom);
+    r.said(LONG, 900, true);
+    assert_eq!(r.a.task.weighed, 0);
+}
+
+#[tokio::test]
+async fn with_another_model_at_work_it_stands_by_as_well() {
+    let mut r = open_for("open-standby", Api::Custom);
+    r.said("点一下这个按钮。", 900, false);
+    let id = r.flight();
+    r.reply(id, CLICK);
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    r.done(true);
+    r.a.drop_flights(|_| true);
+    (r.a.look, r.a.dirty) = (None, false);
+    r.a.ask("look");
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(r.a.task.finished.is_some() && r.a.stands_by() && r.a.open());
+    let task = r.a.task.id;
+    r.a.task.last_heard -= Duration::from_secs(3);
+    r.said("再点一下旁边那个。", 900, false);
+    assert!(!r.asked_now().is_empty() && r.a.task.id == task, "it goes on with the same task");
+    assert!(r.a.notes("silence", false, false).contains("秒前就办完了"), "{}", r.a.notes("silence", false, false));
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 300, y: 100 });
+    assert_eq!(r.presses(), ["click(300, 100)"]);
+    assert!(r.a.task.finished.is_none(), "and it is at work again");
+}
+
+/// He has a page opened, and what he wants next comes in pieces. The model waits for the rest each time.
+#[tokio::test]
+async fn half_a_sentence_is_no_sign_that_nobody_means_us() {
+    let begin = |name: &str, api: Api| {
+        let mut r = open_for(name, api);
+        r.a.cfg.model.quick = false;
+        r.said("新建两个文本文档。", 900, false);
+        if api == Api::DeepSeek {
+            r.verdict(1.0, true);
+        }
+        let id = r.flight();
+        r.reply(id, CLICK);
+        r.done(true);
+        r.a.drop_flights(|_| true);
+        (r.a.look, r.a.dirty) = (None, false);
+        r.a.ask("look");
+        let id = r.flight();
+        r.answers(id, vec![Action::Done]);
+        assert!(r.a.stands_by());
+        r
+    };
+    let half = |r: &mut Rig, text: &str| {
+        r.a.drop_flights(|_| true);
+        r.a.task.last_heard -= Duration::from_secs(2);
+        r.said(text, 900, false);
+        let id = r.flight();
+        r.answers(id, vec![Action::Wait { on: WaitFor::User }]);
+    };
+    // the word on the side: was that for us at all?
+    let aside = |r: &mut Rig, meant: Result<f64, String>| {
+        let (task, heard) = (r.a.task.id, r.a.task.heard.len());
+        r.a.on(Ev::Meant(Meant { task, heard, again: true, aside: true, ms: 400, meant, clear: true }));
+    };
+
+    // nobody can tell: it goes on standing by, but not for ever
+    let mut r = begin("half-custom", Api::Custom);
+    for text in ["好，那下一步要弄的是这个。", "第二张图旁边的那张。", "一整张图。", "就是那张。"] {
+        half(&mut r, text);
+        assert!(r.a.stands_by() && r.a.open(), "{text}");
+    }
+    let (since, _) = r.a.task.idle.unwrap();
+    r.a.task.idle.as_mut().unwrap().0 = since - IDLE_MOST + Duration::from_secs(5);
+    r.a.on_tick();
+    assert!(r.a.stands_by());
+    r.a.task.idle.as_mut().unwrap().0 = since - IDLE_MOST;
+    r.a.on_tick();
+    assert!(!r.a.stands_by(), "three minutes of that are enough");
+
+    // what is done in between begins all of it anew
+    let mut r = begin("half-then-work", Api::Custom);
+    half(&mut r, "好，那下一步要弄的是这个。");
+    r.a.task.idle.as_mut().unwrap().0 -= IDLE_MOST - Duration::from_secs(1);
+    r.said("第二张图，点一下。", 900, false);
+    let id = r.flight();
+    r.reply(id, CLICK);
+    r.done(true);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(r.a.stands_by() && r.a.task.idle.is_none());
+
+    // where somebody can be asked, only a clear no counts
+    let mut r = begin("half-deepseek", Api::DeepSeek);
+    for (text, meant) in [("好，那下一步要弄的是这个。", Ok(0.9)), ("第二张图旁边的那张。", Err("no answer".into()))] {
+        half(&mut r, text);
+        let before = r.a.counter;
+        aside(&mut r, meant);
+        assert!(r.a.task.vain.0 == 0 && r.a.stands_by() && r.a.counter == before, "{text}: and nothing is asked again");
+    }
+    for n in 1..=IN_VAIN {
+        half(&mut r, "你晚上想吃什么。");
+        assert!(r.a.stands_by());
+        aside(&mut r, Ok(0.1));
+        aside(&mut r, Ok(0.1));
+        assert_eq!((r.a.task.vain.0, r.a.stands_by()), (n, n < IN_VAIN), "once for every time");
+    }
+}
+
+#[tokio::test]
+async fn with_another_model_at_work_a_yes_waits_for_the_end_of_the_sentence_too() {
+    let mut r = open_for("open-own-yes", Api::Custom);
+    r.said("发出去。", 900, false);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送这条消息".into() });
+    r.a.task.last_heard -= Duration::from_secs(3);
+    r.said("确认", 900, true);
+    assert!(r.a.confirm.is_some(), "there is more to come");
+    r.said("一下收件人。", 900, false);
+    assert!(r.a.confirm.is_none() && !r.log().contains(CONFIRMED), "{}", r.log());
+    assert!(r.asked_now().iter().any(|q| q.0 == "speech"), "something else was wanted: {:?}", r.asked_now());
 }
 
 #[tokio::test]
@@ -224,6 +433,79 @@ async fn a_yes_is_not_taken_for_one_before_the_sentence_is_over() {
     r.a.on_listen(ListenEv::Coming(false));
     r.a.on_tick();
     assert!(r.a.confirm.is_none());
+}
+
+/// After every change of the settings the work begins anew, and listens again only if this is not so.
+#[tokio::test]
+async fn whoever_has_switched_the_listening_off_is_not_listened_to_until_they_want_it() {
+    let begin = |name: &str, live: bool| {
+        let mut r = if live { rig(name) } else { open(name) };
+        r.a.off = false;
+        // no test opens the real one
+        r.a.opts.source = Source::Mic("no such microphone".into());
+        r
+    };
+    for live in [true, false] {
+        let mut r = begin(&format!("off-{live}"), live);
+        assert!(r.a.face().live && !r.a.face().off);
+        r.a.on_guard(GuardEv::Halt);
+        assert!(!r.a.face().off, "that ends what is being done, and what comes with it ends the listening");
+        r.a.on_guard(GuardEv::Session(false));
+        let f = r.a.face();
+        assert!(f.off && !f.open && !f.mic);
+        // a typed line is worked on, but it is no reason to listen. There is no money left, so no test looks at the real screen
+        r.a.ledger.charge("model", 2.0, json!({}));
+        r.a.on_typed(crate::console_input::Typed::Line("打开记事本".into()));
+        assert!(r.a.quiet && r.a.face().off);
+        r.a.quiet = false;
+        // the button beside the line
+        r.a.on_guard(GuardEv::Front(Press::Mic));
+        assert!(!r.a.face().off);
+
+        // the hotkey does both
+        let mut r = begin(&format!("off-key-{live}"), live);
+        r.a.on_guard(GuardEv::Toggle);
+        assert!(r.a.face().off);
+        r.a.on_guard(GuardEv::Toggle);
+        assert!(!r.a.face().off);
+        // while the connection is gone it wants to listen all the same, unless it is switched off then
+        (r.a.session, r.a.reopen) = (None, Some(Instant::now() + Duration::from_secs(60)));
+        assert!(r.a.face().lost && !r.a.face().off);
+        r.a.on_guard(GuardEv::Toggle);
+        assert!(r.a.face().off && !r.a.face().lost);
+
+        // what has gone wrong is why the settings are changed, and then it goes on
+        let mut r = begin(&format!("off-wrong-{live}"), live);
+        r.a.on_listen(ListenEv::Down { error: Some("401 invalid_api_key".into()) });
+        assert!(r.a.session.is_none() && !r.a.face().off);
+    }
+    // nobody has been there for long
+    let mut r = begin("off-away", true);
+    let long_ago = Instant::now() - Duration::from_secs(r.a.cfg.session.away_s + 1);
+    (r.a.last_voice, r.a.task.touched, r.a.task.last_heard) = (long_ago, long_ago, long_ago);
+    r.a.on_tick();
+    assert!(r.a.session.is_none() && r.a.face().off);
+}
+
+/// The whole of the work, from the first moment to the last.
+#[tokio::test]
+async fn work_that_begins_switched_off_opens_no_microphone() {
+    for begins in [false, true] {
+        let mut r = open(&format!("off-begins-{begins}"));
+        (r.a.session, r.a.opts.autostart, r.a.off) = (None, begins, !begins);
+        r.a.opts.source = Source::Mic("no such microphone".into());
+        // it takes the agent with it, and the rig wants to clean up after itself
+        let r = std::mem::ManuallyDrop::new(r);
+        let (a, rx) = unsafe { (std::ptr::read(&r.a), std::ptr::read(&r._ev)) };
+        let tx = a.tx.clone();
+        let user = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tx.send(Ev::Leave);
+        };
+        tokio::join!(a.run(rx), user);
+        assert_eq!(r.written().contains("NoMic"), begins, "it has tried to open one");
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
 }
 
 #[tokio::test]

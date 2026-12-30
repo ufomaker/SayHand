@@ -168,7 +168,24 @@ pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
     ((0, 0), vec![])
 }
 
-/// How long neither mouse nor keyboard has been touched.
+/// Whether a button of the mouse is down, other than these.
+#[cfg(windows)]
+pub fn real_buttons_held(but: &[Button]) -> bool {
+    let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
+    all.iter().any(|(b, k)| !but.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn real_buttons_held(but: &[Button]) -> bool {
+    crate::macos::input::real_buttons_held(but)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_buttons_held(_but: &[Button]) -> bool {
+    false
+}
+
+/// How long neither mouse nor keyboard has been touched. A movement of the mouse counts, too.
 #[cfg(windows)]
 pub fn real_untouched() -> Duration {
     let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -378,8 +395,7 @@ impl InputSink for RealInput {
     }
 
     fn buttons_held(&self) -> bool {
-        let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
-        all.iter().any(|(b, k)| !self.buttons.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+        real_buttons_held(&self.buttons)
     }
 
     fn release_but(&mut self, keys: &[u16], button: Option<Button>) {

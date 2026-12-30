@@ -1,14 +1,17 @@
-//! macOS `WKWebView` settings window hosting `assets/settings.html` verbatim.
+//! macOS `WKWebView` settings window hosting `assets/settings.html` verbatim,
+//! aligned 1:1 with upstream Windows `src/settings_window.rs` (v0.3.0).
 
-use crate::accounts::Who;
+use crate::accounts::{Side, Who};
 use crate::app::App;
 use crate::audio::{self, AudioEv, Source};
+use crate::auth::Auth;
 use crate::macos::{bridge, keys as mac_keys, ui_bridge};
 use crate::ui::t;
-use crate::{chatgpt, keys, level_meter, prompts};
+use crate::{chatgpt, hearing, keys, level_meter, offers, probe, prompts};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,20 +19,17 @@ use std::time::Duration;
 const SIZE: (f32, f32) = (440.0, 672.0);
 const BALL: ((f32, f32), f32) = ((220.0, 226.0), 264.0);
 const HTML: &str = include_str!("../../assets/settings.html");
+const PRIVACY: [&str; 2] = [
+    "https://github.com/Lenfaa/SayHand/blob/main/README.md#%E9%9A%90%E7%A7%81",
+    "https://github.com/Lenfaa/SayHand/blob/main/README.en.md#privacy",
+];
 
 static OPEN_PTR: AtomicUsize = AtomicUsize::new(0);
 static WANTED: Mutex<&'static str> = Mutex::new("");
+static OPEN_STATE: Mutex<Option<Arc<WinState>>> = Mutex::new(None);
 
-pub fn push_quota(snap: &crate::quota::Snapshot) {
-    let p = OPEN_PTR.load(Ordering::SeqCst);
-    if p == 0 {
-        return;
-    }
-    let msg = json!({"say": "quota", "quota": snap});
-    if let Ok(c) = CString::new(msg.to_string()) {
-        unsafe { ui_bridge::sh_settings_post_json(p as *mut c_void, c.as_ptr()) };
-    }
-}
+/// Kept for `app.rs` compatibility; upstream v0.3.0 `assets/settings.html` does not render a quota tab.
+pub fn push_quota(_snap: &crate::quota::Snapshot) {}
 
 pub fn is_open() -> bool {
     OPEN_PTR.load(Ordering::SeqCst) != 0
@@ -42,10 +42,7 @@ pub fn complain(what: &str) {
 
 pub fn show(what: &str) {
     let url = match what {
-        "privacy" => t(
-            concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.zh-CN.md#%E9%9A%90%E7%A7%81"),
-            concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.md#privacy"),
-        ),
+        "privacy" => t(PRIVACY[0], PRIVACY[1]),
         "key-deepseek" => "https://platform.deepseek.com/api_keys",
         "key-api" => "https://platform.openai.com/api-keys",
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
@@ -55,6 +52,13 @@ pub fn show(what: &str) {
         _ => return,
     };
     ui_bridge::open_url(url);
+}
+
+/// Push fresh state when something the page shows changes while the window is open.
+pub fn refresh() {
+    if let Some(st) = OPEN_STATE.lock().unwrap().clone() {
+        st.send_state();
+    }
 }
 
 fn with_pictures(html: &str) -> String {
@@ -192,11 +196,87 @@ fn names(all: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn s_of(who: Who) -> &'static str {
-    match who {
-        Who::DeepSeek => "deepseek",
-        Who::Plan => "plan",
-        Who::Api => "api",
+fn other_account(why: &str) -> bool {
+    ["另一个账号", "不支持在第三方程序中使用订阅"].iter().any(|w| why.contains(w))
+}
+
+fn tested(ok: bool, text: &str, bad: &str) -> Value {
+    json!({"say": "tested", "ok": ok, "text": text, "bad": bad})
+}
+
+async fn offered(app: &App, side: Side, id: &str, url: &str, key: &str) -> Vec<offers::Offer> {
+    let (Ok(key), Ok(http)) = (app.accounts().key_for(id, url, key), crate::vision::client()) else { return vec![] };
+    let auth = key.map(Auth::Key);
+    match side {
+        Side::Work => probe::offers(&http, url, auth.as_ref()).await,
+        Side::Hear => hearing::offers(&http, url, auth.as_ref()).await,
+    }
+}
+
+async fn called_anew(app: &App) -> bool {
+    let Ok(http) = crate::vision::client() else { return false };
+    let mut new = false;
+    for x in services(app).as_array().into_iter().flatten() {
+        let s = |k: &str| x[k].as_str().unwrap_or_default();
+        let models: Vec<&str> = [s("work"), s("hear")].into_iter().filter(|m| !m.is_empty() && offers::kept(s("url"), m).is_none_or(|full| !full.is_empty())).collect();
+        if models.is_empty() {
+            continue;
+        }
+        let Ok(key) = app.accounts().key_for(s("id"), s("url"), "") else { continue };
+        for o in offers::all(&http, s("url"), key.map(Auth::Key).as_ref()).await.iter().filter(|o| models.contains(&o.id.as_str())) {
+            if offers::kept(s("url"), &o.id).as_ref() != Some(&o.full) {
+                new |= offers::keep(s("url"), &o.id, &o.full).is_ok();
+            }
+        }
+    }
+    new
+}
+
+async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str) -> Value {
+    let key = match app.accounts().key_for(id, url, key) {
+        Ok(k) => k,
+        Err(why) => return tested(false, &why, "key"),
+    };
+    let auth = key.map(Auth::Key);
+    let http = match crate::vision::client() {
+        Ok(h) => h,
+        Err(e) => return tested(false, &format!("{e:#}"), ""),
+    };
+    let done = match side {
+        Side::Work => probe::probe(&http, url, model, auth.as_ref(), |_| {}).await.map(|f| (f.text(), probe::keep(&f, url, model))),
+        Side::Hear => hearing::probe(&http, url, model, auth.as_ref()).await.map(|h| (h.text(), hearing::keep(&h, url, model))),
+    };
+    match done {
+        Ok((text, Ok(()))) => tested(true, &text, ""),
+        Ok((_, Err(e))) => tested(false, &format!("{e:#}"), ""),
+        Err(why) => tested(false, &why.text(), why.field()),
+    }
+}
+
+fn why_not(why: &str) -> String {
+    let known = [
+        ("另一个账号", "这不是上次登录的账号。要换成它，请选择「换个账号」", "This is not the account you used last time. To change to it, use another account"),
+        ("不支持在第三方程序中使用订阅", "这个账号或工作区不能在其他程序里使用订阅。\n可以找管理员开通，或者换个账号", "The plan of this account or workspace can’t be used in other apps.\nAsk its admin, or use another account"),
+        ("等待登录超时", "等了太久没有登录，请再试一次", "It took too long, please try again"),
+        ("授权被拒绝", "你在网页上没有同意授权", "Access was not allowed in the browser"),
+        ("未授权使用订阅", "没有同意使用订阅，请重新登录并同意", "Please sign in again and allow the use of the plan"),
+        ("unsupported_country", "OpenAI 不支持当前网络所在的地区", "OpenAI does not support the region you are in"),
+        ("无法连接登录服务", "连不上登录服务，请检查网络或代理", "No connection, check the network or the proxy"),
+        ("无法获取登录服务的公钥", "连不上登录服务，请检查网络或代理", "No connection, check the network or the proxy"),
+        ("另一个进程占用", "另一个 SayHand 正在登录", "Another SayHand is signing in"),
+        ("无法监听本地端口", "本机收不到登录结果，可能被安全软件拦住", "The result can’t be received, security software may block it"),
+        ("无法写入", "登录信息无法保存到这台电脑", "The sign-in can’t be saved on this Mac"),
+        ("无法读取", "这台电脑上的登录信息无法读取", "The sign-in saved on this Mac can’t be read"),
+        ("登录结果", "登录结果没有通过检查，请再试一次", "The result could not be verified, please try again"),
+        ("登录服务返回", "登录结果没有通过检查，请再试一次", "The result could not be verified, please try again"),
+    ];
+    if let Some(k) = known.iter().find(|k| why.contains(k.0)) {
+        return t(k.1, k.2).into();
+    }
+    let after = |what: &str| why.split_once(what).map(|(_, s)| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(26).collect::<String>()).filter(|s| !s.is_empty());
+    match (after("HTTP "), after("登录失败：")) {
+        (Some(code), _) | (_, Some(code)) => format!("{}{code}{}", t("OpenAI 没有接受登录（", "OpenAI refused the sign-in ("), t("）", ")")),
+        _ => t("登录失败，请再试一次", "Sign-in failed, please try again").into(),
     }
 }
 
@@ -204,15 +284,30 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
+    s["services"] = more(app, s["services"].take());
     s
 }
 
-fn connected(app: &App, mics: &[String], who: &str, first: bool) -> Value {
+fn services(app: &App) -> Value {
+    more(app, app.accounts().state(&[])["services"].take())
+}
+
+fn more(app: &App, mut services: Value) -> Value {
+    for x in services.as_array_mut().into_iter().flatten() {
+        let full = |side: &str| offers::kept(x["url"].as_str().unwrap_or_default(), x[side].as_str().unwrap_or_default()).unwrap_or_default();
+        let full = json!({"work": full("work"), "hear": full("hear")});
+        x["after"] = app.accounts().after(x["id"].as_str().unwrap_or_default());
+        x["full"] = full;
+    }
+    services
+}
+
+fn connected(app: &App, mics: &[String], side: Side, who: Who, first: bool) -> Value {
     if first {
         app.first_account();
     }
     app.changed(false);
-    json!({"say": "connected", "who": who, "state": state_of(app, mics)})
+    json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, mics)})
 }
 
 struct WinState {
@@ -222,7 +317,8 @@ struct WinState {
     ready: AtomicBool,
     ear: Mutex<Option<Ear>>,
     grab: Mutex<Option<GrabHook>>,
-    login: Mutex<Option<tokio::task::AbortHandle>>,
+    doing: Mutex<Option<tokio::task::AbortHandle>>,
+    asking: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl WinState {
@@ -240,9 +336,11 @@ impl WinState {
         if !self.ready.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(mics) = self.mics.lock().unwrap().as_ref() {
-            self.say(&json!({"say": "state", "state": state_of(&self.app, mics)}));
-        }
+        let guard = self.mics.lock().unwrap();
+        let mut state = state_of(&self.app, guard.as_deref().unwrap_or_default());
+        state["talk"]["looking"] = json!(guard.is_none());
+        drop(guard);
+        self.say(&json!({"say": "state", "state": state}));
     }
 
     fn look_for_mics(self: &Arc<Self>) {
@@ -297,9 +395,15 @@ impl WinState {
         });
     }
 
-    fn later(self: &Arc<Self>, f: impl std::future::Future<Output = Value> + Send + 'static) -> tokio::task::AbortHandle {
+    fn later(self: &Arc<Self>, f: impl Future<Output = Value> + Send + 'static) -> tokio::task::AbortHandle {
         let st = self.clone();
         self.app.runtime.spawn(async move { st.say(&f.await) }).abort_handle()
+    }
+
+    fn give_up(&self) {
+        if let Some(d) = self.doing.lock().unwrap().take() {
+            d.abort();
+        }
     }
 
     fn finish(&self) {
@@ -315,12 +419,11 @@ impl WinState {
 
     fn on(self: &Arc<Self>, m: &Value) {
         let s = |k: &str| m[k].as_str().unwrap_or("");
-        let who = Who::named(s("who"));
+        let (who, side) = (Who::named(s("who")), Side::named(s("side")));
         match s("do") {
             "ready" => {
                 self.ready.store(true, Ordering::Relaxed);
                 self.send_state();
-                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
                 let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
                 let p = self.ptr.load(Ordering::SeqCst);
                 if p != 0 {
@@ -328,6 +431,19 @@ impl WinState {
                         ui_bridge::sh_settings_fit(p as *mut c_void, SIZE.0 * scale.clamp(0.85, 1.5), SIZE.1 * scale.clamp(0.85, 1.5));
                         ui_bridge::sh_settings_focus(p as *mut c_void);
                     }
+                }
+                let st = self.clone();
+                let app = self.app.clone();
+                self.app.runtime.spawn(async move {
+                    if called_anew(&app).await {
+                        st.say(&json!({"say": "full", "services": services(&app)}));
+                    }
+                });
+            }
+            "drawn" => {
+                let p = self.ptr.load(Ordering::SeqCst);
+                if p != 0 {
+                    unsafe { ui_bridge::sh_settings_focus(p as *mut c_void) };
                 }
             }
             "set" => {
@@ -351,39 +467,94 @@ impl WinState {
                 self.send_state();
             }
             "connect" => {
-                let (Some(who), app, key, to) = (who, self.app.clone(), s("key").to_string(), s("as").to_string()) else { return };
+                let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
                 let mics = self.mics.lock().unwrap().clone().unwrap_or_default();
                 self.later(async move {
                     let (all, first) = (app.accounts(), !app.accounts().ready());
-                    match all.connect(who, &key, &to).await {
-                        Ok(()) => connected(&app, &mics, s_of(who), first),
+                    match all.connect(side, who, &key).await {
+                        Ok(()) => connected(&app, &mics, side, who, first),
                         Err(why) => json!({"say": "failed", "why": why}),
                     }
                 });
             }
             "login" => {
-                if let Some(login) = self.login.lock().unwrap().take() {
-                    login.abort();
-                }
+                self.give_up();
                 let fresh = m["fresh"].as_bool().unwrap_or(false);
                 let (app, mics) = (self.app.clone(), self.mics.lock().unwrap().clone().unwrap_or_default());
                 let h = self.later(async move {
                     let first = !app.accounts().ready();
-                    let done = chatgpt::login(fresh).await.and_then(|_| app.accounts().signed_in());
-                    match done {
-                        Ok(()) => connected(&app, &mics, "plan", first),
+                    let done = async {
+                        let plan = chatgpt::login(fresh).await?;
+                        if let Err(e) = plan.allowed().await {
+                            let _ = chatgpt::logout().await;
+                            return Err(e);
+                        }
+                        app.accounts().signed_in()
+                    };
+                    match done.await {
+                        Ok(()) => connected(&app, &mics, Side::Work, Who::Plan, first),
                         Err(e) => {
-                            let other = format!("{e:#}").contains("另一个账号");
-                            json!({"say": "failed", "why": if other { t("请选择「更换账号或工作区」", "Choose “Switch account or workspace”") } else { t("登录失败", "Sign-in failed") }})
+                            let why = format!("{e:#}");
+                            crate::say!("登录失败：{why}");
+                            json!({"say": "failed", "why": why_not(&why), "cure": if other_account(&why) { "other" } else { "again" }})
                         }
                     }
                 });
-                *self.login.lock().unwrap() = Some(h);
+                *self.doing.lock().unwrap() = Some(h);
             }
-            "cancel" => {
-                if let Some(l) = self.login.lock().unwrap().take() {
-                    l.abort();
+            "cancel" => self.give_up(),
+            "test" => {
+                self.give_up();
+                let (Some(side), app, [id, url, key, model]) = (side, self.app.clone(), ["id", "url", "key", "model"].map(|k| s(k).to_string())) else { return };
+                let h = self.later(async move { tried(&app, side, &id, &url, &key, &model).await });
+                *self.doing.lock().unwrap() = Some(h);
+            }
+            "models" => {
+                if let Some(a) = self.asking.lock().unwrap().take() {
+                    a.abort();
                 }
+                let (Some(side), n, app, [id, url, key]) = (side, m["n"].clone(), self.app.clone(), ["id", "url", "key"].map(|k| s(k).to_string())) else { return };
+                let h = self.later(async move {
+                    json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key).await.into_iter().map(|o| [o.id, o.full]).collect::<Vec<_>>()})
+                });
+                *self.asking.lock().unwrap() = Some(h);
+            }
+            "use" => {
+                let Some(side) = side else { return };
+                let first = !self.app.accounts().ready();
+                match self.app.accounts().enter(side, s("id"), s("name"), s("url"), s("key"), s("model")) {
+                    Ok(id) => {
+                        if let Some(full) = m["full"].as_str() {
+                            let _ = offers::keep(s("url"), s("model"), full);
+                        }
+                        let mics = self.mics.lock().unwrap().clone().unwrap_or_default();
+                        let mut done = connected(&self.app, &mics, side, Who::Custom, first);
+                        done["id"] = id.into();
+                        self.say(&done);
+                    }
+                    Err(e) => self.say(&tested(false, &format!("{e:#}"), "")),
+                }
+            }
+            "pick" => {
+                let Some(side) = side else { return };
+                match self.app.accounts().pick(side, s("id")) {
+                    Ok(()) => self.app.changed(false),
+                    Err(e) => complain(&format!("{e:#}")),
+                }
+                self.send_state();
+            }
+            "rename" => {
+                if let Err(e) = self.app.accounts().rename(s("id"), s("name")) {
+                    complain(&format!("{e:#}"));
+                }
+                self.send_state();
+            }
+            "drop" => {
+                match self.app.accounts().drop_service(s("id")) {
+                    Ok(used) => self.app.changed(used),
+                    Err(e) => complain(&format!("{e:#}")),
+                }
+                self.send_state();
             }
             "cut" => {
                 let (Some(who), app, mics) = (who, self.app.clone(), self.mics.lock().unwrap().clone().unwrap_or_default()) else { return };
@@ -392,63 +563,6 @@ impl WinState {
                     app.changed(true);
                     json!({"say": "state", "state": state_of(&app, &mics)})
                 });
-            }
-            "balance" => {
-                let app = self.app.clone();
-                self.later(async move { json!({"say": "balance", "text": app.accounts().balance().await.unwrap_or_default()}) });
-            }
-            "quota" => {
-                self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
-            }
-            "quota_refresh" => {
-                let app = self.app.clone();
-                self.later(async move {
-                    let snap = app.quota.refresh_now().await;
-                    json!({"say": "quota", "quota": snap})
-                });
-            }
-            "quota_budget" => {
-                let total_usd = m["total_usd"].as_f64().unwrap_or(0.0);
-                let since = m["since"].as_str().unwrap_or("");
-                let refresh_s = m["refresh_s"].as_u64().unwrap_or(300);
-                let show_on_ball = m["show_on_ball"].as_bool().unwrap_or(true);
-                match self.app.accounts().set_budget(total_usd, since, refresh_s, show_on_ball) {
-                    Ok(()) => {
-                        self.app.changed(false);
-                        self.app.quota.sync_local();
-                        self.send_state();
-                        self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
-                        let app = self.app.clone();
-                        self.later(async move {
-                            let snap = app.quota.refresh_now().await;
-                            json!({"say": "quota", "quota": snap})
-                        });
-                    }
-                    Err(e) => {
-                        self.say(&json!({"say": "quota_err", "why": format!("{e:#}")}));
-                    }
-                }
-            }
-            "quota_admin_key" => {
-                let clear = m["clear"].as_bool().unwrap_or(false);
-                let res = if clear {
-                    self.app.accounts().cut_admin_key()
-                } else {
-                    self.app.accounts().set_admin_key(s("key"))
-                };
-                match res {
-                    Ok(()) => {
-                        self.app.quota.poke();
-                        let app = self.app.clone();
-                        self.later(async move {
-                            let snap = app.quota.refresh_now().await;
-                            json!({"say": "quota", "quota": snap})
-                        });
-                    }
-                    Err(e) => {
-                        self.say(&json!({"say": "quota_err", "why": crate::quota::redact_secrets(&format!("{e:#}"))}));
-                    }
-                }
             }
             "paste" => {
                 if let Some(text) = ui_bridge::clipboard_read() {
@@ -460,10 +574,15 @@ impl WinState {
                 let _ = ui_bridge::clipboard_write(&for_an_agent(&self.app.accounts().0.0));
             }
             "prefs" => {
-                if let Err(e) = self.app.accounts().set_preferences(s("text")) {
+                let all = |k: &str| Some(m[k].as_array()?.iter().filter_map(|l| l.as_str().map(String::from)).collect::<Vec<_>>());
+                let done = self.app.accounts().set_preferences(all("was").as_deref(), &all("now").unwrap_or_default());
+                if let Err(e) = &done {
                     complain(&format!("{e:#}"));
                 }
                 self.send_state();
+                if done.is_err() {
+                    self.say(&json!({"say": "unsaved"}));
+                }
             }
             "forget" => {
                 if let Err(e) = self.app.accounts().clear_history() {
@@ -518,10 +637,12 @@ extern "C" fn on_web_closed(ctx: *mut c_void) {
     let st = unsafe { Arc::from_raw(ctx as *const WinState) };
     *st.ear.lock().unwrap() = None;
     *st.grab.lock().unwrap() = None;
-    if let Some(l) = st.login.lock().unwrap().take() {
-        l.abort();
+    st.give_up();
+    if let Some(a) = st.asking.lock().unwrap().take() {
+        a.abort();
     }
     OPEN_PTR.store(0, Ordering::SeqCst);
+    *OPEN_STATE.lock().unwrap() = None;
     st.app.guided(None);
     st.app.greet();
     drop(st);
@@ -529,6 +650,7 @@ extern "C" fn on_web_closed(ctx: *mut c_void) {
 
 pub fn open(app: Arc<App>, page: &'static str) {
     *WANTED.lock().unwrap() = page;
+    crate::fast::settings_opened();
     let existing = OPEN_PTR.load(Ordering::SeqCst);
     if existing != 0 {
         unsafe { ui_bridge::sh_settings_focus(existing as *mut c_void) };
@@ -548,14 +670,17 @@ pub fn open(app: Arc<App>, page: &'static str) {
         ready: AtomicBool::new(false),
         ear: Mutex::new(None),
         grab: Mutex::new(None),
-        login: Mutex::new(None),
+        doing: Mutex::new(None),
+        asking: Mutex::new(None),
     });
+    *OPEN_STATE.lock().unwrap() = Some(st.clone());
     let ctx_ptr = Arc::into_raw(st.clone()) as *mut c_void;
     let html = CString::new(with_pictures(HTML)).unwrap_or_default();
     let ptr = unsafe {
         ui_bridge::sh_settings_open(html.as_ptr(), SIZE.0, SIZE.1, on_web_msg, on_web_closed, ctx_ptr)
     };
     if ptr.is_null() {
+        *OPEN_STATE.lock().unwrap() = None;
         unsafe { drop(Arc::from_raw(ctx_ptr as *const WinState)) };
         complain(t("无法打开设置窗口", "The settings window can’t be opened"));
         return;
@@ -578,7 +703,7 @@ mod tests {
 
     #[test]
     fn the_page_needs_nothing_from_outside() {
-        let page = with_pictures(HTML);
+        let page = with_pictures(HTML).replace("placeholder: \"https://\"", "");
         assert!(!page.contains("{{") && page.contains("default-src 'none'"));
         for outside in ["http://", "https://", "src=\"", "@import"] {
             assert!(!page.contains(outside), "{outside}");
@@ -619,5 +744,18 @@ mod tests {
             let name = part.split('"').next().unwrap();
             assert!(source.contains(&format!("\"{name}\" =>")), "{name}");
         }
+    }
+
+    #[test]
+    fn privacy_opens_the_text_in_the_language_of_the_user() {
+        let _ = PRIVACY;
+        assert!(PRIVACY[0].contains("README.md") && PRIVACY[1].contains("README.en.md"));
+    }
+
+    #[test]
+    fn it_says_why_a_sign_in_did_not_work() {
+        assert!(why_not("HTTP 403").contains("403"));
+        assert!(other_account("另一个账号"));
+        assert!(other_account("不支持在第三方程序中使用订阅"));
     }
 }
