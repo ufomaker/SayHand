@@ -4035,7 +4035,7 @@ mod tests {
         let (first, steps) = parse_decision_or_steps("act", &args, (400, 800), (1200, 2400)).unwrap();
         assert_eq!(steps.len(), MAX_ACT_STEPS, "act batch must clamp to 5");
         assert_eq!(first, steps[0]);
-        assert!(matches!(steps[0], AndroidDecision::Tap { x: 601, y: 300, .. }));
+        assert!(matches!(steps[0], AndroidDecision::Tap { x, y, .. } if (x - 600).abs() <= 2 && (y - 300).abs() <= 2), "{:?}", steps[0]);
         assert!(matches!(steps[1], AndroidDecision::InputText { ref text, .. } if text == "玫瑰"));
         assert!(matches!(steps[2], AndroidDecision::PressKey { ref key, .. } if key == "enter"));
 

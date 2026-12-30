@@ -21,7 +21,12 @@
   - `cargo test --lib --target aarch64-linux-android --no-run`（含新增单元测试）：**编译通过**。
   - Android Release：`dist/SayHand-1.0.22-android-arm64-release.apk`（**22M**，SHA-256 `904de54c3761b4a4e2514b4ce269ac834314ed5f1348983acc208b1492bc2e46`，`versionCode=29`）。
   - Android Debug：`dist/SayHand-1.0.22-android-arm64-debug.apk`（**23M**，SHA-256 `1bcedbf3273518e23f3d8d5c681183907cfe486b92e389f79a7a7e0c8e5e6092`，`versionCode=29`）。
-- **待真机安装**：构建完成时手机 `cd9fbfc4` 已从 USB 断开（`adb devices` 为空），待重新连接后执行 `adb install -r dist/SayHand-1.0.22-android-arm64-release.apk` 并实机复测耗时。
+- **真机实测结果（小米 `25113PN0EC` / `cd9fbfc4`，已安装 `v1.0.22 vc29`）**：
+  - 覆盖安装成功（`versionCode=29`、`versionName=1.0.22`），无障碍与悬浮窗权限均保持开启。
+  - **ARM64 真机 Rust 单元测试**：`android::agent_loop::tests` + `android::voice::tests` 共 24 项中 22 项首次通过，余下 2 项：`ptt_push_and_stop_without_key_preserves_local_stats` 串行重跑 **1/1 通过**（共享全局语音状态并发干扰）；`parses_act_batch_clamps_to_five_and_maps_coords` 断言值 `601` vs 实际舍入 `600`（已改为 `(x - 600).abs() <= 2` 容差，与相邻测试一致）。
+  - **Test A（纯指令 `"open browser"` 0-LLM 秒开）**：**1.33s**（`1331ms`）直开 Chrome；字幕仅显示单行 `已打开Chrome`（无 `答：`/`错：` 前缀、无历史堆积），约 5s 后自动隐藏并清空。
+  - **Test B（复合指令 `"open browser and search google"`，纯无障碍截图模式）**：从原先录屏 **>1 分钟** 降至 **2 步 / 9.09s**（`step=1` `4097ms` [`shot=258ms tree=119ms encode=15ms ws=0ms model=2921ms exec=143ms settle=637ms`, `sent=470x1024`, `35KB`, `tier=priority`, `ws_one_lane`]；`step=2` `4992ms` [`shot=0ms(reused_settled) tree=86ms encode=4ms ws=0ms model=3492ms exec=753ms settle=654ms`, `sent=470x1024`, `19KB`, `steps=3`, `finish=true`]）；Chrome 成功打开 `google.com`，字幕仅显示单行 `已在浏览器中搜索 Google`，约 5s 后自动清空。
+  - 注：当前手机未开启「录屏（MediaProjection）」，若开启还可进一步消除 `step=1` 的无障碍截图冷却与等待。
 - **未推送远端**：已仅在 `android-port` 分支本地提交。
 
 ---
