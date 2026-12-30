@@ -349,6 +349,9 @@ impl Plan {
         }
         let all = b["tools"].take();
         b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
+        // The ChatGPT backend Responses endpoint strictly requires stream: true (rejects false/omitted with HTTP 400).
+        // WebSocket transport (`conversation::Line::ask`) strips `stream` before sending `response.create`.
+        b.insert("stream".into(), json!(true));
         let fast = b.remove("service_tier").is_some_and(|t| t == "fast" || t == "priority");
         if fast && !self.plain.load(Relaxed) {
             b.insert("service_tier".into(), json!("priority"));
@@ -851,6 +854,20 @@ pub mod tests {
         let store = Store(dir.join("chatgpt.dat"));
         store.save(&s).unwrap();
         (again(&dir, renew_at), dir)
+    }
+
+    #[test]
+    fn fit_enforces_stream_true_when_false_or_missing() {
+        let store = Store(std::env::temp_dir().join(format!("sayhand-fit-{}.dat", std::process::id())));
+        let plan = Plan::with(store, Saved::default()).unwrap();
+        let mut b_false = json!({"model": "gpt-6.1-terra", "stream": false, "tools": [], "input": "hi"});
+        plan.fit(&mut b_false).unwrap();
+        assert_eq!(b_false["stream"], json!(true));
+        assert!(b_false["tools"].as_array().unwrap().iter().any(|t| t["type"] == "namespace" && t["name"] == "pc"));
+
+        let mut b_missing = json!({"model": "gpt-6.1-terra", "tools": [], "input": [{"role": "user", "content": "hi"}]});
+        plan.fit(&mut b_missing).unwrap();
+        assert_eq!(b_missing["stream"], json!(true));
     }
 
     /// A second program with the same sign-in.

@@ -27,6 +27,13 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_PTT_SAMPLES: usize = RATE as usize * 180;
 /// Hard wall-clock deadline for one transcription job so the UI can never hang in "transcribing".
 pub const TRANSCRIBE_HARD_TIMEOUT: Duration = Duration::from_secs(28);
+/// Pause after the last actionable Live transcript delta before finalizing and dispatching the command.
+pub const LIVE_DISPATCH_PAUSE: Duration = Duration::from_millis(750);
+/// Drop stale unactionable Live transcript buffers after this much silence.
+const LIVE_BUFFER_STALE: Duration = Duration::from_millis(2500);
+/// Live decision thresholds aligned with desktop defaults (`config.rs`: gate=0.6, act_gate=0.3).
+const LIVE_ADDRESSED_GATE: f64 = 0.6;
+const LIVE_ACTIONABLE_GATE: f64 = 0.3;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VoiceStats {
@@ -126,6 +133,10 @@ struct EngineInner {
     minicpm_pending_tools: std::collections::VecDeque<crate::minicpm_duplex::ToolCallRequest>,
     minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder,
     gate: Gate,
+    pending_vad_piece: Option<(u64, Vec<i16>)>,
+    live_utterance_buf: String,
+    live_last_heard_at: Option<Instant>,
+    live_actionable_pending: bool,
     generation: u64,
     session_start: Option<Instant>,
 }
@@ -149,9 +160,56 @@ impl EngineInner {
             minicpm_pending_tools: std::collections::VecDeque::new(),
             minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder::default(),
             gate: Gate::default(),
+            pending_vad_piece: None,
+            live_utterance_buf: String::new(),
+            live_last_heard_at: None,
+            live_actionable_pending: false,
             generation: 0,
             session_start: None,
         }
+    }
+
+    fn reset_open_mic_buffers(&mut self) {
+        self.pending_vad_piece = None;
+        self.live_utterance_buf.clear();
+        self.live_last_heard_at = None;
+        self.live_actionable_pending = false;
+    }
+
+    /// Commits a finalized open-mic user utterance so Kotlin `AgentRunner` executes it once.
+    fn commit_open_mic_command(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.stats.last_transcript = trimmed.to_string();
+        self.stats.last_transcript_seq += 1;
+        self.stats.live_caption.clear();
+        self.live_utterance_buf.clear();
+        self.live_last_heard_at = None;
+        self.live_actionable_pending = false;
+        self.touch();
+        true
+    }
+
+    fn flush_live_utterance_if_ready(&mut self, force: bool) -> bool {
+        if self.live_utterance_buf.trim().is_empty() {
+            self.live_actionable_pending = false;
+            return false;
+        }
+        let elapsed = self
+            .live_last_heard_at
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        if force || (self.live_actionable_pending && elapsed >= LIVE_DISPATCH_PAUSE) {
+            let cmd = std::mem::take(&mut self.live_utterance_buf);
+            return self.commit_open_mic_command(&cmd);
+        }
+        if !self.live_actionable_pending && elapsed >= LIVE_BUFFER_STALE {
+            self.live_utterance_buf.clear();
+            self.live_last_heard_at = None;
+        }
+        false
     }
 
     fn enforce_transcribe_deadline(&mut self) {
@@ -253,8 +311,13 @@ fn open_ledger_and_log() -> Result<(Ledger, Log)> {
 }
 
 fn make_transcribe_cfg(s: &settings::AndroidSettings) -> Transcribe {
+    let api = if settings::same_url(&s.transcribe_url, settings::DEEPSEEK_URL) {
+        Api::DeepSeek
+    } else {
+        Api::OpenAi
+    };
     Transcribe {
-        api: Api::OpenAi,
+        api,
         model: s.transcribe_model.clone(),
         url: s.transcribe_url.clone(),
         key_env: "VOICE_API_KEY".into(),
@@ -284,6 +347,7 @@ pub fn stats() -> VoiceStats {
         .lock()
         .map(|mut g| {
             g.enforce_transcribe_deadline();
+            g.flush_live_utterance_if_ready(false);
             g.stats.clone()
         })
         .unwrap_or_default()
@@ -309,6 +373,7 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.open_mic_tx = None;
         g.ptt_samples.clear();
         g.gate = Gate::default();
+        g.reset_open_mic_buffers();
         g.monitor = Monitor::new(Instant::now());
         g.reset_chunker(rate);
         g.generation += 1;
@@ -343,8 +408,12 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
 
         if is_open_mic {
             g.stats.mode = "open_mic".into();
-            let key_res = settings::effective_voice_key(&cfg, &cfg.live_url);
-            if key_res.is_ok() && !cfg.live_model.is_empty() {
+            let is_minicpm = settings::is_minicpm_model(&cfg.live_model);
+            // DeepSeek has no `/live/sessions` WebSocket; use local VAD Gate + `/v1/tools/asr` directly.
+            let live_ws_supported = !cfg.live_model.trim().is_empty()
+                && (is_minicpm || !settings::same_url(&cfg.live_url, settings::DEEPSEEK_URL));
+            let live_key_res = settings::effective_voice_key(&cfg, &cfg.live_url);
+            if live_ws_supported && live_key_res.is_ok() {
                 let (tx, rx) = mpsc::unbounded_channel();
                 g.open_mic_tx = Some(tx);
                 g.stats.state = "connecting".into();
@@ -354,8 +423,15 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
             } else {
                 g.stats.state = "listening_local".into();
                 g.stats.network_active = false;
-                if let Err(e) = key_res {
-                    g.stats.last_error = format!("本地电平监听中（{e}）");
+                let tr_key_res = settings::effective_voice_key(&cfg, &cfg.transcribe_url);
+                if let Err(e) = tr_key_res {
+                    g.stats.last_error = format!("本地拾音监听中（未配置语音转写 Key，无法自动执行：{e}）");
+                } else if cfg.transcribe_model.trim().is_empty() {
+                    g.stats.last_error = "本地拾音监听中（未配置转写模型，无法自动执行）".into();
+                } else if !live_ws_supported && !cfg.live_model.trim().is_empty() {
+                    g.stats.last_error.clear();
+                } else if let Err(e) = live_key_res {
+                    g.stats.last_error = format!("本地 VAD 转写监听中（{e}）");
                 }
                 g.touch();
                 (g.generation, prev_stop, prev_tr_cancel, None, false)
@@ -790,6 +866,14 @@ fn spawn_open_mic_listener(
                         g.stats.last_error.clear();
                     }
                     ListenEv::Heard { text, .. } => {
+                        if g.live_last_heard_at
+                            .is_some_and(|t| t.elapsed() >= LIVE_BUFFER_STALE)
+                            && !g.live_actionable_pending
+                        {
+                            g.live_utterance_buf.clear();
+                        }
+                        g.live_utterance_buf.push_str(&text);
+                        g.live_last_heard_at = Some(Instant::now());
                         g.stats.live_caption.push_str(&text);
                         if g.stats.live_caption.chars().count() > 240 {
                             let tail: String = g
@@ -805,8 +889,23 @@ fn spawn_open_mic_listener(
                             g.stats.live_caption = tail;
                         }
                     }
+                    ListenEv::Decision {
+                        addressed,
+                        actionable,
+                        ..
+                    } => {
+                        if addressed >= LIVE_ADDRESSED_GATE && actionable >= LIVE_ACTIONABLE_GATE {
+                            g.live_actionable_pending = true;
+                            if g.live_last_heard_at.is_none() {
+                                g.live_last_heard_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                    ListenEv::Handed { .. } => {
+                        let _ = g.flush_live_utterance_if_ready(true);
+                    }
                     ListenEv::Words { text, .. } => {
-                        g.stats.last_transcript = text;
+                        let _ = g.commit_open_mic_command(&text);
                     }
                     ListenEv::Warn(w) => {
                         g.stats.last_error = settings::redact_text(&w);
@@ -815,12 +914,13 @@ fn spawn_open_mic_listener(
                         g.stats.network_active = false;
                         g.open_mic_tx = None;
                         g.open_mic_stop = None;
+                        g.reset_open_mic_buffers();
                         if let Some(err) = error {
-                            // Keep local level monitoring alive so mic pickup remains visible even when Live times out.
+                            // Keep local VAD + Transcriber listening alive when Live fails/times out.
                             let safe_err = settings::redact_text(&err);
                             if g.stats.mode == "open_mic" && g.stats.service_running {
                                 g.stats.state = "listening_local".into();
-                                g.stats.last_error = format!("Live 连接失败（已切本地拾音监听）：{safe_err}");
+                                g.stats.last_error = format!("Live 连接失败（已切本地 VAD 转写）：{safe_err}");
                             } else {
                                 g.stats.state = "error".into();
                                 g.stats.last_error = safe_err;
@@ -828,9 +928,6 @@ fn spawn_open_mic_listener(
                         } else if g.stats.mode == "open_mic" {
                             g.stats.state = "idle".into();
                             g.stats.mode = "idle".into();
-                        }
-                        if !g.stats.live_caption.trim().is_empty() {
-                            g.stats.last_transcript = g.stats.live_caption.trim().to_string();
                         }
                     }
                     _ => {}
@@ -862,7 +959,7 @@ fn update_live_error(session_id: u64, msg: String) {
 
 pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
     let rate = if sample_rate == 48000 { 48000 } else { 16000 };
-    let mut local_piece_to_transcribe: Option<(u64, Vec<i16>)> = None;
+    let mut local_pieces_to_transcribe: Vec<(u64, Vec<i16>)> = Vec::new();
 
     let level = {
         let Ok(mut g) = engine().lock() else {
@@ -887,6 +984,10 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
         let is_open_mic = g.stats.mode == "open_mic";
         let is_local_vad = is_open_mic && g.open_mic_tx.is_none() && g.stats.state == "listening_local";
 
+        if is_open_mic && g.open_mic_tx.is_some() {
+            g.flush_live_utterance_if_ready(false);
+        }
+
         for chunk in produced {
             let p = peak(&chunk);
             g.monitor.level(p);
@@ -906,17 +1007,28 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
                         g.open_mic_tx = None;
                         g.stats.network_active = false;
                         if g.stats.last_error.is_empty() {
-                            g.stats.last_error = "实时语音通道已断开，请停止后重试".into();
+                            g.stats.last_error = "实时语音通道已断开，已切本地 VAD 转写".into();
                         }
                         if g.stats.state == "listening" || g.stats.state == "connecting" {
-                            g.stats.state = "error".into();
+                            g.stats.state = "listening_local".into();
                         }
                     }
                 } else if is_local_vad {
                     let cuts = g.gate.hear(&chunk);
                     for c in cuts {
-                        if let Cut::Try(piece, _) = c {
-                            local_piece_to_transcribe = Some((g.generation, piece));
+                        match c {
+                            Cut::Try(piece, _) => {
+                                g.pending_vad_piece = Some((g.generation, piece));
+                            }
+                            Cut::On => {
+                                g.pending_vad_piece = None;
+                            }
+                            Cut::Stands => {
+                                if let Some(ready) = g.pending_vad_piece.take() {
+                                    local_pieces_to_transcribe.push(ready);
+                                }
+                            }
+                            Cut::Begun => {}
                         }
                     }
                 }
@@ -932,11 +1044,17 @@ pub fn push_pcm16(samples: &[i16], sample_rate: u32) -> f32 {
         smoothed
     };
 
-    // If open-mic is running in Gate + Transcriber mode (live_model empty, voice_key set), transcribe pieces.
-    if let Some((session_id, piece)) = local_piece_to_transcribe {
+    // Transcribe finalized local-VAD utterances regardless of whether `live_model` was empty or fell back from Live WS.
+    if !local_pieces_to_transcribe.is_empty() {
         let cfg = settings::current();
-        if cfg.live_model.is_empty() && settings::effective_voice_key(&cfg, &cfg.transcribe_url).is_ok() {
-            spawn_transcribe_job(session_id, cfg, piece, false);
+        let can_transcribe = !cfg.transcribe_model.trim().is_empty()
+            && settings::effective_voice_key(&cfg, &cfg.transcribe_url).is_ok();
+        if can_transcribe {
+            for (session_id, piece) in local_pieces_to_transcribe {
+                if transcriber::speaks(&piece) {
+                    spawn_transcribe_job(session_id, cfg.clone(), piece, false);
+                }
+            }
         }
     }
 
@@ -1367,5 +1485,68 @@ mod tests {
         assert!(!st.network_active);
         assert!(st.can_retry_transcribe);
         assert!(st.last_error.contains("取消"), "{}", st.last_error);
+    }
+
+    #[test]
+    fn live_utterance_flushes_on_decision_pause_and_handed() {
+        let mut inner = EngineInner::new();
+        inner.stats.mode = "open_mic".into();
+        inner.stats.state = "listening".into();
+
+        // Unactionable chatter does not trigger dispatch.
+        inner.live_utterance_buf.push_str("嗯今天天气不错");
+        inner.live_last_heard_at = Some(Instant::now() - LIVE_DISPATCH_PAUSE - Duration::from_millis(50));
+        assert!(!inner.flush_live_utterance_if_ready(false));
+        assert_eq!(inner.stats.last_transcript_seq, 0);
+
+        // Actionable utterance waits for pause, then commits and clears live_caption.
+        inner.live_utterance_buf = "打开微信".into();
+        inner.stats.live_caption = "打开微信".into();
+        inner.live_actionable_pending = true;
+        inner.live_last_heard_at = Some(Instant::now());
+        assert!(!inner.flush_live_utterance_if_ready(false));
+        inner.live_last_heard_at = Some(Instant::now() - LIVE_DISPATCH_PAUSE - Duration::from_millis(50));
+        assert!(inner.flush_live_utterance_if_ready(false));
+        assert_eq!(inner.stats.last_transcript_seq, 1);
+        assert_eq!(inner.stats.last_transcript, "打开微信");
+        assert!(inner.stats.live_caption.is_empty());
+
+        // Forced flush (ListenEv::Handed) commits immediately.
+        inner.live_utterance_buf = "往上滑".into();
+        inner.live_last_heard_at = Some(Instant::now());
+        assert!(inner.flush_live_utterance_if_ready(true));
+        assert_eq!(inner.stats.last_transcript_seq, 2);
+        assert_eq!(inner.stats.last_transcript, "往上滑");
+    }
+
+    #[test]
+    fn local_vad_waits_for_stands_and_ignores_false_pause() {
+        let mut g = Gate::default();
+        let mut pending: Option<Vec<i16>> = None;
+        let mut committed = Vec::new();
+        let speech = |secs: f64| -> Vec<i16> {
+            (0..(secs * RATE as f64) as usize)
+                .map(|i| ((i as f64 * 0.05).sin() * 9000.0) as i16)
+                .collect()
+        };
+        let silence = |secs: f64| vec![0i16; (secs * RATE as f64) as usize];
+        // Short 240ms mid-sentence gap triggers Try -> On, then 600ms pause triggers Try -> Stands once.
+        let audio = [silence(0.5), speech(0.8), silence(0.24), speech(0.8), silence(0.6)].concat();
+        for c in audio.chunks_exact(CHUNK) {
+            for ev in g.hear(c) {
+                match ev {
+                    Cut::Try(p, _) => pending = Some(p),
+                    Cut::On => pending = None,
+                    Cut::Stands => {
+                        if let Some(p) = pending.take() {
+                            committed.push(p);
+                        }
+                    }
+                    Cut::Begun => {}
+                }
+            }
+        }
+        assert_eq!(committed.len(), 1, "expected exactly 1 finalized utterance");
+        assert!(transcriber::speaks(&committed[0]));
     }
 }

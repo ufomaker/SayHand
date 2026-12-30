@@ -655,10 +655,11 @@ fn extract_from_responses_text(
     let root: Value = if trimmed.starts_with('{') {
         serde_json::from_str(trimmed).context("Responses 响应 JSON 解析失败")?
     } else {
-        // Handle SSE streaming fallback if a gateway forces text/event-stream.
+        // Parse SSE event stream from Responses API (required by ChatGPT subscription & many gateways).
         let mut completed: Option<Value> = None;
         let mut fallback_call: Option<(String, String)> = None;
         let mut err_msg: Option<String> = None;
+        let mut saw_any_sse = false;
         for line in trimmed.lines() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
@@ -670,15 +671,26 @@ fn extract_from_responses_text(
             let Ok(ev) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            saw_any_sse = true;
             match ev["type"].as_str().unwrap_or("") {
-                "response.completed" => {
+                "response.completed" | "response.incomplete" => {
                     completed = Some(ev["response"].clone());
                 }
                 "response.output_item.done" => {
                     if ev["item"]["type"] == "function_call"
-                        && let (Some(name), Some(args)) =
-                            (ev["item"]["name"].as_str(), ev["item"]["arguments"].as_str())
+                        && let (Some(name), Some(args)) = (
+                            ev["item"]["name"].as_str(),
+                            ev["item"]["arguments"].as_str(),
+                        )
                     {
+                        fallback_call = Some((name.into(), args.into()));
+                    }
+                }
+                "response.function_call_arguments.done" => {
+                    if let (Some(name), Some(args)) = (
+                        ev["name"].as_str(),
+                        ev["arguments"].as_str(),
+                    ) {
                         fallback_call = Some((name.into(), args.into()));
                     }
                 }
@@ -699,12 +711,24 @@ fn extract_from_responses_text(
             bail!("{msg}");
         }
         if let Some(resp) = completed {
+            let has_output = resp["output"].as_array().is_some_and(|a| !a.is_empty());
+            if !has_output {
+                if let Some((name, args)) = fallback_call {
+                    let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+                    return Ok((parse_decision(&name, &val, sent, native)?, resp["usage"].clone()));
+                }
+            }
             resp
         } else if let Some((name, args)) = fallback_call {
             let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
             return Ok((parse_decision(&name, &val, sent, native)?, json!({})));
-        } else {
+        } else if saw_any_sse {
             bail!("Responses SSE 响应缺少完成事件");
+        } else {
+            bail!(
+                "Responses 响应格式无法解析：{}",
+                trimmed.chars().take(240).collect::<String>()
+            );
         }
     };
 
@@ -823,6 +847,61 @@ fn encode_frame(frame: &Frame, native_override: (u32, u32)) -> Result<(Vec<u8>, 
     Ok((jpeg, sent, native))
 }
 
+async fn read_responses_body(resp: reqwest::Response) -> Result<String> {
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ct.contains("text/event-stream") {
+        return Ok(resp.text().await.unwrap_or_default());
+    }
+    use futures_util::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let mut text = String::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("读取 Responses SSE 流失败")?;
+        buf.extend_from_slice(&bytes);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let mut line = buf.drain(..=pos).collect::<Vec<u8>>();
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let s = String::from_utf8_lossy(&line);
+            text.push_str(&s);
+            text.push('\n');
+            if let Some(data) = s.strip_prefix("data:") {
+                let d = data.trim();
+                if d == "[DONE]" {
+                    return Ok(text);
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(d)
+                    && matches!(
+                        ev["type"].as_str(),
+                        Some(
+                            "response.completed"
+                                | "response.failed"
+                                | "response.incomplete"
+                                | "error"
+                        )
+                    )
+                {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+    if !buf.is_empty() {
+        text.push_str(&String::from_utf8_lossy(&buf));
+    }
+    Ok(text)
+}
+
 async fn call_model_step(
     http: &reqwest::Client,
     auth: &Auth,
@@ -846,7 +925,7 @@ async fn call_model_step(
     let auth_header = auth.header().await?;
     let mut resp_body = json!({
         "model": model,
-        "stream": false,
+        "stream": true,
         "store": false,
         "reasoning": {"effort": "none"},
         "tool_choice": "required",
@@ -876,11 +955,12 @@ async fn call_model_step(
     match r {
         Ok(resp) => {
             let st = resp.status();
-            let body_text = resp.text().await.unwrap_or_default();
             if st.is_success() {
+                let body_text = read_responses_body(resp).await?;
                 let (dec, usage) = extract_from_responses_text(&body_text, sent, native)?;
                 return Ok((dec, "responses".into(), usage));
             }
+            let body_text = resp.text().await.unwrap_or_default();
             if auth.plan().is_some() || !matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
                 bail!(
                     "HTTP {st}: {}",
@@ -1190,6 +1270,100 @@ mod tests {
                 summary: "好了".into()
             }
         );
+
+        let sse_empty_completed = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"tap\",\"arguments\":\"{\\\"x\\\":50,\\\"y\\\":100,\\\"reason\\\":\\\"ok\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n";
+        let (dec3, usage3) = extract_from_responses_text(sse_empty_completed, (500, 1000), (1000, 2000)).unwrap();
+        assert!(matches!(dec3, AndroidDecision::Tap { x: 101, y: 201, .. }));
+        assert_eq!(usage3["input_tokens"], 10);
+
+        let sse_args_done = "data: {\"type\":\"response.function_call_arguments.done\",\"name\":\"press_key\",\"arguments\":\"{\\\"key\\\":\\\"home\\\",\\\"reason\\\":\\\"回桌面\\\"}\"}\n\n";
+        let (dec4, _) = extract_from_responses_text(sse_args_done, (500, 1000), (1000, 2000)).unwrap();
+        assert_eq!(
+            dec4,
+            AndroidDecision::PressKey {
+                key: "home".into(),
+                reason: "回桌面".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_request_sets_stream_true_and_parses_sse() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/v1");
+        let saw_stream_true = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = saw_stream_true.clone();
+
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let body_start = loop {
+                let n = s.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break pos + 4;
+                    }
+                }
+            };
+            let req_body = serde_json::from_slice::<Value>(&buf[body_start..]).unwrap_or(Value::Null);
+            if req_body["stream"] == json!(true) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            let sse = if req_body["stream"] == json!(true) {
+                concat!(
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"tap\",\"arguments\":\"{\\\"x\\\":200,\\\"y\\\":400,\\\"reason\\\":\\\"点\\\"}\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n",
+                )
+                .to_string()
+            } else {
+                r#"{"detail":"Stream must be set to true"}"#.to_string()
+            };
+            let status = if req_body["stream"] == json!(true) { 200 } else { 400 };
+            let ct = if status == 200 { "text/event-stream" } else { "application/json" };
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+
+        let http = crate::proxy::client().build().unwrap();
+        let auth = Auth::Key(Key::fake("k-test"));
+        let (dec, api, usage) = call_model_step(
+            &http,
+            &auth,
+            &base,
+            "gpt-6.1-terra",
+            "点一下",
+            1,
+            12,
+            "[]",
+            b"fakejpeg",
+            (400, 800),
+            (1220, 2656),
+        )
+        .await
+        .unwrap();
+        assert!(saw_stream_true.load(Ordering::SeqCst), "Responses request must set stream=true");
+        assert_eq!(api, "responses");
+        assert!(matches!(dec, AndroidDecision::Tap { .. }));
+        assert_eq!(usage["input_tokens"], 12);
     }
 
     #[tokio::test]

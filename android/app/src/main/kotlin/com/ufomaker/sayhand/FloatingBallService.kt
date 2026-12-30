@@ -739,7 +739,7 @@ class FloatingBallService : Service() {
         var canRetry = false
         var lastTrSeq = 0L
         var lastTr = ""
-        var liveCap = ""
+        var replyLine = ""
         if (SayHandCore.isLoaded) {
             try {
                 val vs = JSONObject(SayHandCore.nativeVoiceStatus())
@@ -749,10 +749,10 @@ class FloatingBallService : Service() {
                 trTimeout = vs.optLong("transcribe_timeout_s", 28L)
                 canRetry = vs.optBoolean("can_retry_transcribe", false)
                 rustErr = vs.optString("last_error", "")
-                liveCap = vs.optString("live_caption", "")
                 lastTr = vs.optString("last_transcript", "")
                 lastTrSeq = vs.optLong("last_transcript_seq", 0L)
-                trLine = liveCap.ifEmpty { lastTr }
+                replyLine = vs.optString("live_reply_caption", "").trim()
+                trLine = replyLine
                 val sObj = JSONObject(SayHandCore.nativeLoadSettings())
                 statusModelLine.text = ModelPresets.summaryFromSettings(sObj)
 

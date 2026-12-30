@@ -485,6 +485,12 @@ class VoiceForegroundService : Service() {
                         handleMiniCpmToolCall(toolRaw)
                     }
                     val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
+                    val vState = st.optString("state", "idle")
+                    val trSeq = st.optLong("last_transcript_seq", 0L)
+                    val trTxt = st.optString("last_transcript", "").trim()
+                    if (trSeq > 0L && trTxt.isNotEmpty() && vState != "transcribing" && vState != "recording") {
+                        AgentRunner.onNewTranscript(applicationContext, trSeq, trTxt)
+                    }
                     val rSeq = st.optLong("live_reply_seq", 0L)
                     if (rSeq > lastReplySeq) {
                         lastReplySeq = rSeq

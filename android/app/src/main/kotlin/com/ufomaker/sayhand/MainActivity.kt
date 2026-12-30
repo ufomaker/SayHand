@@ -746,7 +746,7 @@ class MainActivity : Activity() {
         val trElapsed = vs?.optDouble("transcribe_elapsed_s", 0.0) ?: 0.0
         val trTimeout = vs?.optLong("transcribe_timeout_s", 28L) ?: 28L
         val canRetry = vs?.optBoolean("can_retry_transcribe", false) == true
-        val caption = vs?.optString("live_caption").orEmpty()
+        val liveReply = vs?.optString("live_reply_caption").orEmpty().trim()
         val lastTr = vs?.optString("last_transcript").orEmpty()
         val lastTrSeq = vs?.optLong("last_transcript_seq", 0L) ?: 0L
         val rustErr = vs?.let { if (it.isNull("last_error")) "" else it.optString("last_error", "") }.orEmpty()
@@ -856,16 +856,19 @@ class MainActivity : Activity() {
         }
         orbRing.update(level = level, accent = orbStroke, active = isPtt || isOpen || agentRunning)
 
-        // 5. Transcript / Error / Context Action (fixed slots so orb NEVER jumps)
+        // 5. Assistant reply / confirmation / error slot ONLY (never show user command transcripts or task text)
+        val latestSub = SubtitleStore.snapshot().lastOrNull()
         val tr = when {
-            agentRunning && agentSt.lastReason.isNotBlank() -> "${agentSt.task}\n${agentSt.lastAction.ifBlank { "思考中" }} · ${agentSt.lastReason}"
             agentSt.state == AgentRunner.STATE_DONE && agentSt.lastSummary.isNotBlank() -> "✓ ${agentSt.lastSummary}"
-            else -> caption.ifEmpty { lastTr }
+            liveReply.isNotEmpty() -> liveReply
+            latestSub != null && (latestSub.kind == SubtitleStore.Kind.REPLY || latestSub.kind == SubtitleStore.Kind.CONFIRM) -> latestSub.text
+            else -> ""
         }
         if (tr.isNotEmpty()) {
             transcriptText.text = tr
             transcriptText.visibility = View.VISIBLE
         } else {
+            transcriptText.text = ""
             transcriptText.visibility = View.INVISIBLE
         }
         if (err.isNotEmpty()) {
