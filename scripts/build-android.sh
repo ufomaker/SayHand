@@ -6,8 +6,13 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 API=26
 PROFILE="${PROFILE:-all}" # all | release | debug
-APP_VERSION="1.0.19"
-MILESTONE="review-fixes"
+APP_VERSION="${APP_VERSION:-$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/android/app/build.gradle.kts" | head -n 1)}"
+MILESTONE="${MILESTONE:-}"
+
+if [[ -z "${SAYHAND_SEED_RELEASE+x}" && -f "$ROOT/.signing/preset-keys.properties" ]]; then
+    export SAYHAND_SEED_RELEASE=1
+    echo "==> Local preset-keys.properties detected; enabling SAYHAND_SEED_RELEASE=1"
+fi
 
 if [[ ! -d "$NDK" ]]; then
     echo "ERROR: Android NDK not found at $NDK" >&2
@@ -83,9 +88,14 @@ fi
 echo "==> [3/3] Copying APK(s) to dist/"
 mkdir -p "$ROOT/dist"
 
+NAME_SUFFIX=""
+if [[ -n "$MILESTONE" ]]; then
+    NAME_SUFFIX="-${MILESTONE}"
+fi
+
 if [[ "$PROFILE" == "all" || "$PROFILE" == "release" ]]; then
     REL_SRC="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
-    REL_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}-release.apk"
+    REL_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64${NAME_SUFFIX}-release.apk"
     cp "$REL_SRC" "$REL_OUT"
     ls -lh "$REL_OUT"
     shasum -a 256 "$REL_OUT"
@@ -93,7 +103,7 @@ fi
 
 if [[ "$PROFILE" == "all" || "$PROFILE" == "debug" ]]; then
     DBG_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
-    DBG_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64-${MILESTONE}-debug.apk"
+    DBG_OUT="$ROOT/dist/SayHand-${APP_VERSION}-android-arm64${NAME_SUFFIX}-debug.apk"
     cp "$DBG_SRC" "$DBG_OUT"
     ls -lh "$DBG_OUT"
     shasum -a 256 "$DBG_OUT"

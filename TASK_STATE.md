@@ -1,6 +1,17 @@
 # TASK_STATE
 
-## 当前状态（macOS `0.2.6` + Android `android-port` `v1.0.20` / `versionCode=27`）
+## 当前状态（macOS `0.2.6` + Android `android-port` `v1.0.21` / `versionCode=28`）
+- **修复 Android Release 未注入预置 Key 问题**：`scripts/build-android.sh` 新增检测本地 `.signing/preset-keys.properties` 后自动开启 `SAYHAND_SEED_RELEASE=1`（仍支持显式 `SAYHAND_SEED_RELEASE=0`），并自动从 `android/app/build.gradle.kts` 读取 `versionName` 输出标准文件名；升版至 `1.0.21 (vc28)`。
+- **已验证预置注入（仅核验存在性与长度，不打印值）**：Release 与 Debug 的 `BuildConfig` 均已完整写入 `DEFAULT_XIAOMA_URL` (24)、`DEFAULT_XIAOMA_KEY` (62)、`DEFAULT_OFFICIAL_OPENAI_KEY` (164)、`DEFAULT_MINICPM_KEY` (51)；`git diff` 密钥扫描无泄漏。
+- **交付产物（`dist/` 与 `~/Downloads/`）**：
+  - macOS：`SayHand-0.2.6-macos-arm64.zip` / `.dmg`，已安装 `~/Applications/SayHand.app`（`0.2.6`, ad-hoc）。
+  - Android Release：`SayHand-1.0.21-android-arm64-release.apk`（`79aea7ca248f49366af2fbe81701d497910e8592d2aa4da31bcc0cebf9d18322`，`versionCode=28`，V3.0 指纹 `15d0f4d8f1719cb11bfcd2662536ff7ca3fd20aff437d2ed45559beab3d34005`）。
+  - Android Debug：`SayHand-1.0.21-android-arm64-debug.apk`（`55b6f7f139be1221e670e4732f80626ab596b9ef5f68971eb112902720f4a993`，`versionCode=28`，V2 指纹 `65974887200ebb972a00b5e14f3348dc837c68d2e36ebc8cbdf0d67f0c87b9c4`）。
+- **备注**：因 `1.0.19`/`1.0.20` Release 4 个默认值均为空，`SayHandCore.seedDefaultsIfNeeded` 未置位 `seeded_*_v1` 标记；覆盖安装 `1.0.21` 首次打开即会自动把空槽位写入 Android Keystore（不会覆盖用户已手填的值）。
+
+---
+
+## 历史状态（macOS `0.2.6` + Android `android-port` `v1.0.20` / `versionCode=27`）
 - **已完成双端延迟对齐与多帧优化保留**：
   - **macOS `0.2.6`**：修复真实日志暴露的 `stream_id` WS 400 循环（自动单通道降级并同 `hold` 重试一次）、为 `Auth::Key`/网关通道补齐 `service_tier` 400 自动降级（`Provider::plain_tier`）、移植上游 `b2937e4 Act sooner`（`Settle::after_a_step`、`Config::looks_early`、`Executor::short`、说话前缀提前起手）、`MacInput::move_to` 收紧至 12ms 且循环内直接接受 `<= 2px`。已安装 `~/Applications/SayHand.app`（`0.2.6`, ad-hoc），宿主机单测 **515 passed / 0 failed**（+ 4 个新增单测全绿）。
   - **Android `1.0.20 (vc27)`**：保留 100% 双帧对比/静默检测优化的前提下消除 1fps `takeScreenshot()` 自限流（优先走 `ScreenCaptureService` MediaProjection `80ms`/12.5fps 连续内存帧 + 原生 `FrameStore::settle`；纯无障碍模式复用 `F_after`、`1020ms` 精准冷却、监听窗口变化事件静默窗，并限制 UI 树节点数 `64`/字符 `1000`）；补齐 `service_tier: "fast"` 自动降级及 `stream_id` 单通道兜底；默认上传分辨率对齐上游 `600`（Hybrid/放大精修保留 `1080`）；新增 `act(steps:[...])` 多步批处理（最多 5 步，逐子步安全校验）；收紧 `WS_CONNECT_WAIT` 至 `600ms` 并收紧 `step_needs_think`；启动任务/语音时预热 WS 连接；修复 `voice.rs` 空 `Prompts` 并收紧 `LIVE_DISPATCH_PAUSE` 至 `350ms`、悬浮球轮询至 `50ms`；新增全链路分阶段耗时日志与 `MainActivity` 录屏加速提示。
