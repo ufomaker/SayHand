@@ -9,7 +9,7 @@ use crate::minicpm_duplex::{DuplexCmd, DuplexEvent, ToolCallRequest};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, client::IntoClientRequest, http::StatusCode};
@@ -25,8 +25,83 @@ pub const GEMINI_OUTPUT_RATE: u32 = 24_000;
 const AUDIO_CHUNK_SAMPLES: usize = 1_600;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 const MAX_RECONNECTS: u32 = 3;
+const SPEECH_PEAK_TH: i32 = 900;
+const SPEECH_RMS_TH: f32 = 280.0;
+const PREBUF_CHUNKS: usize = 3;
+const HANGOVER_CHUNKS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechGateAction {
+    Idle,
+    SendChunks(Vec<Vec<i16>>),
+    EndStream,
+}
+
+/// Lightweight local RMS/peak speech gate preventing silence & background noise
+/// from triggering Gemini Live native-audio hallucinations, while sending
+/// `audioStreamEnd: true` promptly after each utterance ends.
+#[derive(Default)]
+pub struct SpeechGate {
+    speaking: bool,
+    quiet_chunks: usize,
+    prebuf: VecDeque<Vec<i16>>,
+}
+
+impl SpeechGate {
+    fn is_loud(chunk: &[i16]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let mut peak: i32 = 0;
+        let mut sum_sq: f64 = 0.0;
+        for &s in chunk {
+            let v = (s as i32).abs();
+            if v > peak {
+                peak = v;
+            }
+            let f = s as f64;
+            sum_sq += f * f;
+        }
+        let rms = (sum_sq / chunk.len() as f64).sqrt() as f32;
+        peak >= SPEECH_PEAK_TH || rms >= SPEECH_RMS_TH
+    }
+
+    pub fn feed_chunk(&mut self, chunk_16k: &[i16]) -> SpeechGateAction {
+        let loud = Self::is_loud(chunk_16k);
+        if !self.speaking {
+            if loud {
+                self.speaking = true;
+                self.quiet_chunks = 0;
+                let mut out: Vec<Vec<i16>> = self.prebuf.drain(..).collect();
+                out.push(chunk_16k.to_vec());
+                return SpeechGateAction::SendChunks(out);
+            }
+            if self.prebuf.len() >= PREBUF_CHUNKS {
+                self.prebuf.pop_front();
+            }
+            self.prebuf.push_back(chunk_16k.to_vec());
+            return SpeechGateAction::Idle;
+        }
+        if loud {
+            self.quiet_chunks = 0;
+            return SpeechGateAction::SendChunks(vec![chunk_16k.to_vec()]);
+        }
+        self.quiet_chunks += 1;
+        if self.quiet_chunks >= HANGOVER_CHUNKS {
+            self.speaking = false;
+            self.quiet_chunks = 0;
+            self.prebuf.clear();
+            return SpeechGateAction::EndStream;
+        }
+        SpeechGateAction::SendChunks(vec![chunk_16k.to_vec()])
+    }
+}
+
+pub fn build_audio_stream_end_msg() -> Value {
+    json!({"realtimeInput": {"audioStreamEnd": true}})
+}
 
 pub fn is_gemini_live_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
@@ -168,23 +243,63 @@ pub fn build_setup_message(cfg: &GeminiLiveConfig) -> Value {
     };
 
     let mut sys_text = format!(
-        "你是 SayHand 安卓实时看屏语音助手（当前屏幕 {}x{}）。你会持续收到用户的麦克风语音和实时屏幕画面。\n\
-坐标规范：所有坐标均使用归一化 0~1000 整数，左上角为 (0,0)，右下角为 (1000,1000)。\n\
-操作规则：\n\
-1. 打开或切换应用时，优先直接调用 open_app(name)，不要滑桌面找图标。\n\
-2. 对于画面上清晰可见的目标，直接调用 click / long_press / swipe / input_text / press_key 完成。\n\
-3. 语音回复务必简短自然（中文，1 句以内），执行动作时直接调用工具，不要长篇铺垫。\n\
-4. 涉及付款、转账、永久删除、注销、卸载或发送不可撤回消息时，必须先口头向用户确认，禁止直接点击。",
+        "你是 SayHand 安卓静默执行助手（Skydive 风格，当前屏幕 {}x{}）。你会持续收到用户的麦克风语音和实时屏幕画面。\n\
+\n\
+核心原则（全程静默干活，不要说话）：\n\
+1. 严禁语音播报、严禁说 \"Let me check\" 或任何英文/中文口癖、严禁口述操作步骤！\n\
+2. 仅当用户提出需要答案的问题（如查剩余存储/电量/页面信息）、需要确认高危操作、或确实无法完成时，才调用 reply_text(message) 在屏幕上显示 1 句简短中文答案。\n\
+3. 普通执行指令（打开应用、打开网址、搜索、点击、滑动、返回）全程静默调用工具，绝对不要调用 reply_text，也不要发声。\n\
+\n\
+工具路由规则：\n\
+1. 打开或切换任何应用**必须**直接调用 open_app(name)（禁止回桌面找图标，禁止乱点当前页面元素）。\n\
+2. 打开网址（如百度首页 https://www.baidu.com）直接调用 open_url(url)；浏览器直接搜索直接调用 browser_search(query)（禁止先在 Google 里搜“百度首页”）。\n\
+3. 回答“内存/存储还剩多少”等问题时，必须区分「存储空间剩余量（总量减已用）」与「运行内存总量」，准确回答用户问的剩余数值。\n\
+4. 涉及付款、转账、永久删除、注销、卸载、发送不可撤回消息时，禁止直接点击，必须调用 reply_text 请用户手动确认。",
         cfg.screen_w.max(1),
         cfg.screen_h.max(1),
     );
     if cfg.hybrid {
         sys_text.push_str(
-            "\n5. 混合模式：遇到密集/极小的中文按钮、看不清的文字、点击无变化、或需要复杂多步规划时，立即调用 escalate_to_gpt 把任务交给 GPT 高清视觉精修。",
+            "\n5. 混合模式（最优先）：任何多步操作、跨页面操作、密集中文列表点击、或页面内搜索提交（例如“打开某应用然后搜索某词并打开”），立刻调用 escalate_to_gpt(task, reason=\"complex_plan\") 把完整任务一次性交给高精度 GPT 执行，不要自己反复试错乱点！",
         );
     }
 
     let mut decls = vec![
+        json!({
+            "name": "reply_text",
+            "description": "仅在回答用户提问、请求高危操作确认、或无法完成时，在屏幕上显示 1 句简短中文文字答案。普通执行动作绝对不要调用。",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "message": {"type": "STRING", "description": "简短中文答案或确认提示"}
+                },
+                "required": ["message"]
+            }
+        }),
+        json!({
+            "name": "open_url",
+            "description": "直接在浏览器中打开指定网址（如 https://www.baidu.com），比搜索更快更准",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "url": {"type": "STRING", "description": "完整 URL 或域名"},
+                    "browser": {"type": "STRING", "description": "可选：浏览器名称，如 Chrome / 浏览器"}
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "browser_search",
+            "description": "直接在浏览器中搜索关键词（一步到位打开搜索结果页）",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING", "description": "搜索关键词"},
+                    "browser": {"type": "STRING", "description": "可选：浏览器名称，如 Chrome / 浏览器"}
+                },
+                "required": ["query"]
+            }
+        }),
         json!({
             "name": "open_app",
             "description": "直接按应用名称打开手机已安装的 App（如 浏览器、微信、设置、淘宝、美团）",
@@ -304,6 +419,9 @@ pub fn build_setup_message(cfg: &GeminiLiveConfig) -> Value {
             "model": model,
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
+                "thinkingConfig": {
+                    "thinkingBudget": 0
+                },
                 "speechConfig": {
                     "voiceConfig": {
                         "prebuiltVoiceConfig": {
@@ -694,6 +812,8 @@ impl GeminiLiveRunner {
 
         let mut ready = false;
         let mut pending_call_names: HashMap<String, String> = HashMap::new();
+        let mut speech_gate = SpeechGate::default();
+        let mut last_jpeg: Option<String> = None;
         let mut last_client_tx = Instant::now();
         let mut last_turn_end_or_tx = Instant::now();
         let mut first_audio_sent = false;
@@ -710,10 +830,24 @@ impl GeminiLiveRunner {
                 }
                 _ = keepalive.tick() => {
                     // Gemini BidiGenerateContent closes idle sessions after 120s without app-layer input.
+                    // Refresh with the last screen frame (preferred) or a tiny silent pulse + audioStreamEnd
+                    // so keepalive never triggers hallucinated speech.
                     if ready && last_client_tx.elapsed() >= KEEPALIVE_INTERVAL {
-                        let silence = [0i16; 320];
-                        let msg = build_audio_chunk_msg(&silence);
-                        if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
+                        let send_res = if let Some(ref b64) = last_jpeg {
+                            let msg = build_video_frame_msg(b64);
+                            ws_send_timeout(&mut ws, Message::text(msg.to_string())).await
+                        } else {
+                            let silence = [0i16; 320];
+                            let msg = build_audio_chunk_msg(&silence);
+                            match ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
+                                Ok(()) => {
+                                    let end_msg = build_audio_stream_end_msg();
+                                    ws_send_timeout(&mut ws, Message::text(end_msg.to_string())).await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        if let Err(e) = send_res {
                             return SessionOutcome::Retryable {
                                 reason: "keepalive_failed".into(),
                                 message: redact_gemini_error(&e, &self.key),
@@ -729,18 +863,37 @@ impl GeminiLiveRunner {
                             let rs = resample_i16_to_16k(&samples, in_rate);
                             audio_buf.extend_from_slice(&rs);
                             if ready && audio_buf.len() >= AUDIO_CHUNK_SAMPLES {
-                                let take = (audio_buf.len() / AUDIO_CHUNK_SAMPLES) * AUDIO_CHUNK_SAMPLES;
-                                let chunk: Vec<i16> = audio_buf.drain(..take).collect();
-                                let msg = build_audio_chunk_msg(&chunk);
-                                if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
-                                    return SessionOutcome::Retryable {
-                                        reason: "audio_send_failed".into(),
-                                        message: redact_gemini_error(&e, &self.key),
-                                        had_ready: ready,
-                                    };
+                                while audio_buf.len() >= AUDIO_CHUNK_SAMPLES {
+                                    let chunk: Vec<i16> = audio_buf.drain(..AUDIO_CHUNK_SAMPLES).collect();
+                                    match speech_gate.feed_chunk(&chunk) {
+                                        SpeechGateAction::Idle => {}
+                                        SpeechGateAction::SendChunks(chunks) => {
+                                            for c in chunks {
+                                                let msg = build_audio_chunk_msg(&c);
+                                                if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
+                                                    return SessionOutcome::Retryable {
+                                                        reason: "audio_send_failed".into(),
+                                                        message: redact_gemini_error(&e, &self.key),
+                                                        had_ready: ready,
+                                                    };
+                                                }
+                                            }
+                                            last_client_tx = Instant::now();
+                                            last_turn_end_or_tx = Instant::now();
+                                        }
+                                        SpeechGateAction::EndStream => {
+                                            let end_msg = build_audio_stream_end_msg();
+                                            if let Err(e) = ws_send_timeout(&mut ws, Message::text(end_msg.to_string())).await {
+                                                return SessionOutcome::Retryable {
+                                                    reason: "audio_end_failed".into(),
+                                                    message: redact_gemini_error(&e, &self.key),
+                                                    had_ready: ready,
+                                                };
+                                            }
+                                            last_client_tx = Instant::now();
+                                        }
+                                    }
                                 }
-                                last_client_tx = Instant::now();
-                                last_turn_end_or_tx = Instant::now();
                             } else if audio_buf.len() > GEMINI_INPUT_RATE as usize * 3 {
                                 // Cap pre-setup buffer so reconnects never stall with stale audio.
                                 let drop_n = audio_buf.len() - AUDIO_CHUNK_SAMPLES;
@@ -755,6 +908,7 @@ impl GeminiLiveRunner {
                 maybe_cmd = cmd_rx.recv(), if cmd_open && ready => {
                     match maybe_cmd {
                         Some(DuplexCmd::VideoFrame(b64)) => {
+                            last_jpeg = Some(b64.clone());
                             let msg = build_video_frame_msg(&b64);
                             if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
                                 return SessionOutcome::Retryable {
@@ -946,9 +1100,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(std_msg["setup"]["generationConfig"]["responseModalities"], json!(["AUDIO"]));
+        assert_eq!(std_msg["setup"]["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
         let std_decls = std_msg["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert!(std_decls.iter().any(|d| d["name"] == "open_app"));
         assert!(std_decls.iter().any(|d| d["name"] == "click"));
+        assert!(std_decls.iter().any(|d| d["name"] == "reply_text"));
+        assert!(std_decls.iter().any(|d| d["name"] == "open_url"));
+        assert!(std_decls.iter().any(|d| d["name"] == "browser_search"));
         assert!(!std_decls.iter().any(|d| d["name"] == "escalate_to_gpt"));
         assert_eq!(std_decls[0]["parameters"]["type"], "OBJECT");
 
@@ -958,6 +1116,37 @@ mod tests {
         });
         let hyb_decls = hyb_msg["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert!(hyb_decls.iter().any(|d| d["name"] == "escalate_to_gpt"));
+    }
+
+    #[test]
+    fn speech_gate_prebuffers_speech_and_emits_audio_stream_end() {
+        let mut gate = SpeechGate::default();
+        let quiet = vec![10i16; AUDIO_CHUNK_SAMPLES];
+        let loud = vec![2000i16; AUDIO_CHUNK_SAMPLES];
+
+        // Quiet frames stay Idle and pre-buffer up to PREBUF_CHUNKS
+        for _ in 0..5 {
+            assert_eq!(gate.feed_chunk(&quiet), SpeechGateAction::Idle);
+        }
+
+        // First loud frame flushes PREBUF_CHUNKS + current chunk = 4 chunks
+        match gate.feed_chunk(&loud) {
+            SpeechGateAction::SendChunks(chunks) => assert_eq!(chunks.len(), PREBUF_CHUNKS + 1),
+            other => panic!("expected SendChunks, got {other:?}"),
+        }
+
+        // Hangover quiet chunks 1..5 continue sending
+        for i in 1..HANGOVER_CHUNKS {
+            match gate.feed_chunk(&quiet) {
+                SpeechGateAction::SendChunks(chunks) => assert_eq!(chunks.len(), 1, "hangover {i}"),
+                other => panic!("expected SendChunks on hangover {i}, got {other:?}"),
+            }
+        }
+        // Final hangover chunk emits EndStream once
+        assert_eq!(gate.feed_chunk(&quiet), SpeechGateAction::EndStream);
+        // Subsequent quiet stays Idle
+        assert_eq!(gate.feed_chunk(&quiet), SpeechGateAction::Idle);
+        assert_eq!(build_audio_stream_end_msg(), json!({"realtimeInput": {"audioStreamEnd": true}}));
     }
 
     #[test]

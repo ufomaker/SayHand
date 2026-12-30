@@ -188,6 +188,31 @@ object AppLauncher {
         return p.contains("chrome") || p.contains("firefox") || p.contains("emmx") || p.contains("google")
     }
 
+    fun launchUrl(context: Context, rawUrl: String, browserHint: String = "浏览器"): Pair<Boolean, String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false to "网址为空"
+        val withScheme = if (URL_SCHEME_RE.matches(trimmed)) trimmed else "https://$trimmed"
+        val uri = runCatching { Uri.parse(withScheme) }.getOrNull()
+            ?: return false to "网址格式无效：$trimmed"
+        var apps = loadLaunchableApps(context, forceRefresh = false)
+        val hint = browserHint.trim().ifEmpty { "浏览器" }
+        var target = findBestApp(context, hint, apps) ?: findBestApp(context, "浏览器", apps)
+        if (target == null) {
+            apps = loadLaunchableApps(context, forceRefresh = true)
+            target = findBestApp(context, hint, apps) ?: findBestApp(context, "浏览器", apps)
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            if (target != null) setPackage(target.pkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            true to (target?.label ?: "浏览器")
+        } catch (t: Throwable) {
+            false to "打开网址失败：${t.javaClass.simpleName}"
+        }
+    }
+
     fun launchBrowserSearch(context: Context, appQuery: String, searchQuery: String): Pair<Boolean, String> {
         val q = searchQuery.trim()
         if (q.isEmpty()) return false to "搜索词为空"

@@ -1,6 +1,29 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` 阶段 1 `v1.0.24` + 阶段 2 `v1.0.25` / `versionCode=32` 已全部完成，未推送）
+## 当前状态（Android `android-port` `v1.0.26` / `versionCode=33` 已完成并装机验证，未推送）
+- **Skydive 静默执行改造 + 录屏 6 大问题根治（`v1.0.26`, `versionCode=33`）**：
+  - **彻底静音 + 仅必要时文字回答**：
+    - `VoiceForegroundService.kt`：停止向 `MiniCpmAudioPlayer` 播放任何合成语音（仍排空 Rust 缓冲），不再将原始 `live_reply_caption` 吐上屏幕；启动新会话清空旧报错与字幕；每次 `omni` 手势结束 `700ms` 后自动隐藏光标；
+    - `AgentRunner.kt`：直通 `open_app` / `browser_search` 静默执行不弹窗；新增 `shouldShowCompletionReply()`，仅在提问/非例行叙述时展示文字答案（保留 `CONFIRM` / `ERROR`）；
+    - `SubtitleStore.kt`：合并 Gemini 输出中多余的中文分词空格，并兜底过滤孤立 `"let me check"`。
+  - **Gemini Live 降延迟 + 消幻觉 + 直通工具**（`src/gemini_live.rs`）：
+    - `setup.generationConfig` 新增 `thinkingConfig: { thinkingBudget: 0 }`；
+    - 新增本地 RMS/峰值人声门控 `SpeechGate`（300ms 预缓冲、600ms 停顿发 `audioStreamEnd: true`），90s 保活优先复用 `last_jpeg` 视频帧，杜绝静音自言自语；
+    - 新增直通工具 `reply_text`、`open_url`、`browser_search`，并重写静默提示词（严禁英文口癖与口述步骤，多步/跨页/搜索提交在 Hybrid 下直接 `escalate_to_gpt(reason="complex_plan")`）；
+    - `AppLauncher.kt` 新增 `launchUrl()`。
+  - **修复双脑互抢 + `1 步上限` 报错**（`AgentRunner.kt`, `VoiceForegroundService.kt`, `src/android/agent_loop.rs`）：
+    - `startHybridEscalation` 默认步数从 `1` 提升至 `8`（上限 12）；
+    - GPT 运行期间暂停 Gemini 1fps 推屏与非 `stop` 工具调用；静默丢弃 `pushHybridStandaloneProgress` 不再回推 `clientContent` 诱发乒乓复读；
+    - `agent_loop.rs::system_prompt()` 新增静默执行规则。
+- **验证与产物**：
+  - ARM64 真机（`cd9fbfc4`）单元测试：**`38 passed; 0 failed`**（含新增 `speech_gate_prebuffers_speech_and_emits_audio_stream_end` 与 `thinkingBudget: 0` / 新工具断言）；
+  - Release APK：`dist/SayHand-1.0.26-android-arm64-release.apk`（23M，SHA-256 `04ce5765ca7b63994dc59641bb4ca7f2ef5dd394206c7979f6821aca7adffd7f`，`versionCode=33`）；
+  - 已覆盖安装至 `cd9fbfc4`，真机验证 **Gemini Live + GPT 混合** 在带 `thinkingBudget: 0` 及 3 个新工具声明下**一次建连成功**（`● 实时聆听 / Live`，无报错、无崩溃、无旧报错残留）。
+- **未推送远端**：本地提交于 `android-port`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.25` / `versionCode=32`，已推送 `origin` `72a1d24`）
 - **阶段 2（`v1.0.25`, `versionCode=32`，Gemini Live 全双工看屏 + 语音 + GPT HD Hybrid 模式）**：
   - **新增 `src/gemini_live.rs`**（挂在 `src/lib.rs` Android 目标下）：实现 Google Gemini Live API (`BidiGenerateContent`) 全双工 WebSocket 客户端，复用 `minicpm_duplex::{DuplexCmd, DuplexEvent, ToolCallRequest}`：
     - `setup` 配置 `AUDIO` 输出 + 输入/输出转写 + 大写 Schema 工具声明（`open_app`/`click`/`long_press`/`swipe`/`input_text`/`press_key`/`stop` + Hybrid 模式 `escalate_to_gpt`）；

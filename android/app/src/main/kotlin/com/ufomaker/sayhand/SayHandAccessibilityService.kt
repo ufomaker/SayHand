@@ -721,6 +721,10 @@ class SayHandAccessibilityService : AccessibilityService() {
         var lastError: String = ""
             private set
 
+        fun clearLastError() {
+            lastError = ""
+        }
+
         @Volatile
         var onStateChanged: (() -> Unit)? = null
 

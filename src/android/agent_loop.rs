@@ -932,7 +932,8 @@ fn system_prompt() -> &'static str {
 8. 连续多次同区域点击无变化时，必须换策略（滑动查找、返回上一页或 fail 说明原因）。\n\
 9. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
 10. 涉及支付、转账、永久删除、注销、卸载、发送不可撤回消息时，必须停止并调用 fail 说明需要用户手动确认。\n\
-11. reason/summary/text/target 均用简短中文。"
+11. reason/summary/text/target 均用简短中文。\n\
+12. 静默执行：纯执行操作完成时（如打开应用、跳转页面、搜索、滚动），done/finish 的 summary 留空即可，不要汇报操作步骤；仅当用户提出需要答案的问题（如查剩余存储/电量/页面内容）时，在 summary 写 1 句直接答案。"
 }
 
 fn responses_tools() -> Value {

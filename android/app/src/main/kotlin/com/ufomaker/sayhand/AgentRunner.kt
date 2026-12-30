@@ -251,7 +251,7 @@ object AgentRunner {
         hintX: Int = -1,
         hintY: Int = -1,
         planOnly: Boolean = false,
-        maxSteps: Int = if (planOnly) 1 else if (reason == "complex_plan" || reason == "self_request") 4 else 1,
+        maxSteps: Int = if (planOnly) 1 else 8,
         onProgress: ((phase: String, detail: String) -> Unit)? = null,
     ): Boolean {
         val cfg = HybridConfig(
@@ -262,7 +262,25 @@ object AgentRunner {
             planOnly = planOnly,
             onProgress = onProgress,
         )
-        return startInternal(context, task, maxSteps.coerceIn(1, 6), cfg)
+        return startInternal(context, task, maxSteps.coerceIn(1, 12), cfg)
+    }
+
+    private val QUESTION_HINTS = listOf(
+        "?", "？", "多少", "剩", "几", "什么", "查看", "看一下", "看看", "查一下",
+        "有没有", "哪", "怎么", "是否", "what", "how", "check",
+    )
+
+    private val ROUTINE_NARRATION_PREFIXES = listOf(
+        "已打开", "已在", "已进入", "已返回", "已向下", "已向上",
+        "已点击", "已输入", "已完成", "已滚动", "搜索或输入地址栏",
+    )
+
+    internal fun shouldShowCompletionReply(task: String, summary: String): Boolean {
+        val s = summary.trim()
+        if (s.isEmpty()) return false
+        val tLower = task.trim().lowercase()
+        if (QUESTION_HINTS.any { tLower.contains(it) }) return true
+        return ROUTINE_NARRATION_PREFIXES.none { s.startsWith(it) }
     }
 
     private fun startInternal(
@@ -285,7 +303,6 @@ object AgentRunner {
                 if (launched) {
                     val summary = "已打开$label"
                     Log.i(TAG, "direct_open app=$label ms=${SystemClock.elapsedRealtime() - directStartMs}")
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
                     updateStatus(
                         Status(
                             state = STATE_DONE,
@@ -312,7 +329,6 @@ object AgentRunner {
                         TAG,
                         "direct_browser_search app=${browserSearch.appQuery} q=${browserSearch.searchQuery} ms=${SystemClock.elapsedRealtime() - directStartMs}",
                     )
-                    SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
                     updateStatus(
                         Status(
                             state = STATE_DONE,
@@ -753,7 +769,7 @@ object AgentRunner {
                     "done" -> {
                         val summary = subDec.optString("summary", "").ifBlank { "已完成" }
                         PointerOverlay.active?.hideLater()
-                        if (summary.isNotBlank()) {
+                        if (shouldShowCompletionReply(task, summary)) {
                             SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
                         }
                         hybrid?.onProgress?.invoke("完成", "$summary（耗时 ${SystemClock.elapsedRealtime() - startedMs}ms）")
@@ -1479,7 +1495,7 @@ object AgentRunner {
             if (wantFinish && !skipToNextLoop && stepEffectiveChange && !userTakeoverPending.get() && !replanPending.get()) {
                 val summary = finishSummary.ifBlank { reason.ifBlank { "已完成" } }
                 PointerOverlay.active?.hideLater()
-                if (summary.isNotBlank()) {
+                if (shouldShowCompletionReply(task, summary)) {
                     SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
                 }
                 hybrid?.onProgress?.invoke("完成", "$summary（耗时 ${SystemClock.elapsedRealtime() - startedMs}ms）")

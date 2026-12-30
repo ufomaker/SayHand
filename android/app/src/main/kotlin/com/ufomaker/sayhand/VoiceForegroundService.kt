@@ -241,6 +241,8 @@ class VoiceForegroundService : Service() {
         lastReadFrames = 0L
         lastZeroSampleFrames = 0L
         lastMaxPeak = 0f
+        SubtitleStore.clear()
+        SayHandAccessibilityService.clearLastError()
 
         if (SayHandCore.isLoaded) {
             try {
@@ -575,17 +577,13 @@ class VoiceForegroundService : Service() {
             startMiniCpmOmniFramePump(loopId, loopActive)
         }
         miniCpmPumpThread = thread(name = "MiniCpmPump-$loopId", isDaemon = true) {
-            var lastReplySeq = 0L
             var lastEarlyAppSeq = 0L
             while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
                 try {
-                    if (SayHandCore.nativeTakeMiniCpmInterruptFlag()) {
-                        MiniCpmAudioPlayer.flush()
-                    }
+                    // Skydive silent execution: always drain audio/interrupt buffers so Rust queues never stall,
+                    // but never play synthesized speech or narrate intermediate steps on screen.
+                    SayHandCore.nativeTakeMiniCpmInterruptFlag()
                     val pcm = SayHandCore.nativeDrainMiniCpmAudio(4800)
-                    if (pcm.isNotEmpty()) {
-                        MiniCpmAudioPlayer.enqueue(pcm, 24000)
-                    }
                     val toolRaw = SayHandCore.nativePollMiniCpmToolCall()
                     if (toolRaw.isNotBlank()) {
                         try {
@@ -615,14 +613,6 @@ class VoiceForegroundService : Service() {
                     if (trSeq > 0L && trTxt.isNotEmpty() && vState != "transcribing" && vState != "recording") {
                         AgentRunner.onNewTranscript(applicationContext, trSeq, trTxt)
                     }
-                    val rSeq = st.optLong("live_reply_seq", 0L)
-                    if (rSeq > lastReplySeq) {
-                        lastReplySeq = rSeq
-                        val replyTxt = st.optString("live_reply_caption", "").trim()
-                        if (replyTxt.isNotEmpty()) {
-                            SubtitleStore.append(SubtitleStore.Kind.REPLY, replyTxt, replaceLastIfSameKind = true)
-                        }
-                    }
                     Thread.sleep(if (pcm.isNotEmpty()) 25L else 60L)
                 } catch (_: InterruptedException) {
                     break
@@ -639,6 +629,11 @@ class VoiceForegroundService : Service() {
             var hasSentFirst = false
             while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
                 try {
+                    // Pause frame pushing while GPT AgentRunner owns the screen so the two brains never fight.
+                    if (AgentRunner.isRunning) {
+                        Thread.sleep(400L)
+                        continue
+                    }
                     val vs = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
                     val lastActMs = vs.optLong("minicpm_last_activity_unix_ms", 0L)
                     val idleMs = if (lastActMs > 0L) System.currentTimeMillis() - lastActMs else 0L
@@ -647,6 +642,7 @@ class VoiceForegroundService : Service() {
                         Thread.sleep(intervalMs)
                     }
                     if (!loopActive.get() || activeCaptureId.get() != loopId) break
+                    if (AgentRunner.isRunning) continue
 
                     // Prefer AccessibilityService.takeScreenshot (API 30+, serialized with short TTL cache);
                     // fallback to existing MediaProjection FrameStore if throttled/unavailable.
@@ -681,6 +677,15 @@ class VoiceForegroundService : Service() {
             val isHybrid = obj.optBoolean("hybrid", false)
             val args = obj.optJSONObject("arguments") ?: org.json.JSONObject()
             if (id.isEmpty()) return
+            // While GPT AgentRunner is actively driving the screen, only allow stop commands from the voice model.
+            if (AgentRunner.isRunning && name != "stop" && name != "stop_current_task") {
+                val skipped = org.json.JSONObject()
+                    .put("ok", true)
+                    .put("skipped", true)
+                    .put("status", "gpt_running")
+                SayHandCore.nativeSubmitMiniCpmToolResult(id, skipped.toString())
+                return
+            }
             val result = if (isOmni) {
                 executeOmniDirectTool(name, obj, args, isHybrid, loopId, loopActive)
             } else {
@@ -715,16 +720,9 @@ class VoiceForegroundService : Service() {
     }
 
     private fun pushHybridStandaloneProgress(phase: String, detail: String) {
-        val seq = hybridEventSeq.incrementAndGet()
-        val body = if (detail.isBlank()) {
-            "【GPT后援·$phase】请继续关注屏幕并简短向用户语音播报。"
-        } else {
-            "【GPT后援·$phase】${detail.trim()}。请继续观察屏幕并简短向用户语音汇报。"
-        }
-        try {
-            SayHandCore.nativePushMiniCpmStandaloneEvent("gpt-esc-$seq", body)
-        } catch (_: Throwable) {
-        }
+        // Skydive silent handoff: do NOT push progress narration back to Gemini Live,
+        // avoiding ping-pong tool calls and repeated "Let me check" chatter.
+        Log.d(TAG, "hybrid progress [$phase]: $detail")
     }
 
     private fun launchHybridGptEscalation(
@@ -844,6 +842,7 @@ class VoiceForegroundService : Service() {
                 }
                 mainHandler.post { PointerOverlay.active?.tapAt(px, py) {} }
                 val ok = execGestureOnA11y { cb -> a11y.tap(px, py, cb) }
+                mainHandler.post { PointerOverlay.active?.hideLater(700L) }
                 if (isHybrid && ok) {
                     // Trigger #1: verify screen/region changed after click; escalate with red-ring crop if unchanged.
                     val capPx = px.toInt()
@@ -941,6 +940,7 @@ class VoiceForegroundService : Service() {
                 }
                 mainHandler.post { PointerOverlay.active?.longPressAt(px, py, dur) {} }
                 val ok = execGestureOnA11y { cb -> a11y.longPress(px, py, dur, cb) }
+                mainHandler.post { PointerOverlay.active?.hideLater(700L) }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "long_press")
@@ -961,6 +961,7 @@ class VoiceForegroundService : Service() {
                 val dur = args.optLong("duration_ms", 350L).coerceIn(120L, 2000L)
                 mainHandler.post { PointerOverlay.active?.swipe(px1, py1, px2, py2, dur) {} }
                 val ok = execGestureOnA11y { cb -> a11y.swipe(px1, py1, px2, py2, dur, cb) }
+                mainHandler.post { PointerOverlay.active?.hideLater(700L) }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "swipe")
@@ -978,6 +979,7 @@ class VoiceForegroundService : Service() {
                 val x = if (hasCoords) envelope.optInt("px").toFloat() else null
                 val y = if (hasCoords) envelope.optInt("py").toFloat() else null
                 val ok = execOnMainSync { a11y.inputText(text, x, y) }
+                mainHandler.post { PointerOverlay.active?.hideLater(700L) }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "input_text")
@@ -996,12 +998,62 @@ class VoiceForegroundService : Service() {
                     .put("key", key)
                     .apply { if (!ok) put("error", SayHandAccessibilityService.lastError.ifBlank { "按键不支持或失败" }) }
             }
+            "reply_text" -> {
+                val msg = args.optString("message", "").trim()
+                if (msg.isNotEmpty()) {
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, msg, replaceLastIfSameKind = true)
+                }
+                org.json.JSONObject()
+                    .put("ok", true)
+                    .put("action", "reply_text")
+            }
+            "open_url" -> {
+                val url = args.optString("url", "").trim()
+                val browser = args.optString("browser", "浏览器").trim()
+                if (url.isEmpty()) {
+                    return org.json.JSONObject().put("ok", false).put("error", "缺少 url 参数")
+                }
+                var detail = ""
+                val ok = execOnMainSync {
+                    val (success, info) = AppLauncher.launchUrl(applicationContext, url, browser)
+                    detail = info
+                    success
+                }
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "open_url")
+                    .put("url", url)
+                    .put(if (ok) "browser" else "error", detail)
+            }
+            "browser_search" -> {
+                val query = args.optString("query", "").trim()
+                val browser = args.optString("browser", "浏览器").trim().ifEmpty { "浏览器" }
+                if (query.isEmpty()) {
+                    return org.json.JSONObject().put("ok", false).put("error", "缺少 query 参数")
+                }
+                var detail = ""
+                val ok = execOnMainSync {
+                    val (success, info) = AppLauncher.launchBrowserSearch(applicationContext, browser, query)
+                    detail = info
+                    success
+                }
+                org.json.JSONObject()
+                    .put("ok", ok)
+                    .put("action", "browser_search")
+                    .put("query", query)
+                    .put(if (ok) "detail" else "error", detail)
+            }
             "open_app" -> {
                 val appName = args.optString("name", "").trim()
                 if (appName.isEmpty()) {
                     return org.json.JSONObject().put("ok", false).put("error", "缺少 name 参数")
                 }
-                val (ok, detail) = launchAppDirectly(appName)
+                var detail = ""
+                val ok = execOnMainSync {
+                    val (success, label, pkg) = AppLauncher.launchByNameWithPackage(applicationContext, appName)
+                    detail = if (success) "$label($pkg)" else label
+                    success
+                }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "open_app")

@@ -85,8 +85,14 @@ object SubtitleStore {
      */
     fun append(kind: Kind, rawText: String, isError: Boolean = (kind == Kind.ERROR), replaceLastIfSameKind: Boolean = false) {
         if (kind == Kind.HEARD) return
-        val text = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+        val stripped = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+        // Strip stray spaces emitted between adjacent CJK characters (e.g. Gemini transcription).
+        val text = stripped
+            .replace(Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])"), "$1$2")
+            .replace(Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])"), "$1$2")
+            .trim()
         if (text.isEmpty()) return
+        if (kind == Kind.REPLY && text.lowercase().replace(".", "").trim() == "let me check") return
         val effectiveError = isError || kind == Kind.ERROR
         val snap = synchronized(lock) {
             val last = entries.lastOrNull()
