@@ -96,15 +96,17 @@ object MiniCpmAudioPlayer {
 
     /** Immediately drops queued audio and flushes the hardware AudioTrack (barge-in / stop). */
     fun flush() {
-        queue.clear()
-        val at = track ?: return
-        try {
-            at.pause()
-            at.flush()
-            if (running.get()) {
-                at.play()
+        synchronized(lock) {
+            queue.clear()
+            val at = track ?: return
+            try {
+                at.pause()
+                at.flush()
+                if (running.get()) {
+                    at.play()
+                }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
     }
 

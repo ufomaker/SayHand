@@ -31,7 +31,6 @@ object AgentRunner {
     private const val MAX_FULL_HISTORY_ITEMS = 6
     private const val STUCK_TAP_RADIUS_PX = 48
     private const val STUCK_REPEAT_THRESHOLD = 3
-    private const val MAX_UPLOAD_HEIGHT_EST = 960
     private const val TAKEOVER_STILL_MS = 1_200L
     private const val TAKEOVER_MAX_WAIT_MS = 15_000L
 
@@ -69,6 +68,7 @@ object AgentRunner {
     private var workerThread: Thread? = null
     @Volatile
     private var pendingMeanwhileNote: String = ""
+    private val replanPending = AtomicBoolean(false)
     private val userTakeoverPending = AtomicBoolean(false)
     @Volatile
     private var lastTakeoverTouchMs: Long = 0L
@@ -84,17 +84,28 @@ object AgentRunner {
         return false
     }
 
-    private fun isSensitiveNodeText(reason: String, nodeLabel: String): Boolean {
-        val combined = "$reason $nodeLabel".lowercase()
-        val negations = listOf("取消", "返回", "关闭", "不删", "不要删", "放弃", "cancel", "back", "dismiss")
-        if (negations.any { combined.contains(it) }) return false
+    internal fun isSensitiveNodeText(reason: String, nodeLabel: String): Boolean {
+        val reasonLower = reason.trim().lowercase()
+        val labelLower = nodeLabel.trim().lowercase()
+        if (reasonLower.isEmpty() && labelLower.isEmpty()) return false
         val risky = listOf(
             "确认支付", "立即支付", "确认付款", "立即付款", "确认转账", "立即转账",
-            "立即扣款", "免密支付", "提交订单并支付", "确认发送红包", "永久删除",
-            "彻底删除", "删除全部", "清空数据", "恢复出厂", "注销账号", "卸载",
-            "confirm payment", "pay now", "transfer now", "delete account", "factory reset", "uninstall",
+            "立即扣款", "付款", "支付", "免密支付", "提交订单并支付", "提交订单", "下单", "购买",
+            "发红包", "确认发送红包", "发送",
+            "永久删除", "彻底删除", "删除全部", "删除", "清空数据", "恢复出厂", "注销账号", "卸载",
+            "confirm payment", "pay now", "transfer now", "purchase", "checkout",
+            "delete account", "factory reset", "uninstall", "wipe data", "delete", "send",
         )
-        return risky.any { combined.contains(it) }
+        val dismissWords = listOf(
+            "取消", "返回", "关闭", "不删", "不要删", "放弃", "cancel", "back", "dismiss", "decline",
+        )
+        val reasonRisky = risky.any { reasonLower.contains(it) }
+        val labelRisky = risky.any { labelLower.contains(it) }
+        if (!reasonRisky && !labelRisky) return false
+        if (labelLower.isNotEmpty() && dismissWords.any { labelLower.contains(it) } && !labelRisky && !reasonRisky) {
+            return false
+        }
+        return true
     }
 
     private fun buildCompressedHistory(history: List<String>): String {
@@ -200,6 +211,7 @@ object AgentRunner {
                     pendingMeanwhileNote = text.take(120)
                     if (check.turnedAround) {
                         Log.i(TAG, "mid-task turned_around detected; cancelling in-flight step seq=$seq")
+                        replanPending.set(true)
                         SayHandCore.nativeCancelAgentStep()
                     } else {
                         Log.i(TAG, "mid-task meanwhile note queued seq=$seq len=${text.length}")
@@ -278,6 +290,9 @@ object AgentRunner {
                 val appCtx = context.applicationContext
                 val myWaitRun = runSeq.incrementAndGet()
                 cancelled.set(false)
+                replanPending.set(false)
+                SayHandCore.nativeCancelAgentStep()
+                workerThread?.interrupt()
                 updateStatus(
                     Status(
                         state = STATE_RUNNING,
@@ -308,6 +323,7 @@ object AgentRunner {
                                 } else {
                                     "等待无障碍服务连接超时，请到无障碍设置关闭后重新开启"
                                 }
+                                hybrid?.onProgress?.invoke("失败", msg)
                                 SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                                 updateStatus(Status(state = STATE_ERROR, task = cleaned, lastError = msg))
                                 return@thread
@@ -323,6 +339,7 @@ object AgentRunner {
                 return true
             }
             val msg = "无障碍服务未连接，请先开启「SayHand 无障碍操控」"
+            hybrid?.onProgress?.invoke("失败", msg)
             SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
             updateStatus(
                 Status(
@@ -337,6 +354,7 @@ object AgentRunner {
         // Stop any previous run cleanly.
         val myRun = runSeq.incrementAndGet()
         cancelled.set(false)
+        replanPending.set(false)
         pendingMeanwhileNote = ""
         SayHandCore.nativeCancelAgentStep()
         SayHandCore.nativeResetAgentSession()
@@ -364,6 +382,7 @@ object AgentRunner {
     fun stop() {
         runSeq.incrementAndGet()
         cancelled.set(true)
+        replanPending.set(false)
         SayHandCore.nativeCancelAgentStep()
         SayHandCore.nativeResetAgentSession()
         pendingMeanwhileNote = ""
@@ -457,6 +476,7 @@ object AgentRunner {
             }
             if (SystemClock.elapsedRealtime() - startedMs > MAX_TASK_DURATION_MS) {
                 val msg = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）"
+                hybrid?.onProgress?.invoke("失败", msg)
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                 updateStatus(
                     Status(
@@ -473,6 +493,7 @@ object AgentRunner {
             val a11y = SayHandAccessibilityService.instance
             if (a11y == null) {
                 val msg = "无障碍服务已断开，请重新开启后重试"
+                hybrid?.onProgress?.invoke("失败", msg)
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                 updateStatus(
                     Status(
@@ -502,6 +523,7 @@ object AgentRunner {
             val (shotOk, shotMsg) = captureFreshFrame(a11y)
             if (!isAlive()) return
             if (!shotOk) {
+                hybrid?.onProgress?.invoke("失败", shotMsg)
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, shotMsg)
                 updateStatus(
                     Status(
@@ -517,8 +539,7 @@ object AgentRunner {
 
             // Refresh display metrics every step so mid-task rotation never produces stale coordinates.
             val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
-            val estSentH = screenH.coerceAtMost(MAX_UPLOAD_HEIGHT_EST)
-            val estSentW = ((screenW.toLong() * estSentH) / screenH.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+            val (estSentW, estSentH) = SayHandCore.getUploadDimensions(screenW, screenH, hybrid != null)
             val uiTreeText = try {
                 a11y.dumpCompactUiTree(estSentW, estSentH, screenW, screenH)
             } catch (_: Throwable) {
@@ -587,13 +608,15 @@ object AgentRunner {
             val resp = try {
                 JSONObject(rawResp)
             } catch (t: Throwable) {
+                val msg = "模型响应解析失败：${t.message}"
+                hybrid?.onProgress?.invoke("失败", msg)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
                         task = task,
                         step = step,
                         maxSteps = maxSteps,
-                        lastError = "模型响应解析失败：${t.message}",
+                        lastError = msg,
                     ),
                 )
                 return
@@ -604,6 +627,11 @@ object AgentRunner {
                     waitForUserStillnessIfNeeded(step)
                     continue
                 }
+                if (replanPending.compareAndSet(true, false) && isAlive()) {
+                    Log.i(TAG, "replanning step=$step after turned_around voice correction")
+                    continue
+                }
+                hybrid?.onProgress?.invoke("已停止", "任务已取消")
                 updateStatus(
                     Status(
                         state = STATE_STOPPED,
@@ -620,6 +648,7 @@ object AgentRunner {
                 val err = resp.optString("error", "主模型决策失败")
                 val budgetBlocked = resp.optBoolean("budget_blocked", false)
                 Log.e(TAG, "step=$step model error (budget=$budgetBlocked): $err")
+                hybrid?.onProgress?.invoke("失败", err)
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, err)
                 updateStatus(
                     Status(
@@ -636,13 +665,15 @@ object AgentRunner {
 
             val dec = resp.optJSONObject("decision")
             if (dec == null) {
+                val msg = "模型未返回动作"
+                hybrid?.onProgress?.invoke("失败", msg)
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
                         task = task,
                         step = step,
                         maxSteps = maxSteps,
-                        lastError = "模型未返回动作",
+                        lastError = msg,
                     ),
                 )
                 return
@@ -743,6 +774,7 @@ object AgentRunner {
                     val nodeLabel = runCatching { a11y.describeNodeAt(x, y) }.getOrDefault("")
                     if (isSensitiveNodeText(reason, nodeLabel)) {
                         val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reason }}"
+                        hybrid?.onProgress?.invoke("需确认", confirmMsg)
                         PointerOverlay.active?.hideLater()
                         SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
                         updateStatus(
@@ -775,6 +807,7 @@ object AgentRunner {
                     val nodeLabel = runCatching { a11y.describeNodeAt(x, y) }.getOrDefault("")
                     if (isSensitiveNodeText(reason, nodeLabel)) {
                         val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reason }}"
+                        hybrid?.onProgress?.invoke("需确认", confirmMsg)
                         PointerOverlay.active?.hideLater()
                         SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
                         updateStatus(
@@ -909,6 +942,7 @@ object AgentRunner {
                 }
                 else -> {
                     val msg = "未知动作：$action"
+                    hybrid?.onProgress?.invoke("失败", msg)
                     SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                     updateStatus(
                         Status(
@@ -979,9 +1013,11 @@ object AgentRunner {
         } finally {
             SayHandAccessibilityService.onUserTakeover = null
             userTakeoverPending.set(false)
+            replanPending.set(false)
         }
 
         val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"
+        hybrid?.onProgress?.invoke("失败", limitMsg)
         SubtitleStore.append(SubtitleStore.Kind.ERROR, limitMsg)
         updateStatus(
             Status(

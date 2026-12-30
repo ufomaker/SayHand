@@ -22,6 +22,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -48,7 +49,7 @@ class SayHandAccessibilityService : AccessibilityService() {
         if (event == null) return
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
             val now = android.os.SystemClock.elapsedRealtime()
-            if (!isInjectingGesture && now - lastInjectEndMs > SELF_TOUCH_GRACE_MS) {
+            if (activeGestureCount.get() == 0 && now - lastInjectEndMs > SELF_TOUCH_GRACE_MS) {
                 lastUserTouchMs = now
                 onUserTakeover?.invoke(now)
             }
@@ -411,31 +412,31 @@ class SayHandAccessibilityService : AccessibilityService() {
         }
         val callback = object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                isInjectingGesture = false
+                activeGestureCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 lastInjectEndMs = android.os.SystemClock.elapsedRealtime()
                 lastError = ""
                 onResult?.invoke(true)
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                isInjectingGesture = false
+                activeGestureCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 lastInjectEndMs = android.os.SystemClock.elapsedRealtime()
                 setError("无障碍手势被系统取消（可能被前台手势/锁屏/权限限制拦截）")
                 onResult?.invoke(false)
             }
         }
         return try {
-            isInjectingGesture = true
+            activeGestureCount.incrementAndGet()
             val accepted = dispatchGesture(gesture, callback, mainHandler)
             if (!accepted) {
-                isInjectingGesture = false
+                activeGestureCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 lastInjectEndMs = android.os.SystemClock.elapsedRealtime()
                 setError("dispatchGesture 返回 false（无障碍服务可能未就绪或手势能力受限）")
                 onResult?.invoke(false)
             }
             accepted
         } catch (t: Throwable) {
-            isInjectingGesture = false
+            activeGestureCount.updateAndGet { (it - 1).coerceAtLeast(0) }
             lastInjectEndMs = android.os.SystemClock.elapsedRealtime()
             setError("dispatchGesture 异常：${t.javaClass.simpleName}: ${t.message}")
             onResult?.invoke(false)
@@ -661,8 +662,7 @@ class SayHandAccessibilityService : AccessibilityService() {
         var lastUserTouchMs: Long = 0L
             private set
 
-        @Volatile
-        var isInjectingGesture: Boolean = false
+        val activeGestureCount = AtomicInteger(0)
 
         @Volatile
         var lastInjectEndMs: Long = 0L
@@ -690,6 +690,12 @@ class SayHandAccessibilityService : AccessibilityService() {
 
         fun isEnabledInSettings(context: Context): Boolean {
             return try {
+                val masterEnabled = Settings.Secure.getInt(
+                    context.contentResolver,
+                    Settings.Secure.ACCESSIBILITY_ENABLED,
+                    0,
+                )
+                if (masterEnabled != 1) return false
                 val enabled = Settings.Secure.getString(
                     context.contentResolver,
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,

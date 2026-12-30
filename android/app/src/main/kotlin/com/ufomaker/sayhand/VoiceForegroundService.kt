@@ -16,7 +16,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -36,8 +41,14 @@ class VoiceForegroundService : Service() {
     private var captureThread: Thread? = null
     private var miniCpmPumpThread: Thread? = null
     private var miniCpmFrameThread: Thread? = null
+    private var toolExecutor: ExecutorService? = null
     private var loopActiveFlag: AtomicBoolean? = null
     private val activeCaptureId = AtomicLong(0L)
+    private val hybridActionSeq = AtomicLong(0L)
+    private val hybridEventSeq = AtomicLong(0L)
+    private val screenshotLock = Any()
+    @Volatile private var lastScreenshotOkMs: Long = 0L
+    @Volatile private var lastScreenshotInFlight: Boolean = false
     private var activePttServiceToken: Long = 0L
 
     private val sessionLimitRunnable = Runnable {
@@ -240,9 +251,23 @@ class VoiceForegroundService : Service() {
                     serviceRunning = true,
                     sampleRate = actualRate,
                 )
-                SayHandCore.nativeStartVoiceSession(mode, actualRate)
+                val startJson = SayHandCore.nativeStartVoiceSession(mode, actualRate)
+                val startObj = runCatching { org.json.JSONObject(startJson) }.getOrNull()
+                if (startObj != null && startObj.optString("state", "") == "error") {
+                    val err = startObj.optString("last_error", "Rust 语音会话启动失败")
+                    throw IllegalStateException(err)
+                }
             } catch (t: Throwable) {
-                setError("Rust 语音会话启动异常: ${t.javaClass.simpleName}: ${t.message}")
+                audioRecord = null
+                releaseAudioRecordQuietly(record)
+                activePttServiceToken = 0L
+                isRunning = false
+                currentMode = MODE_IDLE
+                setError("Rust 语音会话启动失败: ${t.message ?: t.javaClass.simpleName}")
+                SayHandCore.syncRuntimeState(this)
+                notifyStateChanged()
+                removeForegroundAndStop()
+                return
             }
         }
 
@@ -484,12 +509,53 @@ class VoiceForegroundService : Service() {
         miniCpmPumpThread = null
         miniCpmFrameThread?.interrupt()
         miniCpmFrameThread = null
+        toolExecutor?.shutdownNow()
+        toolExecutor = null
         MiniCpmAudioPlayer.release()
+    }
+
+    private fun captureScreenshotSerialized(a11y: SayHandAccessibilityService, timeoutMs: Long = 2_500L): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(screenshotLock) {
+            if (lastScreenshotInFlight) {
+                return now - lastScreenshotOkMs < SCREENSHOT_CACHE_TTL_MS || ScreenCaptureService.hasFrames
+            }
+            if (now - lastScreenshotOkMs < SCREENSHOT_CACHE_TTL_MS) {
+                return true
+            }
+            lastScreenshotInFlight = true
+        }
+        val latch = CountDownLatch(1)
+        var shotOk = false
+        try {
+            mainHandler.post {
+                a11y.captureScreenshotToCore { ok, _ ->
+                    shotOk = ok
+                    if (ok) {
+                        lastScreenshotOkMs = SystemClock.elapsedRealtime()
+                    }
+                    latch.countDown()
+                }
+            }
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            shotOk = false
+        } finally {
+            synchronized(screenshotLock) {
+                lastScreenshotInFlight = false
+            }
+        }
+        return shotOk || ScreenCaptureService.hasFrames
     }
 
     private fun startMiniCpmPump(loopId: Long, loopActive: AtomicBoolean) {
         miniCpmPumpThread?.interrupt()
         miniCpmFrameThread?.interrupt()
+        toolExecutor?.shutdownNow()
+        val exec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MiniCpmToolExec-$loopId").apply { isDaemon = true }
+        }
+        toolExecutor = exec
         val isOmniSession = try {
             val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
             st.optBoolean("minicpm_omni", false)
@@ -512,7 +578,14 @@ class VoiceForegroundService : Service() {
                     }
                     val toolRaw = SayHandCore.nativePollMiniCpmToolCall()
                     if (toolRaw.isNotBlank()) {
-                        handleMiniCpmToolCall(toolRaw)
+                        try {
+                            exec.execute {
+                                if (loopActive.get() && activeCaptureId.get() == loopId) {
+                                    handleMiniCpmToolCall(toolRaw, loopId, loopActive)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
                     }
                     val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
                     val vState = st.optString("state", "idle")
@@ -554,20 +627,11 @@ class VoiceForegroundService : Service() {
                     }
                     if (!loopActive.get() || activeCaptureId.get() != loopId) break
 
-                    // Prefer AccessibilityService.takeScreenshot (API 30+, no MediaProjection prompt);
-                    // fallback to existing MediaProjection FrameStore if unavailable.
+                    // Prefer AccessibilityService.takeScreenshot (API 30+, serialized with short TTL cache);
+                    // fallback to existing MediaProjection FrameStore if throttled/unavailable.
                     val a11y = SayHandAccessibilityService.instance
                     if (a11y != null) {
-                        val latch = java.util.concurrent.CountDownLatch(1)
-                        var shotOk = false
-                        mainHandler.post {
-                            a11y.captureScreenshotToCore { ok, _ ->
-                                shotOk = ok
-                                latch.countDown()
-                            }
-                        }
-                        latch.await(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        if (shotOk || ScreenCaptureService.hasFrames) {
+                        if (captureScreenshotSerialized(a11y)) {
                             val bytes = SayHandCore.nativePushMiniCpmOmniFrameFromStore()
                             if (bytes > 0) hasSentFirst = true
                         }
@@ -587,7 +651,7 @@ class VoiceForegroundService : Service() {
         }
     }
 
-    private fun handleMiniCpmToolCall(rawJson: String) {
+    private fun handleMiniCpmToolCall(rawJson: String, loopId: Long, loopActive: AtomicBoolean) {
         try {
             val obj = org.json.JSONObject(rawJson)
             val id = obj.optString("tool_call_id", "").trim()
@@ -597,7 +661,7 @@ class VoiceForegroundService : Service() {
             val args = obj.optJSONObject("arguments") ?: org.json.JSONObject()
             if (id.isEmpty()) return
             val result = if (isOmni) {
-                executeOmniDirectTool(name, obj, args, isHybrid)
+                executeOmniDirectTool(name, obj, args, isHybrid, loopId, loopActive)
             } else {
                 when (name) {
                     "run_desktop_task" -> {
@@ -629,10 +693,8 @@ class VoiceForegroundService : Service() {
         }
     }
 
-    private var hybridEventSeq: Long = 0L
-
     private fun pushHybridStandaloneProgress(phase: String, detail: String) {
-        val seq = ++hybridEventSeq
+        val seq = hybridEventSeq.incrementAndGet()
         val body = if (detail.isBlank()) {
             "【GPT后援·$phase】请继续关注屏幕并简短向用户语音播报。"
         } else {
@@ -669,6 +731,8 @@ class VoiceForegroundService : Service() {
         envelope: org.json.JSONObject,
         args: org.json.JSONObject,
         isHybrid: Boolean,
+        loopId: Long,
+        loopActive: AtomicBoolean,
     ): org.json.JSONObject {
         val a11y = SayHandAccessibilityService.instance
         return when (name) {
@@ -720,6 +784,16 @@ class VoiceForegroundService : Service() {
                 val normX = args.optDouble("x", -1.0)
                 val normY = args.optDouble("y", -1.0)
                 val reasonHint = args.optString("reason", "")
+                val nodeLabel = runCatching { a11y.describeNodeAt(px.toInt(), py.toInt()) }.getOrDefault("")
+                if (AgentRunner.isSensitiveNodeText(reasonHint, nodeLabel)) {
+                    val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reasonHint }}"
+                    PointerOverlay.active?.hideLater()
+                    SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
+                    return org.json.JSONObject()
+                        .put("ok", false)
+                        .put("needs_confirm", true)
+                        .put("error", confirmMsg)
+                }
                 val conf = if (args.has("confidence")) args.optDouble("confidence", -1.0) else -1.0
                 if (isHybrid) {
                     // Trigger #2: low coordinate confidence / small or dense UI -> escalate BEFORE pressing.
@@ -753,19 +827,17 @@ class VoiceForegroundService : Service() {
                     // Trigger #1: verify screen/region changed after click; escalate with red-ring crop if unchanged.
                     val capPx = px.toInt()
                     val capPy = py.toInt()
-                    thread(name = "HybridDiffCheck", isDaemon = true) {
+                    val actionSeq = hybridActionSeq.incrementAndGet()
+                    thread(name = "HybridDiffCheck-$actionSeq", isDaemon = true) {
                         try {
                             Thread.sleep(260L)
-                            val latch = java.util.concurrent.CountDownLatch(1)
-                            var shotOk = false
-                            mainHandler.post {
-                                a11y.captureScreenshotToCore { s, _ ->
-                                    shotOk = s
-                                    latch.countDown()
-                                }
+                            if (!loopActive.get() || activeCaptureId.get() != loopId || hybridActionSeq.get() != actionSeq || AgentRunner.isRunning) {
+                                return@thread
                             }
-                            latch.await(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            if (shotOk) {
+                            if (captureScreenshotSerialized(a11y)) {
+                                if (!loopActive.get() || activeCaptureId.get() != loopId || hybridActionSeq.get() != actionSeq || AgentRunner.isRunning) {
+                                    return@thread
+                                }
                                 val diff = org.json.JSONObject(SayHandCore.nativeCheckScreenChanged(capPx, capPy, 96))
                                 if (diff.optBoolean("has_before", false)) {
                                     val postGate = org.json.JSONObject(
@@ -779,7 +851,7 @@ class VoiceForegroundService : Service() {
                                             diff.optBoolean("region_changed", false),
                                         ),
                                     )
-                                    if (postGate.optBoolean("escalate", false)) {
+                                    if (postGate.optBoolean("escalate", false) && loopActive.get() && !AgentRunner.isRunning) {
                                         val r = postGate.optString("reason", "no_change")
                                         launchHybridGptEscalation(
                                             task = if (reasonHint.isBlank()) "刚才点击后画面无变化，请定位正确目标并点击" else "刚才尝试「$reasonHint」后画面无变化，请复核并精修点击",
@@ -805,10 +877,23 @@ class VoiceForegroundService : Service() {
                 if (a11y == null) {
                     return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
                 }
+                if (!envelope.has("px") || !envelope.has("py")) {
+                    return org.json.JSONObject().put("ok", false).put("error", "long_press 缺少坐标 x/y (0-1000)")
+                }
                 val px = envelope.optInt("px", 0).toFloat()
                 val py = envelope.optInt("py", 0).toFloat()
                 val dur = args.optLong("duration_ms", 600L).coerceIn(400L, 3000L)
                 val reasonHint = args.optString("reason", "")
+                val nodeLabel = runCatching { a11y.describeNodeAt(px.toInt(), py.toInt()) }.getOrDefault("")
+                if (AgentRunner.isSensitiveNodeText(reasonHint, nodeLabel)) {
+                    val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reasonHint }}"
+                    PointerOverlay.active?.hideLater()
+                    SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
+                    return org.json.JSONObject()
+                        .put("ok", false)
+                        .put("needs_confirm", true)
+                        .put("error", confirmMsg)
+                }
                 val conf = if (args.has("confidence")) args.optDouble("confidence", -1.0) else -1.0
                 if (isHybrid) {
                     val preGate = try {
@@ -845,6 +930,9 @@ class VoiceForegroundService : Service() {
                 if (a11y == null) {
                     return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
                 }
+                if (!envelope.has("px1") || !envelope.has("py1") || !envelope.has("px2") || !envelope.has("py2")) {
+                    return org.json.JSONObject().put("ok", false).put("error", "swipe 缺少坐标 x1/y1/x2/y2 (0-1000)")
+                }
                 val px1 = envelope.optInt("px1", 0).toFloat()
                 val py1 = envelope.optInt("py1", 0).toFloat()
                 val px2 = envelope.optInt("px2", 0).toFloat()
@@ -868,7 +956,7 @@ class VoiceForegroundService : Service() {
                 val hasCoords = envelope.has("px") && envelope.has("py")
                 val x = if (hasCoords) envelope.optInt("px").toFloat() else null
                 val y = if (hasCoords) envelope.optInt("py").toFloat() else null
-                val ok = a11y.inputText(text, x, y)
+                val ok = execOnMainSync { a11y.inputText(text, x, y) }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "input_text")
@@ -880,7 +968,7 @@ class VoiceForegroundService : Service() {
                     return org.json.JSONObject().put("ok", false).put("error", "无障碍服务未连接")
                 }
                 val key = args.optString("key", "").trim().lowercase()
-                val ok = a11y.pressGlobalKey(key)
+                val ok = execOnMainSync { a11y.pressGlobalKey(key) }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "press_key")
@@ -903,8 +991,35 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private fun execOnMainSync(block: () -> Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return try {
+                block()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        val latch = CountDownLatch(1)
+        val okRef = AtomicBoolean(false)
+        mainHandler.post {
+            okRef.set(
+                try {
+                    block()
+                } catch (_: Throwable) {
+                    false
+                },
+            )
+            latch.countDown()
+        }
+        return try {
+            latch.await(4_000L, TimeUnit.MILLISECONDS) && okRef.get()
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
     private fun execGestureOnA11y(dispatch: ((Boolean) -> Unit) -> Boolean): Boolean {
-        val latch = java.util.concurrent.CountDownLatch(1)
+        val latch = CountDownLatch(1)
         val okRef = AtomicBoolean(false)
         mainHandler.post {
             val accepted = dispatch { completed ->
@@ -917,7 +1032,7 @@ class VoiceForegroundService : Service() {
             }
         }
         return try {
-            latch.await(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS) && okRef.get()
+            latch.await(4_000L, TimeUnit.MILLISECONDS) && okRef.get()
         } catch (_: InterruptedException) {
             false
         }
@@ -927,17 +1042,19 @@ class VoiceForegroundService : Service() {
         return try {
             val pm = packageManager
             val q = appName.trim().lowercase()
-            val apps = pm.getInstalledApplications(0)
+            val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val activities = pm.queryIntentActivities(queryIntent, 0)
             var matchedPkg: String? = null
-            for (ai in apps) {
-                val launch = pm.getLaunchIntentForPackage(ai.packageName) ?: continue
-                val label = pm.getApplicationLabel(ai).toString().trim().lowercase()
-                if (label == q || ai.packageName.lowercase() == q) {
-                    matchedPkg = ai.packageName
+            for (ri in activities) {
+                val ai = ri.activityInfo ?: continue
+                val pkg = ai.packageName
+                val label = ri.loadLabel(pm).toString().trim().lowercase()
+                if (label == q || pkg.lowercase() == q) {
+                    matchedPkg = pkg
                     break
                 }
                 if (matchedPkg == null && label.contains(q)) {
-                    matchedPkg = ai.packageName
+                    matchedPkg = pkg
                 }
             }
             val pkg = matchedPkg ?: return false to "未找到已安装应用：$appName"
@@ -952,8 +1069,12 @@ class VoiceForegroundService : Service() {
 
     private fun stopEverything(preserveError: Boolean = false) {
         val savedError = if (preserveError) lastError else ""
+        val wasOpenMic = currentMode == MODE_OPEN_MIC
         val wasActive = isRunning || currentMode != MODE_IDLE
         stopAudioLoop()
+        if (wasOpenMic && AgentRunner.isRunning) {
+            AgentRunner.stop()
+        }
         if (wasActive && SayHandCore.isLoaded) {
             try {
                 SayHandCore.nativeStopVoiceSession()
@@ -1062,6 +1183,7 @@ class VoiceForegroundService : Service() {
         private const val NOTIFICATION_ID = 1002
         private const val MAX_CONSECUTIVE_ZERO_READS = 60
         private const val MAX_CONSECUTIVE_SILENCE_FRAMES = 50 // ~2s of exact digital zeros
+        private const val SCREENSHOT_CACHE_TTL_MS = 450L
 
         private val pttSeq = AtomicLong(0L)
         private val activePttToken = AtomicLong(0L)

@@ -45,6 +45,9 @@ val defaultXiaomaUrl = presetProp("xiaomaUrl", "SAYHAND_DEFAULT_XIAOMA_URL")
 val defaultXiaomaKey = presetProp("xiaomaKey", "SAYHAND_DEFAULT_XIAOMA_KEY")
 val defaultOfficialOpenAiKey = presetProp("officialOpenAiKey", "SAYHAND_DEFAULT_OFFICIAL_OPENAI_KEY")
 val defaultMiniCpmKey = presetProp("minicpmKey", "SAYHAND_DEFAULT_MINICPM_KEY")
+val seedRelease =
+    (findProperty("sayhandSeedRelease")?.toString()?.equals("true", ignoreCase = true) == true) ||
+        (System.getenv("SAYHAND_SEED_RELEASE") == "1")
 
 android {
     namespace = "com.ufomaker.sayhand"
@@ -55,8 +58,8 @@ android {
         applicationId = "com.ufomaker.sayhand"
         minSdk = 26
         targetSdk = 36
-        versionCode = 25
-        versionName = "1.0.18"
+        versionCode = 26
+        versionName = "1.0.19"
 
         buildConfigField("String", "DEFAULT_XIAOMA_URL", "\"\"")
         buildConfigField("String", "DEFAULT_XIAOMA_KEY", "\"\"")
@@ -86,6 +89,12 @@ android {
         release {
             isDebuggable = false
             isMinifyEnabled = false
+            if (seedRelease) {
+                buildConfigField("String", "DEFAULT_XIAOMA_URL", escapeBuildConfigString(defaultXiaomaUrl))
+                buildConfigField("String", "DEFAULT_XIAOMA_KEY", escapeBuildConfigString(defaultXiaomaKey))
+                buildConfigField("String", "DEFAULT_OFFICIAL_OPENAI_KEY", escapeBuildConfigString(defaultOfficialOpenAiKey))
+                buildConfigField("String", "DEFAULT_MINICPM_KEY", escapeBuildConfigString(defaultMiniCpmKey))
+            }
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }

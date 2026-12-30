@@ -102,7 +102,7 @@ pub fn start_login(fresh: bool) -> Result<String, String> {
     let rt = voice::runtime().map_err(|e| settings::redact_text(&format!("{e:#}")))?;
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (url_tx, url_rx) = oneshot::channel();
+    let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
     let (generation, prev_cancel) = {
         let Ok(mut g) = state().lock() else {
             return Err("账号状态锁异常".into());
@@ -120,29 +120,32 @@ pub fn start_login(fresh: bool) -> Result<String, String> {
     }
 
     rt.spawn(async move {
-        let mut sender = Some(url_tx);
+        let url_sender = std::sync::Arc::new(Mutex::new(Some(url_tx)));
+        let url_sender_cb = url_sender.clone();
         let res = chatgpt::login_with_callback(fresh, cancel_rx, move |url| {
             if let Ok(mut g) = state().lock()
                 && g.generation == generation
             {
                 g.auth_url = url.clone();
             }
-            if let Some(tx) = sender.take() {
-                let _ = tx.send(url);
+            if let Ok(mut slot) = url_sender_cb.lock()
+                && let Some(tx) = slot.take()
+            {
+                let _ = tx.send(Ok(url));
             }
         })
         .await;
 
+        let mut early_err: Option<String> = None;
         if let Ok(mut g) = state().lock()
             && g.generation == generation
         {
             g.cancel_tx = None;
             g.auth_url.clear();
-            match res {
+            match &res {
                 Ok(_) => {
                     g.phase = "signed_in".into();
                     g.last_error.clear();
-                    crate::android::quota_bridge::sync_local();
                 }
                 Err(e) => {
                     let msg = settings::redact_text(&format!("{e:#}"));
@@ -151,16 +154,31 @@ pub fn start_login(fresh: bool) -> Result<String, String> {
                         g.last_error.clear();
                     } else {
                         g.phase = "error".into();
-                        g.last_error = msg;
+                        g.last_error = msg.clone();
                     }
+                    early_err = Some(msg);
                 }
             }
+        } else if let Err(e) = &res {
+            early_err = Some(settings::redact_text(&format!("{e:#}")));
+        }
+
+        if let Ok(mut slot) = url_sender.lock()
+            && let Some(tx) = slot.take()
+        {
+            let err_msg = early_err.unwrap_or_else(|| "无法生成 ChatGPT 登录链接".into());
+            let _ = tx.send(Err(err_msg));
+        }
+
+        if res.is_ok() {
+            let _ = tokio::task::spawn_blocking(crate::android::quota_bridge::sync_local).await;
         }
     });
 
     // Block briefly (local TcpListener bind is sub-millisecond) to return the authorize URL cleanly to Kotlin.
     match rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), url_rx).await }) {
-        Ok(Ok(url)) => Ok(url),
+        Ok(Ok(Ok(url))) => Ok(url),
+        Ok(Ok(Err(err))) => Err(err),
         Ok(Err(_)) => {
             let st = status();
             Err(if st.error.is_empty() {
@@ -200,12 +218,16 @@ pub fn logout() -> Result<LoginStatus, String> {
     voice::ensure_tls_provider();
     let _ = cancel_login();
     let rt = voice::runtime().map_err(|e| settings::redact_text(&format!("{e:#}")))?;
-    rt.block_on(chatgpt::logout())
-        .map_err(|e| settings::redact_text(&format!("{e:#}")))?;
+    match rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), chatgpt::logout()).await }) {
+        Ok(res) => res.map_err(|e| settings::redact_text(&format!("{e:#}")))?,
+        Err(_) => return Err("退出 ChatGPT 登录超时（10s），请稍后重试".into()),
+    }
     if let Ok(mut g) = state().lock() {
         g.phase = "idle".into();
         g.last_error.clear();
     }
-    crate::android::quota_bridge::sync_local();
+    let _ = rt.block_on(async {
+        tokio::task::spawn_blocking(crate::android::quota_bridge::sync_local).await
+    });
     Ok(status())
 }

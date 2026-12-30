@@ -6,6 +6,14 @@ use jni::EnvUnowned;
 use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 
+fn jstr_opt(env: &jni::Env, s: &JString) -> Result<String, jni::errors::Error> {
+    if s.is_null() {
+        Ok(String::new())
+    } else {
+        s.try_to_string(env)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCoreInfo<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
@@ -25,7 +33,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeInit<'caller>
     files_dir: JString<'caller>,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let dir = files_dir.to_string();
+        let dir = jstr_opt(env, &files_dir)?;
         self_check::set_files_dir(dir);
         let _ = wincrypt::init_keystore(env);
         voice::ensure_tls_provider();
@@ -51,15 +59,19 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSelfCheck<'ca
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetDisplayInfo<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     w: jint,
     h: jint,
     dpi: jint,
 ) {
-    if w > 0 && h > 0 {
-        displays::set_primary(w as u32, h as u32, dpi.max(0) as u32);
-    }
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        if w > 0 && h > 0 {
+            displays::set_primary(w as u32, h as u32, dpi.max(0) as u32);
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -72,14 +84,15 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateA1Statu
     ball_running: jboolean,
     capturing: jboolean,
 ) {
-    let _ = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
-        let acc = accessibility.to_string();
-        let mp = media_projection.to_string();
-        let ov = overlay.to_string();
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let acc = jstr_opt(env, &accessibility)?;
+        let mp = jstr_opt(env, &media_projection)?;
+        let ov = jstr_opt(env, &overlay)?;
         capture::set_capturing(capturing);
         permissions::update_a1_status(acc, mp, ov, ball_running, capturing);
         Ok(())
     });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -165,23 +178,28 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateVoiceSt
     service_running: jboolean,
     sample_rate: jint,
 ) {
-    let _ = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
-        let mic = mic_permission.to_string();
-        let notif = notif_permission.to_string();
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let mic = jstr_opt(env, &mic_permission)?;
+        let notif = jstr_opt(env, &notif_permission)?;
         let sr = sample_rate.max(0) as u32;
         permissions::update_voice_status(mic.clone(), notif.clone(), service_running);
         voice::update_permissions(mic, notif, service_running, sr);
         Ok(())
     });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateKeepAliveStatus<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     battery_exempt: jboolean,
 ) {
-    permissions::update_keep_alive_status(battery_exempt);
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        permissions::update_keep_alive_status(battery_exempt);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -192,7 +210,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartVoiceSes
     sample_rate: jint,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let mode_str = mode.to_string();
+        let mode_str = jstr_opt(env, &mode)?;
         let sr = sample_rate.max(0) as u32;
         let st = voice::start_session(&mode_str, sr);
         let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
@@ -223,10 +241,14 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushPcm16<'ca
     sample_rate: jint,
 ) -> jfloat {
     let outcome = unowned_env.with_env(|env| -> Result<jfloat, jni::errors::Error> {
-        if count <= 0 {
+        if count <= 0 || samples.is_null() {
             return Ok(0.0);
         }
         let n = count as usize;
+        let len = samples.len(env)?;
+        if n > len || n > 480_000 {
+            return Ok(-1.0);
+        }
         let mut buf = vec![0i16; n];
         if samples.get_region(env, 0, &mut buf).is_err() {
             return Ok(-1.0);
@@ -280,7 +302,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSaveSettings<
     raw_json: JString<'caller>,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let txt = raw_json.to_string();
+        let txt = jstr_opt(env, &raw_json)?;
         let resp = match settings::save_json(&txt) {
             Ok(_) => {
                 let _ = quota_bridge::sync_local();
@@ -324,7 +346,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeClearKey<'cal
     name: JString<'caller>,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let key_name = name.to_string();
+        let key_name = jstr_opt(env, &name)?;
         let resp = match settings::clear_key(&key_name) {
             Ok(_) => {
                 let _ = quota_bridge::sync_local();
@@ -440,8 +462,8 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
     screen_h: jint,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let task_str = task.to_string();
-        let hist_str = history_json.to_string();
+        let task_str = jstr_opt(env, &task)?;
+        let hist_str = jstr_opt(env, &history_json)?;
         let resp = agent_loop::plan_step_blocking(
             &task_str,
             step.max(1) as u32,
@@ -471,10 +493,10 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
     prev_unmoved: jboolean,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let task_str = task.to_string();
-        let hist_str = history_json.to_string();
-        let tree_str = ui_tree_text.to_string();
-        let note_str = meanwhile_note.to_string();
+        let task_str = jstr_opt(env, &task)?;
+        let hist_str = jstr_opt(env, &history_json)?;
+        let tree_str = jstr_opt(env, &ui_tree_text)?;
+        let note_str = jstr_opt(env, &meanwhile_note)?;
         let resp = agent_loop::plan_step_blocking_ext(
             &task_str,
             step.max(1) as u32,
@@ -494,22 +516,29 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeResetAgentSession<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
 ) {
-    agent_loop::reset_agent_session();
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        agent_loop::reset_agent_session();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSnapshotPreActionFrame<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     tap_x: jint,
     tap_y: jint,
 ) -> jboolean {
-    let tx = (tap_x >= 0).then_some(tap_x);
-    let ty = (tap_y >= 0).then_some(tap_y);
-    agent_loop::snapshot_pre_action_frame(tx, ty)
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let tx = (tap_x >= 0).then_some(tap_x);
+        let ty = (tap_y >= 0).then_some(tap_y);
+        Ok(agent_loop::snapshot_pre_action_frame(tx, ty))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -532,10 +561,14 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCheckScreenCh
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelAgentStep<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
 ) {
-    agent_loop::cancel_current_step();
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        agent_loop::cancel_current_step();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -546,7 +579,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCheckPhrases<
     added_len: jint,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let text = utterance.to_string();
+        let text = jstr_opt(env, &utterance)?;
         let json = agent_loop::check_phrases_json(&text, added_len.max(0) as usize);
         JString::from_str(env, json)
     });
@@ -584,10 +617,13 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeDrainMiniCpmA
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeTakeMiniCpmInterruptFlag<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
 ) -> jboolean {
-    voice::take_minicpm_interrupt()
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        Ok(voice::take_minicpm_interrupt())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -609,9 +645,9 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSubmitMiniCpm
     tool_call_id: JString<'caller>,
     content: JString<'caller>,
 ) -> jboolean {
-    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
-        let id = tool_call_id.to_string();
-        let body = content.to_string();
+    let outcome = unowned_env.with_env(|env| -> Result<jboolean, jni::errors::Error> {
+        let id = jstr_opt(env, &tool_call_id)?;
+        let body = jstr_opt(env, &content)?;
         Ok(voice::submit_minicpm_tool_result(&id, &body))
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -619,10 +655,13 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSubmitMiniCpm
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmOmniFrameFromStore<'caller>(
-    _unowned_env: EnvUnowned<'caller>,
+    mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
 ) -> jint {
-    voice::push_minicpm_omni_frame_from_store() as jint
+    let outcome = unowned_env.with_env(|_env| -> Result<jint, jni::errors::Error> {
+        Ok(voice::push_minicpm_omni_frame_from_store() as jint)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
@@ -631,8 +670,8 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmVi
     _class: JClass<'caller>,
     jpeg_b64: JString<'caller>,
 ) -> jboolean {
-    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
-        let b64 = jpeg_b64.to_string();
+    let outcome = unowned_env.with_env(|env| -> Result<jboolean, jni::errors::Error> {
+        let b64 = jstr_opt(env, &jpeg_b64)?;
         Ok(voice::submit_minicpm_video_frame(&b64))
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -645,9 +684,9 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmSt
     event_id: JString<'caller>,
     content: JString<'caller>,
 ) -> jboolean {
-    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
-        let eid = event_id.to_string();
-        let body = content.to_string();
+    let outcome = unowned_env.with_env(|env| -> Result<jboolean, jni::errors::Error> {
+        let eid = jstr_opt(env, &event_id)?;
+        let body = jstr_opt(env, &content)?;
         let eid_opt = (!eid.trim().is_empty()).then_some(eid.as_str());
         Ok(voice::submit_minicpm_standalone_event(eid_opt, &body))
     });
@@ -667,8 +706,8 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeEvaluateHybri
     region_changed: jboolean,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let p = phase.to_string();
-        let hint = reason_hint.to_string();
+        let p = jstr_opt(env, &phase)?;
+        let hint = jstr_opt(env, &reason_hint)?;
         let s = voice::evaluate_hybrid_trigger_json(
             &p,
             confidence,
@@ -700,11 +739,11 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanHybridEsc
     hint_y: jint,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let task_str = task.to_string();
-        let hist_str = history_json.to_string();
-        let tree_str = ui_tree_text.to_string();
-        let note_str = context_note.to_string();
-        let reason_str = reason.to_string();
+        let task_str = jstr_opt(env, &task)?;
+        let hist_str = jstr_opt(env, &history_json)?;
+        let tree_str = jstr_opt(env, &ui_tree_text)?;
+        let note_str = jstr_opt(env, &context_note)?;
+        let reason_str = jstr_opt(env, &reason)?;
         let hx = (hint_x >= 0).then_some(hint_x);
         let hy = (hint_y >= 0).then_some(hint_y);
         let resp = agent_loop::plan_hybrid_escalation_blocking(
@@ -724,6 +763,26 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanHybridEsc
         let json = serde_json::to_string(&resp)
             .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.into());
         JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeGetUploadDimensions<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    screen_w: jint,
+    screen_h: jint,
+    is_hybrid: jboolean,
+) -> jlong {
+    let outcome = unowned_env.with_env(|_env| -> Result<jlong, jni::errors::Error> {
+        let max_edge = agent_loop::upload_max_height(is_hybrid);
+        let (w, h) = agent_loop::compute_upload_dimensions(
+            screen_w.max(0) as u32,
+            screen_h.max(0) as u32,
+            max_edge,
+        );
+        Ok(((w as jlong) << 32) | (h as jlong & 0xffff_ffff))
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

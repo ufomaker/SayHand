@@ -60,6 +60,7 @@ class SubtitleOverlay(
     private var dismissedUntilNextEntry = false
     private var lastRenderedKey = ""
     private var lastEntryId = 0L
+    private var lastEntryRevision = 0L
     private var bodyWidthPx = 0
     private var currentStyle: SubtitleStyle.Config = SubtitleStyle.Config()
 
@@ -123,6 +124,25 @@ class SubtitleOverlay(
         detachWindows()
     }
 
+    fun onScreenSizeChanged() {
+        if (!active || !::handleParams.isInitialized || !::bodyParams.isInitialized) return
+        val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
+        val marginX = dp(MARGIN_X_DP)
+        val handleW = dp(HANDLE_W_DP)
+        val gap = dp(HANDLE_GAP_DP)
+        bodyWidthPx = (screenW - marginX * 2 - handleW - gap).coerceIn(dp(200), dp(480))
+        val totalW = handleW + gap + bodyWidthPx
+        val nx = handleParams.x.coerceIn(0, (screenW - totalW).coerceAtLeast(0))
+        val bodyH = if (::bodyView.isInitialized && bodyView.height > 0) bodyView.height else dp(MIN_HEIGHT_DP)
+        val ny = handleParams.y.coerceIn(dp(28), (screenH - bodyH - dp(24)).coerceAtLeast(dp(28)))
+        handleParams.x = nx
+        handleParams.y = ny
+        bodyParams.width = bodyWidthPx
+        bodyParams.x = nx + handleW + gap
+        bodyParams.y = ny
+        safeUpdate()
+    }
+
     private fun prepareViewsAndParams() {
         val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
         val marginX = dp(MARGIN_X_DP)
@@ -151,6 +171,10 @@ class SubtitleOverlay(
             gravity = Gravity.TOP or Gravity.START
             x = startX
             y = startY
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
 
         bodyParams = WindowManager.LayoutParams(
@@ -218,9 +242,12 @@ class SubtitleOverlay(
 
     private fun onEntriesUpdated(entries: List<SubtitleStore.Entry>) {
         if (!active) return
-        val newestId = entries.lastOrNull()?.id ?: 0L
+        val newest = entries.lastOrNull()
+        val newestId = newest?.id ?: 0L
+        val newestRev = newest?.revision ?: 0L
         if (entries.isEmpty()) {
             lastEntryId = 0L
+            lastEntryRevision = 0L
             lastRenderedKey = ""
             if (currentStyle.alwaysVisible) {
                 attachWindowsIfNeeded()
@@ -231,8 +258,9 @@ class SubtitleOverlay(
             return
         }
 
-        if (newestId != lastEntryId) {
+        if (newestId != lastEntryId || newestRev != lastEntryRevision) {
             lastEntryId = newestId
+            lastEntryRevision = newestRev
             dismissedUntilNextEntry = false
         }
         if (dismissedUntilNextEntry && !currentStyle.alwaysVisible) {
@@ -425,7 +453,7 @@ class SubtitleOverlay(
     private fun render(entries: List<SubtitleStore.Entry>) {
         if (!windowsAttached) return
         val recent = entries.takeLast(MAX_RENDERED_LINES)
-        val key = recent.joinToString("|") { "${it.id}:${it.kind}:${it.isError}:${it.text}" }
+        val key = recent.joinToString("|") { "${it.id}:${it.revision}:${it.kind}:${it.isError}:${it.text}" }
         if (key == lastRenderedKey) return
         lastRenderedKey = key
 

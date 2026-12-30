@@ -251,6 +251,7 @@ struct SessionState {
     ws_single_lane: bool,
     last_conn: Option<u64>,
     last_response_id: Option<String>,
+    last_call_id: Option<String>,
     last_lane: Option<String>,
     tokens_used: u64,
     cleared_warned: bool,
@@ -274,6 +275,7 @@ impl Default for SessionState {
             ws_single_lane: false,
             last_conn: None,
             last_response_id: None,
+            last_call_id: None,
             last_lane: None,
             tokens_used: 0,
             cleared_warned: false,
@@ -295,6 +297,7 @@ impl SessionState {
     fn reset_conversation(&mut self) {
         self.last_conn = None;
         self.last_response_id = None;
+        self.last_call_id = None;
         self.last_lane = None;
         self.tokens_used = 0;
         self.cleared_warned = false;
@@ -375,19 +378,83 @@ fn step_needs_think(task: &str, step: u32, prev_unmoved: bool, meanwhile_note: &
     m.contains("不对") || m.contains("换个") || m.contains("重试") || m.contains("instead")
 }
 
+/// Exact upload dimensions matching `Frame::size_in(max_edge)` so Kotlin's `dumpCompactUiTree`
+/// scales node bounds using the identical JPEG aspect/area math as screenshot encoding.
+pub fn compute_upload_dimensions(frame_w: u32, frame_h: u32, max_edge: u32) -> (u32, u32) {
+    if frame_w == 0 || frame_h == 0 {
+        return (0, 0);
+    }
+    let most = max_edge as f64 * max_edge as f64 * 16.0 / 9.0;
+    let k = (most / (frame_w as f64 * frame_h as f64)).sqrt().min(1.0);
+    (
+        (frame_w as f64 * k).round().max(1.0) as u32,
+        (frame_h as f64 * k).round().max(1.0) as u32,
+    )
+}
+
+pub fn upload_max_height(is_hybrid: bool) -> u32 {
+    if is_hybrid {
+        crate::frame::FULL
+    } else {
+        MAX_UPLOAD_HEIGHT
+    }
+}
+
+/// Converts a coordinate from display native pixel space to captured frame pixel space.
+pub fn native_to_frame(nx: i32, ny: i32, native: (u32, u32), frame: (u32, u32)) -> (i32, i32) {
+    let f = |v: i32, n: u32, fr: u32| -> i32 {
+        if n == 0 || fr == 0 {
+            return v.max(0);
+        }
+        ((v as f64 * fr as f64) / n as f64)
+            .round()
+            .clamp(0.0, fr.saturating_sub(1) as f64) as i32
+    };
+    (f(nx, native.0, frame.0), f(ny, native.1, frame.1))
+}
+
+/// Converts a coordinate from captured frame pixel space to display native pixel space.
+pub fn frame_to_native(fx: i32, fy: i32, frame: (u32, u32), native: (u32, u32)) -> (i32, i32) {
+    let f = |v: i32, fr: u32, n: u32| -> i32 {
+        if fr == 0 || n == 0 {
+            return v.max(0);
+        }
+        ((v as f64 * n as f64) / fr as f64)
+            .round()
+            .clamp(0.0, n.saturating_sub(1) as f64) as i32
+    };
+    (f(fx, frame.0, native.0), f(fy, frame.1, native.1))
+}
+
+/// Extracts the latest step outcome from a JSON array of history entries (strings or objects).
+fn latest_history_entry(history_json: &str) -> String {
+    serde_json::from_str::<Vec<Value>>(history_json)
+        .ok()
+        .and_then(|v| v.into_iter().last())
+        .map(|item| {
+            item.as_str()
+                .map(String::from)
+                .unwrap_or_else(|| item.to_string())
+        })
+        .unwrap_or_default()
+}
+
 /// Compact delta text when continuing an existing WS `previous_response_id` session,
 /// avoiding re-sending full prior history every turn.
 fn compact_ws_delta_text(
+    task: &str,
+    step: u32,
+    is_hybrid_escalation: bool,
     history_json: &str,
     ui_tree_text: &str,
     meanwhile_note: &str,
     clearing_notice: bool,
 ) -> String {
-    let last_step = serde_json::from_str::<Vec<String>>(history_json)
-        .ok()
-        .and_then(|v| v.last().cloned())
-        .unwrap_or_default();
+    let last_step = latest_history_entry(history_json);
     let mut parts = Vec::new();
+    if step == 1 || is_hybrid_escalation {
+        parts.push(format!("用户指令：{task}"));
+    }
     if !last_step.is_empty() {
         parts.push(format!("上一步结果：{last_step}"));
     }
@@ -446,7 +513,14 @@ pub fn check_frame_changed(tap_x: Option<i32>, tap_y: Option<i32>, radius_px: i3
     let Some(before) = s.pre_action_frame.as_ref() else {
         return ScreenDiff::default();
     };
-    diff_frames(&s.diff_store, before, &after, tap_x.zip(tap_y), radius_px)
+    let disp = displays::get_primary();
+    let native = if disp.w > 0 && disp.h > 0 {
+        (disp.w, disp.h)
+    } else {
+        (after.w, after.h)
+    };
+    let tap_frame = tap_x.zip(tap_y).map(|(nx, ny)| native_to_frame(nx, ny, native, (after.w, after.h)));
+    diff_frames(&s.diff_store, before, &after, tap_frame, radius_px)
 }
 
 fn diff_frames(
@@ -491,7 +565,9 @@ fn budget_from_settings(cfg: &settings::AndroidSettings) -> Budget {
     }
 }
 
-fn open_ledger_and_log(cfg: &settings::AndroidSettings, on_plan: bool) -> Result<(Ledger, Log)> {
+/// Opens (or reuses) the shared budgeted `Ledger` configured by Android settings.
+/// Reused by `voice.rs` so transcription/live audio share the exact same budget cap.
+pub fn open_shared_ledger(cfg: &settings::AndroidSettings, on_plan: bool) -> Result<Ledger> {
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
     let budget = budget_from_settings(cfg);
@@ -499,23 +575,30 @@ fn open_ledger_and_log(cfg: &settings::AndroidSettings, on_plan: bool) -> Result
         "{:.6}|{:.6}|{}|{}",
         budget.daily_usd, budget.total_usd, budget.since, on_plan as u8
     );
-    let ledger = {
-        let cell = SHARED_LEDGER.get_or_init(|| {
-            let l = Ledger::open(&dir.join("costs.jsonl"), budget.clone(), Price::default())
-                .unwrap_or_else(|_| {
-                    Ledger::open(&std::env::temp_dir().join("sayhand-fallback-costs.jsonl"), Budget::default(), Price::default())
-                        .expect("temp ledger")
-                })
-                .on_plan(on_plan);
-            Mutex::new((sig.clone(), l))
-        });
-        let mut g = cell.lock().unwrap();
-        if g.0 != sig {
-            g.1 = Ledger::open(&dir.join("costs.jsonl"), budget, Price::default())?.on_plan(on_plan);
-            g.0 = sig;
-        }
-        g.1.clone()
-    };
+    let cell = SHARED_LEDGER.get_or_init(|| {
+        let l = Ledger::open(&dir.join("costs.jsonl"), budget.clone(), Price::default())
+            .unwrap_or_else(|_| {
+                Ledger::open(
+                    &std::env::temp_dir().join("sayhand-fallback-costs.jsonl"),
+                    Budget::default(),
+                    Price::default(),
+                )
+                .expect("temp ledger")
+            })
+            .on_plan(on_plan);
+        Mutex::new((sig.clone(), l))
+    });
+    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != sig {
+        g.1 = Ledger::open(&dir.join("costs.jsonl"), budget, Price::default())?.on_plan(on_plan);
+        g.0 = sig;
+    }
+    Ok(g.1.clone())
+}
+
+fn open_ledger_and_log(cfg: &settings::AndroidSettings, on_plan: bool) -> Result<(Ledger, Log)> {
+    let dir = logs_dir();
+    let ledger = open_shared_ledger(cfg, on_plan)?;
     let log = Log::open(&dir, false)?;
     Ok((ledger, log))
 }
@@ -535,25 +618,41 @@ fn config_signature(base_url: &str, model: &str, auth_mode: &str) -> String {
 }
 
 /// Checks whether an action should be paused for manual user confirmation (inspired by Open-AutoGLM).
+/// Never allows dismissal/negation words anywhere in `reason` to bypass a risky term.
 pub fn is_sensitive_action(reason: &str, target_text: &str) -> bool {
-    let combined = format!("{} {}", reason.trim(), target_text.trim()).to_ascii_lowercase();
-    if combined.is_empty() {
+    let reason_lower = reason.trim().to_ascii_lowercase();
+    let target_lower = target_text.trim().to_ascii_lowercase();
+    if reason_lower.is_empty() && target_lower.is_empty() {
         return false;
     }
-    let safe_negations = [
+    const RISKY: &[&str] = &[
+        "确认支付", "立即支付", "确认付款", "立即付款", "确认转账", "立即转账",
+        "立即扣款", "付款", "支付", "免密支付", "提交订单并支付", "提交订单", "下单", "购买",
+        "发红包", "确认发送红包", "发送",
+        "永久删除", "彻底删除", "删除全部", "删除", "清空数据", "恢复出厂", "注销账号",
+        "卸载", "清除全部",
+        "confirm payment", "pay now", "transfer now", "purchase", "checkout",
+        "delete account", "factory reset", "uninstall", "wipe data", "delete", "send",
+    ];
+    const DISMISS_WORDS: &[&str] = &[
         "取消", "返回", "关闭", "不删", "不要删", "放弃", "cancel", "back", "dismiss", "decline",
     ];
-    if safe_negations.iter().any(|neg| combined.contains(neg)) {
+    let has_risky = |s: &str| RISKY.iter().any(|k| s.contains(k));
+    let reason_risky = has_risky(&reason_lower);
+    let target_risky = has_risky(&target_lower);
+    if !reason_risky && !target_risky {
         return false;
     }
-    let risky = [
-        "确认支付", "立即支付", "确认付款", "立即付款", "确认转账", "立即转账",
-        "立即扣款", "付款", "免密支付", "提交订单并支付", "发红包", "确认发送红包",
-        "永久删除", "彻底删除", "删除全部", "清空数据", "恢复出厂", "注销账号",
-        "卸载", "清除全部", "confirm payment", "pay now", "transfer now",
-        "delete account", "factory reset", "uninstall", "wipe data",
-    ];
-    risky.iter().any(|k| combined.contains(k))
+    // Only exempt pure dismissal/cancel controls whose target contains a dismissal word and ZERO risky words,
+    // and where reason itself also contains ZERO risky words.
+    if !target_lower.is_empty()
+        && DISMISS_WORDS.iter().any(|w| target_lower.contains(w))
+        && !target_risky
+        && !reason_risky
+    {
+        return false;
+    }
+    true
 }
 
 fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32) -> String {
@@ -1057,11 +1156,12 @@ struct ParsedOutcome {
     decision: AndroidDecision,
     usage: Value,
     response_id: Option<String>,
+    call_id: Option<String>,
 }
 
 fn extract_from_responses_value(
     root: &Value,
-    fallback_call: Option<(String, String)>,
+    fallback_call: Option<(String, String, Option<String>)>,
     sent: (u32, u32),
     native: (u32, u32),
 ) -> Result<ParsedOutcome> {
@@ -1077,10 +1177,15 @@ fn extract_from_responses_value(
                 && let Some(name) = item["name"].as_str()
             {
                 let args = parse_args_value(&item["arguments"]);
+                let call_id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 return Ok(ParsedOutcome {
                     decision: parse_decision(name, &args, sent, native)?,
                     usage,
                     response_id,
+                    call_id,
                 });
             }
         }
@@ -1094,18 +1199,20 @@ fn extract_from_responses_value(
                             decision: dec,
                             usage,
                             response_id,
+                            call_id: None,
                         });
                     }
                 }
             }
         }
     }
-    if let Some((name, args)) = fallback_call {
+    if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
         return Ok(ParsedOutcome {
             decision: parse_decision(&name, &val, sent, native)?,
             usage,
             response_id,
+            call_id,
         });
     }
     bail!(
@@ -1115,6 +1222,7 @@ fn extract_from_responses_value(
 }
 
 /// Parses a Responses API JSON body (or SSE event stream text) into `(decision, usage)`.
+#[cfg(test)]
 fn extract_from_responses_text(
     text: &str,
     sent: (u32, u32),
@@ -1135,7 +1243,7 @@ fn extract_outcome_from_responses_text(
         return extract_from_responses_value(&root, None, sent, native);
     }
     let mut completed: Option<Value> = None;
-    let mut fallback_call: Option<(String, String)> = None;
+    let mut fallback_call: Option<(String, String, Option<String>)> = None;
     let mut err_msg: Option<String> = None;
     let mut saw_any_sse = false;
     for line in trimmed.lines() {
@@ -1161,12 +1269,21 @@ fn extract_outcome_from_responses_text(
                         ev["item"]["arguments"].as_str(),
                     )
                 {
-                    fallback_call = Some((name.into(), args.into()));
+                    let cid = ev["item"]["call_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    fallback_call = Some((name.into(), args.into(), cid));
                 }
             }
             "response.function_call_arguments.done" => {
                 if let (Some(name), Some(args)) = (ev["name"].as_str(), ev["arguments"].as_str()) {
-                    fallback_call = Some((name.into(), args.into()));
+                    let cid = ev["call_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| fallback_call.as_ref().and_then(|f| f.2.clone()));
+                    fallback_call = Some((name.into(), args.into(), cid));
                 }
             }
             "response.failed" | "error" => {
@@ -1188,12 +1305,13 @@ fn extract_outcome_from_responses_text(
     if let Some(resp) = completed {
         return extract_from_responses_value(&resp, fallback_call, sent, native);
     }
-    if let Some((name, args)) = fallback_call {
+    if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
         return Ok(ParsedOutcome {
             decision: parse_decision(&name, &val, sent, native)?,
             usage: json!({}),
             response_id: None,
+            call_id,
         });
     }
     if saw_any_sse {
@@ -1309,6 +1427,7 @@ struct ExtraImage {
 
 fn build_extra_views_with_quality(
     frame: &Frame,
+    native: (u32, u32),
     sent: (u32, u32),
     scale: f64,
     pending_closer: Option<[i32; 4]>,
@@ -1316,10 +1435,12 @@ fn build_extra_views_with_quality(
     crop_near_hint: Option<(i32, i32)>,
     quality: u8,
 ) -> (Vec<ExtraImage>, bool, bool) {
+    // Cap effective scale at 1.25 for high-DPI mobile screens so crops zoom in meaningfully.
+    let effective_scale = scale.clamp(1.0, 1.25);
     let whole = Whole {
         screen: (frame.w, frame.h),
         sent,
-        scale: scale.clamp(1.0, 3.5),
+        scale: effective_scale,
     };
     let mut extras = Vec::new();
     let mut closer_attached = false;
@@ -1344,9 +1465,8 @@ fn build_extra_views_with_quality(
     }
 
     if let Some((nx, ny)) = prev_unmoved_tap {
-        let sx = nx.clamp(0, frame.w.saturating_sub(1) as i32);
-        let sy = ny.clamp(0, frame.h.saturating_sub(1) as i32);
-        let view = whole.pressed((sx, sy));
+        let (fx, fy) = native_to_frame(nx, ny, native, (frame.w, frame.h));
+        let view = whole.pressed((fx, fy));
         if let Ok(jpeg) = view.jpeg(frame, quality) {
             let kb = jpeg.len() / 1024;
             let data_url = format!(
@@ -1367,9 +1487,24 @@ fn build_extra_views_with_quality(
     }
 
     if let Some((nx, ny)) = crop_near_hint {
-        let sx = (nx.clamp(0, frame.w.saturating_sub(1) as i32) as f64 / frame.w.max(1) as f64 * sent.0.max(1) as f64).round() as i32;
-        let sy = (ny.clamp(0, frame.h.saturating_sub(1) as i32) as f64 / frame.h.max(1) as f64 * sent.1.max(1) as f64).round() as i32;
-        let view = whole.near((sx, sy));
+        let sx = (nx.clamp(0, native.0.saturating_sub(1) as i32) as f64 / native.0.max(1) as f64
+            * sent.0.max(1) as f64)
+            .round() as i32;
+        let sy = (ny.clamp(0, native.1.saturating_sub(1) as i32) as f64 / native.1.max(1) as f64
+            * sent.1.max(1) as f64)
+            .round() as i32;
+        let pad_x = (sent.0 as f64 * 0.14).round().max(48.0) as i32;
+        let pad_y = (sent.1 as f64 * 0.10).round().max(48.0) as i32;
+        let max_sx = sent.0.saturating_sub(1) as i32;
+        let max_sy = sent.1.saturating_sub(1) as i32;
+        let area = [
+            (sx - pad_x).clamp(0, max_sx),
+            (sy - pad_y).clamp(0, max_sy),
+            (sx + pad_x).clamp(0, max_sx),
+            (sy + pad_y).clamp(0, max_sy),
+        ];
+        // Use `whole.closer(...)` so the attached description contains the exact sent-space affine formula.
+        let view = whole.closer(area);
         if let Ok(jpeg) = view.jpeg(frame, quality) {
             let kb = jpeg.len() / 1024;
             let data_url = format!(
@@ -1379,8 +1514,8 @@ fn build_extra_views_with_quality(
             extras.push(ExtraImage {
                 data_url,
                 text: format!(
-                    "疑似小目标/密集区域的局部高清放大图（原屏 ({nx}, {ny}) 附近，尺寸 {}x{}），请据此精修精确点击坐标。",
-                    view.size.0, view.size.1
+                    "疑似小目标/密集区域的局部高清放大图（请按公式换算回全图坐标）：{}",
+                    view.text
                 ),
                 kb,
                 once: true,
@@ -1582,7 +1717,10 @@ async fn call_via_ws(
     conn: u64,
     single_lane: bool,
     prev_resp_id: Option<&str>,
+    prev_call_id: Option<&str>,
+    prev_step_output: &str,
     prev_lane: Option<&str>,
+    think: bool,
     auth: &Auth,
     model: &str,
     sys: &str,
@@ -1592,27 +1730,46 @@ async fn call_via_ws(
     sent: (u32, u32),
     native: (u32, u32),
 ) -> Result<ModelCallResult> {
+    let effort = if think { "low" } else { "none" };
+    let mut input = Vec::new();
+    let use_prev = match (prev_resp_id, prev_call_id) {
+        (Some(prev), Some(cid)) if !prev.is_empty() && !cid.is_empty() => {
+            let out_text = if prev_step_output.trim().is_empty() {
+                "step completed".to_string()
+            } else {
+                prev_step_output.to_string()
+            };
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": cid,
+                "output": out_text,
+            }));
+            Some(prev)
+        }
+        _ => None,
+    };
+    input.push(json!({
+        "role": "user",
+        "content": build_user_content(user_txt, main_data_url, extras, true)
+    }));
     let mut body = json!({
         "model": model,
         "store": false,
-        "reasoning": {"effort": "none"},
+        "reasoning": {"effort": effort},
         "tool_choice": "required",
         "instructions": sys,
         "tools": responses_tools(),
-        "input": [{
-            "role": "user",
-            "content": build_user_content(user_txt, main_data_url, extras, true)
-        }]
+        "input": input,
     });
-    if let Some(prev) = prev_resp_id {
+    if let Some(prev) = use_prev {
         body["previous_response_id"] = json!(prev);
     }
     if let Some(p) = auth.plan() {
         p.fit(&mut body)?;
     }
-    let mut ans = line.ask(conn, body, prev_lane)?;
+    let mut ans = line.ask(conn, body, use_prev.and(prev_lane))?;
     let mut completed: Option<Value> = None;
-    let mut fallback_call: Option<(String, String)> = None;
+    let mut fallback_call: Option<(String, String, Option<String>)> = None;
     while let Some(ev) = ans.events.recv().await {
         match ev["type"].as_str().unwrap_or("") {
             "response.completed" | "response.incomplete" => {
@@ -1626,12 +1783,21 @@ async fn call_via_ws(
                         ev["item"]["arguments"].as_str(),
                     )
                 {
-                    fallback_call = Some((name.into(), args.into()));
+                    let cid = ev["item"]["call_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    fallback_call = Some((name.into(), args.into(), cid));
                 }
             }
             "response.function_call_arguments.done" => {
                 if let (Some(name), Some(args)) = (ev["name"].as_str(), ev["arguments"].as_str()) {
-                    fallback_call = Some((name.into(), args.into()));
+                    let cid = ev["call_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| fallback_call.as_ref().and_then(|f| f.2.clone()));
+                    fallback_call = Some((name.into(), args.into(), cid));
                 }
             }
             "response.failed" | "error" => {
@@ -1671,13 +1837,15 @@ async fn call_model_http(
     extras: &[ExtraImage],
     sent: (u32, u32),
     native: (u32, u32),
+    think: bool,
 ) -> Result<ModelCallResult> {
     let auth_header = auth.header().await?;
+    let effort = if think { "low" } else { "none" };
     let mut resp_body = json!({
         "model": model,
         "stream": true,
         "store": false,
-        "reasoning": {"effort": "none"},
+        "reasoning": {"effort": effort},
         "tool_choice": "required",
         "instructions": sys,
         "tools": responses_tools(),
@@ -1690,35 +1858,65 @@ async fn call_model_http(
         p.fit(&mut resp_body)?;
     }
 
-    let responses_url = at(base_url, "responses");
-    let r = http
-        .post(&responses_url)
-        .header(AUTHORIZATION, auth_header.clone())
-        .header(CONTENT_TYPE, "application/json")
-        .body(resp_body.to_string())
-        .send()
-        .await;
+    let is_official_ds = auth.plan().is_none() && settings::same_url(base_url, settings::DEEPSEEK_URL);
+    let candidate_urls: Vec<String> = if is_official_ds {
+        vec![
+            "https://api.deepseek.com/beta/responses".to_string(),
+            at(base_url, "responses"),
+        ]
+    } else {
+        vec![at(base_url, "responses")]
+    };
 
-    match r {
-        Ok(resp) => {
-            let st = resp.status();
-            if st.is_success() {
-                let body_text = read_responses_body(resp).await?;
-                let outcome = extract_outcome_from_responses_text(&body_text, sent, native)?;
-                return Ok(ModelCallResult {
-                    outcome,
-                    api: "responses".into(),
-                    transport: "http_responses".into(),
-                    conn: None,
-                    lane: None,
-                });
+    let mut primary_err: Option<String> = None;
+    let mut allow_chat_fallback = false;
+    for (idx, responses_url) in candidate_urls.iter().enumerate() {
+        let r = http
+            .post(responses_url)
+            .header(AUTHORIZATION, auth_header.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(resp_body.to_string())
+            .send()
+            .await;
+
+        match r {
+            Ok(resp) => {
+                let st = resp.status();
+                if st.is_success() {
+                    let body_text = read_responses_body(resp).await?;
+                    let outcome = extract_outcome_from_responses_text(&body_text, sent, native)?;
+                    return Ok(ModelCallResult {
+                        outcome,
+                        api: "responses".into(),
+                        transport: if is_official_ds && idx == 0 {
+                            "http_deepseek_beta_responses".into()
+                        } else {
+                            "http_responses".into()
+                        },
+                        conn: None,
+                        lane: None,
+                    });
+                }
+                let body_text = resp.text().await.unwrap_or_default();
+                let err_msg = classify_http_error(st, &body_text, "Responses");
+                // Official DeepSeek: if `/beta/responses` strict endpoint rejected with 4xx, try `/responses`.
+                if is_official_ds && idx == 0 && matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
+                    primary_err = Some(err_msg);
+                    continue;
+                }
+                if auth.plan().is_none() && matches!(st.as_u16(), 404 | 405 | 501) {
+                    primary_err = Some(err_msg);
+                    allow_chat_fallback = true;
+                    break;
+                }
+                bail!("{err_msg}");
             }
-            let body_text = resp.text().await.unwrap_or_default();
-            if auth.plan().is_some() || !matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
-                bail!("{}", classify_http_error(st, &body_text, "Responses"));
-            }
+            Err(e) => bail!("{}", classify_transport_error(&e)),
         }
-        Err(e) => bail!("{}", classify_transport_error(&e)),
+    }
+
+    if !allow_chat_fallback {
+        bail!("{}", primary_err.unwrap_or_else(|| "Responses 请求失败".into()));
     }
 
     let chat_url = at(base_url, "chat/completions");
@@ -1732,18 +1930,31 @@ async fn call_model_http(
             {"role": "user", "content": build_chat_content(user_txt, main_data_url, extras)}
         ]
     });
-    let r = http
+    let r = match http
         .post(&chat_url)
         .header(AUTHORIZATION, auth_header)
         .header(CONTENT_TYPE, "application/json")
         .body(chat_body.to_string())
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("{}", classify_transport_error(&e)))?;
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            let chat_err = classify_transport_error(&e);
+            if let Some(pe) = primary_err {
+                bail!("{pe}（Chat Completions 回退亦失败：{chat_err}）");
+            }
+            bail!("{chat_err}");
+        }
+    };
     let st = r.status();
     let body_text = r.text().await.unwrap_or_default();
     if !st.is_success() {
-        bail!("{}", classify_http_error(st, &body_text, "Chat Completions"));
+        let chat_err = classify_http_error(st, &body_text, "Chat Completions");
+        if let Some(pe) = primary_err {
+            bail!("{pe}（Chat Completions 回退亦失败：{chat_err}）");
+        }
+        bail!("{chat_err}");
     }
     let (dec, usage) = extract_from_chat_text(&body_text, sent, native)?;
     Ok(ModelCallResult {
@@ -1751,6 +1962,7 @@ async fn call_model_http(
             decision: dec,
             usage,
             response_id: None,
+            call_id: None,
         },
         api: "chat_completions".into(),
         transport: "http_chat".into(),
@@ -1792,6 +2004,7 @@ async fn refine_tap_before_press(
     base_url: &str,
     model: &str,
     frame: &Frame,
+    native: (u32, u32),
     sent: (u32, u32),
     scale: f64,
     tap_native: (i32, i32),
@@ -1802,16 +2015,19 @@ async fn refine_tap_before_press(
     let whole = Whole {
         screen: (frame.w, frame.h),
         sent,
-        scale: scale.clamp(1.0, 3.5),
+        scale: scale.clamp(1.0, 1.25),
     };
     let tap_sent = (
-        ((tap_native.0 as f64 * sent.0 as f64) / frame.w.max(1) as f64).round() as i32,
-        ((tap_native.1 as f64 * sent.1 as f64) / frame.h.max(1) as f64).round() as i32,
+        ((tap_native.0 as f64 * sent.0 as f64) / native.0.max(1) as f64).round() as i32,
+        ((tap_native.1 as f64 * sent.1 as f64) / native.1.max(1) as f64).round() as i32,
     );
     let near: View = whole.near(tap_sent);
     let jpeg = match near.jpeg(frame, quality) {
         Ok(j) => j,
-        Err(_) => return SecondLookOutcome::Unclear,
+        Err(_) => {
+            hold.settle(0.0, json!({"skipped": true, "reason": "encode_failed"}));
+            return SecondLookOutcome::Unclear;
+        }
     };
     let data_url = format!(
         "data:image/jpeg;base64,{}",
@@ -1844,7 +2060,10 @@ async fn refine_tap_before_press(
     ]);
     let auth_header = match auth.header().await {
         Ok(h) => h,
-        Err(_) => return SecondLookOutcome::Unclear,
+        Err(_) => {
+            hold.settle(0.0, json!({"skipped": true, "reason": "auth_header_failed"}));
+            return SecondLookOutcome::Unclear;
+        }
     };
     let mut body = json!({
         "model": model,
@@ -1863,19 +2082,31 @@ async fn refine_tap_before_press(
     });
     if let Some(p) = auth.plan() {
         if p.fit(&mut body).is_err() {
+            hold.settle(0.0, json!({"skipped": true, "reason": "plan_fit_failed"}));
             return SecondLookOutcome::Unclear;
         }
     }
+    let endpoint = if auth.plan().is_none() && settings::same_url(base_url, settings::DEEPSEEK_URL) {
+        "https://api.deepseek.com/beta/responses".to_string()
+    } else {
+        at(base_url, "responses")
+    };
     let req = http
-        .post(at(base_url, "responses"))
+        .post(endpoint)
         .header(AUTHORIZATION, auth_header)
         .header(CONTENT_TYPE, "application/json")
         .body(body.to_string())
         .send();
     let Ok(Ok(resp)) = tokio::time::timeout(SECOND_LOOK_TIMEOUT, req).await else {
+        hold.settle(0.0, json!({"skipped": true, "reason": "request_error_or_timeout"}));
         return SecondLookOutcome::Unclear;
     };
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        // Skip cleanly on 4xx (especially 404/405 when `/responses` is unsupported) without phantom charge.
+        if (400..500).contains(&code) {
+            hold.settle(0.0, json!({"skipped": true, "http_status": code}));
+        }
         return SecondLookOutcome::Unclear;
     }
     let Ok(Ok(txt)) = tokio::time::timeout(SECOND_LOOK_TIMEOUT, read_responses_body(resp)).await else {
@@ -1928,11 +2159,11 @@ async fn refine_tap_before_press(
             }
         }
     }
+    let worth = token_cost(model, &Price::default(), "", &usage);
     if auth.plan().is_none() {
-        let usd = token_cost(model, &Price::default(), "", &usage);
-        hold.settle(usd, json!({"model": model, "second_look": true, "usage": usage}));
+        hold.settle(worth, json!({"model": model, "second_look": true, "usage": usage}));
     } else {
-        hold.settle(0.0, json!({"model": model, "second_look": true, "plan": true}));
+        hold.settle(0.0, json!({"model": model, "second_look": true, "plan": true, "worth": worth, "usage": usage}));
     }
     match call_name.as_deref() {
         Some("not_here") => SecondLookOutcome::NotHere,
@@ -1948,7 +2179,7 @@ async fn refine_tap_before_press(
                 on_sent.0.clamp(0, sent.0.saturating_sub(1) as i32),
                 on_sent.1.clamp(0, sent.1.saturating_sub(1) as i32),
                 sent,
-                (frame.w, frame.h),
+                native,
             );
             SecondLookOutcome::At(nx, ny)
         }
@@ -2157,8 +2388,14 @@ fn plan_step_blocking_internal(
     // Pull pending `look_closer` crop and previous unmoved tap for red-ring zoom.
     let sig = config_signature(&base_url, &model, &cfg.auth_mode);
     let keep_limit = keep_tokens_limit(&base_url, &model);
-    let (pending_closer, prev_tap, prev_resp_id, prev_lane, clearing_notice) = {
-        let mut s = session_slot().lock().unwrap();
+    let (pending_closer, prev_tap, prev_resp_id, prev_call_id, prev_lane, clearing_notice) = {
+        let mut s = session_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if hd_escalation && step == 1 {
+            // Isolate fresh hybrid escalations from any prior desktop/agent conversation chain.
+            s.reset_conversation();
+            s.pending_closer = None;
+            s.not_there.clear();
+        }
         if s.config_sig != sig || s.tokens_used > keep_limit {
             s.reset_conversation();
             s.config_sig = sig.clone();
@@ -2173,6 +2410,7 @@ fn plan_step_blocking_internal(
             s.pending_closer.take(),
             tap,
             s.last_response_id.clone(),
+            s.last_call_id.clone(),
             s.last_lane.clone(),
             warn_now,
         )
@@ -2181,6 +2419,7 @@ fn plan_step_blocking_internal(
     let (extras, closer_attached, pressed_ring_attached) =
         build_extra_views_with_quality(
             &frame,
+            native,
             sent,
             dpi_scale,
             pending_closer,
@@ -2202,6 +2441,7 @@ fn plan_step_blocking_internal(
 
     let sys = system_prompt(sent, native, step, max_steps);
     let user_txt = user_message_text(task_trimmed, history_json, ui_tree_text, meanwhile_note, clearing_notice);
+    let last_step_output = latest_history_entry(history_json);
     let think_step = step_needs_think(task_trimmed, step, prev_unmoved, meanwhile_note);
 
     let want_twice = cfg.twice && !on_plan;
@@ -2213,15 +2453,17 @@ fn plan_step_blocking_internal(
 
     let res = rt.block_on(async {
         let work = async {
+            let mut active_hold = Some(hold);
             // 1. Try upstream `conversation::Line` WebSocket reuse first when endpoint supports it.
             // Upstream `38e161b`: when on single-lane ChatGPT subscription AND this step wants deeper
             // thinking, ask separately over HTTP so the WS conversation lane stays clean.
             let ws_opt = ensure_ws_line(&base_url, &auth, &sig, &log).await;
-            let call_res = if let Some((line, conn, single_lane)) = ws_opt {
+            let (call_res, winning_hold) = if let Some((line, conn, single_lane)) = ws_opt {
                 if should_ask_off_lane(single_lane, think_step) {
                     off_lane_think = true;
                     log.ev("android_think_off_lane", json!({"step": step, "single_lane": true}));
-                    call_model_http(
+                    let h = active_hold.take().expect("hold present");
+                    let r = call_model_http(
                         &http,
                         &auth,
                         &base_url,
@@ -2232,42 +2474,142 @@ fn plan_step_blocking_internal(
                         &extras,
                         sent,
                         native,
+                        think_step,
                     )
-                    .await?
+                    .await?;
+                    (r, h)
                 } else {
-                    let prev_id = prev_resp_id
-                        .as_deref()
-                        .filter(|_| {
-                            session_slot()
-                                .lock()
-                                .ok()
-                                .and_then(|s| s.last_conn)
-                                == Some(conn)
-                        });
-                    let ws_text = if prev_id.is_some() {
+                    let conn_matches = session_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_conn
+                        == Some(conn);
+                    let can_chain = conn_matches
+                        && prev_resp_id.as_deref().is_some_and(|p| !p.is_empty())
+                        && prev_call_id.as_deref().is_some_and(|c| !c.is_empty());
+                    let prev_id = can_chain.then_some(prev_resp_id.as_deref()).flatten();
+                    let prev_cid = can_chain.then_some(prev_call_id.as_deref()).flatten();
+                    let ws_text = if can_chain {
                         ws_reused = true;
-                        compact_ws_delta_text(history_json, ui_tree_text, meanwhile_note, clearing_notice)
+                        compact_ws_delta_text(
+                            task_trimmed,
+                            step,
+                            hd_escalation,
+                            history_json,
+                            ui_tree_text,
+                            meanwhile_note,
+                            clearing_notice,
+                        )
                     } else {
                         user_txt.clone()
                     };
-                    let ws_try = call_via_ws(
-                        &line,
-                        conn,
-                        single_lane,
-                        prev_id,
-                        prev_lane.as_deref(),
-                        &auth,
-                        &model,
-                        &sys,
-                        &ws_text,
-                        &main_data_url,
-                        &extras,
-                        sent,
-                        native,
-                    )
-                    .await;
+                    let h1 = active_hold.take().expect("hold present");
+                    let ws_try = if !single_lane && want_twice {
+                        if let Some(h2) = h1.another(&model, "", image_count) {
+                            hedged_twice = true;
+                            let ws_fut = async {
+                                let r = call_via_ws(
+                                    &line,
+                                    conn,
+                                    single_lane,
+                                    prev_id,
+                                    prev_cid,
+                                    &last_step_output,
+                                    prev_lane.as_deref(),
+                                    think_step,
+                                    &auth,
+                                    &model,
+                                    &sys,
+                                    &ws_text,
+                                    &main_data_url,
+                                    &extras,
+                                    sent,
+                                    native,
+                                )
+                                .await;
+                                match r {
+                                    Ok(v) => Ok((v, h1)),
+                                    Err(e) => {
+                                        h1.settle(0.0, json!({"skipped": true, "reason": "ws_race_err"}));
+                                        Err(e)
+                                    }
+                                }
+                            };
+                            let http_fut = async {
+                                let r = call_model_http(
+                                    &http,
+                                    &auth,
+                                    &base_url,
+                                    &model,
+                                    &sys,
+                                    &user_txt,
+                                    &main_data_url,
+                                    &extras,
+                                    sent,
+                                    native,
+                                    think_step,
+                                )
+                                .await;
+                                match r {
+                                    Ok(v) => Ok((v, h2)),
+                                    Err(e) => {
+                                        h2.settle(0.0, json!({"skipped": true, "reason": "http_race_err"}));
+                                        Err(e)
+                                    }
+                                }
+                            };
+                            race_twice(ws_fut, http_fut).await
+                        } else {
+                            call_via_ws(
+                                &line,
+                                conn,
+                                single_lane,
+                                prev_id,
+                                prev_cid,
+                                &last_step_output,
+                                prev_lane.as_deref(),
+                                think_step,
+                                &auth,
+                                &model,
+                                &sys,
+                                &ws_text,
+                                &main_data_url,
+                                &extras,
+                                sent,
+                                native,
+                            )
+                            .await
+                            .map(|r| (r, h1))
+                        }
+                    } else {
+                        call_via_ws(
+                            &line,
+                            conn,
+                            single_lane,
+                            prev_id,
+                            prev_cid,
+                            &last_step_output,
+                            prev_lane.as_deref(),
+                            think_step,
+                            &auth,
+                            &model,
+                            &sys,
+                            &ws_text,
+                            &main_data_url,
+                            &extras,
+                            sent,
+                            native,
+                        )
+                        .await
+                        .map(|r| (r, h1))
+                    };
                     match ws_try {
-                        Ok(v) => v,
+                        Ok((v, h)) => {
+                            if v.transport == "http_responses" || v.transport == "http_chat" {
+                                ws_reused = false;
+                            }
+                            (v, h)
+                        }
                         Err(e) => {
                             ws_reused = false;
                             log.ev(
@@ -2277,7 +2619,10 @@ fn plan_step_blocking_internal(
                             if let Ok(mut s) = session_slot().lock() {
                                 s.reset_conversation();
                             }
-                            call_model_http(
+                            let h_fb = ledger
+                                .hold(&model, "", image_count)
+                                .ok_or_else(|| anyhow::anyhow!("已达到费用上限，无法执行 HTTP 回退"))?;
+                            let r = call_model_http(
                                 &http,
                                 &auth,
                                 &base_url,
@@ -2288,46 +2633,66 @@ fn plan_step_blocking_internal(
                                 &extras,
                                 sent,
                                 native,
+                                think_step,
                             )
-                            .await?
+                            .await?;
+                            (r, h_fb)
                         }
                     }
                 }
             } else if want_twice {
-                if let Some(hold2) = hold.another(&model, "", image_count) {
+                let h1 = active_hold.take().expect("hold present");
+                if let Some(h2) = h1.another(&model, "", image_count) {
                     hedged_twice = true;
-                    let f1 = call_model_http(
-                        &http,
-                        &auth,
-                        &base_url,
-                        &model,
-                        &sys,
-                        &user_txt,
-                        &main_data_url,
-                        &extras,
-                        sent,
-                        native,
-                    );
-                    let f2 = call_model_http(
-                        &http,
-                        &auth,
-                        &base_url,
-                        &model,
-                        &sys,
-                        &user_txt,
-                        &main_data_url,
-                        &extras,
-                        sent,
-                        native,
-                    );
-                    let r = race_twice(f1, f2).await;
-                    // Dropping hold2 settles conservative estimate if cancelled/lost.
-                    if r.is_err() {
-                        drop(hold2);
-                    }
-                    r?
+                    let f1 = async {
+                        let r = call_model_http(
+                            &http,
+                            &auth,
+                            &base_url,
+                            &model,
+                            &sys,
+                            &user_txt,
+                            &main_data_url,
+                            &extras,
+                            sent,
+                            native,
+                            think_step,
+                        )
+                        .await;
+                        match r {
+                            Ok(v) => Ok((v, h1)),
+                            Err(e) => {
+                                h1.settle(0.0, json!({"skipped": true, "reason": "race_branch1_err"}));
+                                Err(e)
+                            }
+                        }
+                    };
+                    let f2 = async {
+                        let r = call_model_http(
+                            &http,
+                            &auth,
+                            &base_url,
+                            &model,
+                            &sys,
+                            &user_txt,
+                            &main_data_url,
+                            &extras,
+                            sent,
+                            native,
+                            think_step,
+                        )
+                        .await;
+                        match r {
+                            Ok(v) => Ok((v, h2)),
+                            Err(e) => {
+                                h2.settle(0.0, json!({"skipped": true, "reason": "race_branch2_err"}));
+                                Err(e)
+                            }
+                        }
+                    };
+                    race_twice(f1, f2).await?
                 } else {
-                    call_model_http(
+                    let r = call_model_http(
                         &http,
                         &auth,
                         &base_url,
@@ -2338,11 +2703,14 @@ fn plan_step_blocking_internal(
                         &extras,
                         sent,
                         native,
+                        think_step,
                     )
-                    .await?
+                    .await?;
+                    (r, h1)
                 }
             } else {
-                call_model_http(
+                let h = active_hold.take().expect("hold present");
+                let r = call_model_http(
                     &http,
                     &auth,
                     &base_url,
@@ -2353,8 +2721,10 @@ fn plan_step_blocking_internal(
                     &extras,
                     sent,
                     native,
+                    think_step,
                 )
-                .await?
+                .await?;
+                (r, h)
             };
 
             let mut final_dec = call_res.outcome.decision;
@@ -2375,9 +2745,12 @@ fn plan_step_blocking_internal(
                 && let Some((is_long, x, y, dur_ms, label, target_s, reason_s)) = press_target
                 && !label.is_empty()
             {
-                let insists = session_slot().lock().ok().is_some_and(|s| s.insists((x, y)));
+                let insists = session_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insists((x, y));
                 if !insists
-                    && let Some(sl_hold) = hold.another(&model, "", 1)
+                    && let Some(sl_hold) = winning_hold.another(&model, "", 1)
                 {
                     match refine_tap_before_press(
                         &http,
@@ -2385,6 +2758,7 @@ fn plan_step_blocking_internal(
                         &base_url,
                         &model,
                         &frame,
+                        native,
                         sent,
                         dpi_scale,
                         (x, y),
@@ -2396,18 +2770,16 @@ fn plan_step_blocking_internal(
                     {
                         SecondLookOutcome::NotHere => {
                             refined_miss = true;
-                            if let Ok(mut s) = session_slot().lock() {
-                                s.not_there.push((x, y));
-                            }
+                            let mut s = session_slot().lock().unwrap_or_else(|e| e.into_inner());
+                            s.not_there.push((x, y));
                             final_dec = AndroidDecision::Wait {
                                 ms: 300,
                                 reason: format!("not carried out: enlarged, that place does not show \"{label}\". Find it on the new screenshot; if certain it is this place, press it again"),
                             };
                         }
                         SecondLookOutcome::At(nx, ny) => {
-                            if let Ok(mut s) = session_slot().lock() {
-                                s.not_there.clear();
-                            }
+                            let mut s = session_slot().lock().unwrap_or_else(|e| e.into_inner());
+                            s.not_there.clear();
                             let dx = nx - x;
                             let dy = ny - y;
                             if dx.abs().max(dy.abs()) > PRECISE_HAIR_PX {
@@ -2432,9 +2804,8 @@ fn plan_step_blocking_internal(
                         SecondLookOutcome::Unclear => {}
                     }
                 } else if insists {
-                    if let Ok(mut s) = session_slot().lock() {
-                        s.not_there.clear();
-                    }
+                    let mut s = session_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    s.not_there.clear();
                 }
             }
 
@@ -2444,8 +2815,10 @@ fn plan_step_blocking_internal(
                 call_res.transport,
                 call_res.outcome.usage,
                 call_res.outcome.response_id,
+                call_res.outcome.call_id,
                 call_res.conn,
                 call_res.lane,
+                winning_hold,
             ))
         };
 
@@ -2471,11 +2844,8 @@ fn plan_step_blocking_internal(
 
     let ms = t0.elapsed().as_millis() as u64;
     match res {
-        Ok(None) => {
-            drop(hold);
-            StepResponse::err("已停止执行".into(), true)
-        }
-        Ok(Some((mut decision, api, transport, usage, response_id, conn, lane))) => {
+        Ok(None) => StepResponse::err("已停止执行".into(), true),
+        Ok(Some((mut decision, api, transport, usage, response_id, call_id, conn, lane, winning_hold))) => {
             // Settle ledger cost.
             let step_tokens = usage["input_tokens"].as_u64()
                 .or_else(|| usage["prompt_tokens"].as_u64())
@@ -2483,28 +2853,46 @@ fn plan_step_blocking_internal(
                 + usage["output_tokens"].as_u64()
                     .or_else(|| usage["completion_tokens"].as_u64())
                     .unwrap_or(0);
-            let usd = if on_plan {
-                0.0
-            } else {
-                token_cost(&model, &Price::default(), "", &usage)
-            };
-            hold.settle(
-                usd,
-                json!({"model": model, "step": step, "api": api, "transport": transport, "twice": hedged_twice, "usage": usage}),
-            );
+            let worth = token_cost(&model, &Price::default(), "", &usage);
+            let usd = if on_plan { 0.0 } else { worth };
+            let mut settle_meta = json!({
+                "model": model,
+                "step": step,
+                "api": api,
+                "transport": transport,
+                "twice": hedged_twice,
+                "usage": usage,
+            });
+            if on_plan {
+                settle_meta["plan"] = json!(true);
+                settle_meta["worth"] = json!(worth);
+            }
+            winning_hold.settle(usd, settle_meta);
 
             // Persist WS / context token state & store pending `look_closer` crop.
             // Upstream `38e161b`: an off-lane `think` call never replaces the WS `last_response_id`.
             let total_tokens = {
-                let mut s = session_slot().lock().unwrap();
+                let mut s = session_slot().lock().unwrap_or_else(|e| e.into_inner());
                 if !off_lane_think {
                     s.last_conn = conn;
                     s.last_response_id = response_id;
+                    s.last_call_id = call_id;
                     s.last_lane = lane;
                 }
                 s.tokens_used = s.tokens_used.saturating_add(step_tokens);
-                if let AndroidDecision::LookCloser { x0, y0, x1, y1, .. } = decision {
-                    s.pending_closer = Some([x0, y0, x1, y1]);
+                match &decision {
+                    AndroidDecision::LookCloser { x0, y0, x1, y1, .. } => {
+                        s.pending_closer = Some([*x0, *y0, *x1, *y1]);
+                        s.not_there.clear();
+                    }
+                    AndroidDecision::Swipe { .. }
+                    | AndroidDecision::PressKey { .. }
+                    | AndroidDecision::InputText { .. }
+                    | AndroidDecision::Tap { .. }
+                    | AndroidDecision::LongPress { .. } => {
+                        s.not_there.clear();
+                    }
+                    _ => {}
                 }
                 s.tokens_used
             };
@@ -2528,11 +2916,32 @@ fn plan_step_blocking_internal(
                         };
                     }
                 }
-                AndroidDecision::Fail { reason } => {
-                    let r = reason.as_str();
-                    if r.contains("确认") || r.contains("手动") || r.contains("支付") || r.contains("删除") {
+                AndroidDecision::Swipe { reason, .. } => {
+                    if is_sensitive_action(reason, "") {
                         needs_confirm = true;
+                        decision = AndroidDecision::Fail {
+                            reason: format!("高危操作需您手动确认：{reason}"),
+                        };
                     }
+                }
+                AndroidDecision::InputText { text, reason, .. } => {
+                    if is_sensitive_action(reason, text) {
+                        needs_confirm = true;
+                        decision = AndroidDecision::Fail {
+                            reason: format!("高危操作需您手动确认：{reason}"),
+                        };
+                    }
+                }
+                AndroidDecision::PressKey { key, reason } => {
+                    if key.eq_ignore_ascii_case("enter") && is_sensitive_action(reason, "") {
+                        needs_confirm = true;
+                        decision = AndroidDecision::Fail {
+                            reason: format!("高危操作需您手动确认：{reason}"),
+                        };
+                    }
+                }
+                AndroidDecision::Fail { .. } => {
+                    // Do not mark generic Fail messages as needs_confirm based on substrings like "确认"/"手动".
                 }
                 _ => {}
             }
@@ -2589,7 +2998,6 @@ fn plan_step_blocking_internal(
             }
         }
         Err(e) => {
-            drop(hold);
             let msg = auth.redact(&format!("{e:#}"));
             log.ev(
                 "android_agent_step_err",
@@ -2666,8 +3074,20 @@ mod tests {
         assert!(is_sensitive_action("点击", "立即付款 ¥99"));
         assert!(is_sensitive_action("永久删除全部聊天记录", ""));
         assert!(is_sensitive_action("注销账号", ""));
-        assert!(!is_sensitive_action("点击取消支付", ""));
+        // Bypass cases: dismissal words in reason must NEVER suppress risky terms.
+        assert!(is_sensitive_action("关闭弹窗并确认支付", ""));
+        assert!(is_sensitive_action("点击确认转账后返回", ""));
+        assert!(is_sensitive_action("卸载并关闭", ""));
+        assert!(is_sensitive_action("提交订单", ""));
+        assert!(is_sensitive_action("下单购买", ""));
+        assert!(is_sensitive_action("发送消息给老板", ""));
+        assert!(is_sensitive_action("delete item", ""));
+        assert!(is_sensitive_action("proceed to checkout", ""));
+        // Pure dismissal/cancel controls with zero risky words are allowed.
+        assert!(!is_sensitive_action("取消", ""));
+        assert!(!is_sensitive_action("返回", ""));
         assert!(!is_sensitive_action("返回上一页", ""));
+        assert!(!is_sensitive_action("关闭广告", "关闭"));
         assert!(!is_sensitive_action("搜索鲜花店", "搜索"));
     }
 
@@ -2907,6 +3327,7 @@ mod tests {
             &[],
             (400, 800),
             (1220, 2656),
+            false,
         )
         .await
         .unwrap();
@@ -2997,6 +3418,7 @@ mod tests {
             &[],
             (400, 800),
             (1220, 2656),
+            false,
         )
         .await
         .unwrap();
@@ -3045,6 +3467,9 @@ mod tests {
             true,
             None,
             None,
+            "",
+            None,
+            false,
             &auth,
             "gpt-6.1-terra",
             "sys",
@@ -3079,10 +3504,19 @@ mod tests {
         assert_eq!(turn["turned_around"], true);
 
         let full_hist = json!(["第1步打开首页", "第2步点搜索", "第3步输入关键词", "第4步点回车"]).to_string();
-        let delta = compact_ws_delta_text(&full_hist, "", "改成搜苹果", false);
+        let delta = compact_ws_delta_text("买苹果", 2, false, &full_hist, "", "改成搜苹果", false);
         assert!(delta.contains("第4步点回车"));
         assert!(!delta.contains("第1步打开首页"));
         assert!(delta.contains("改成搜苹果"));
+        assert!(!delta.contains("用户指令：买苹果"));
+
+        let delta_esc = compact_ws_delta_text("买苹果", 2, true, &full_hist, "", "", false);
+        assert!(delta_esc.contains("用户指令：买苹果"));
+
+        let obj_hist = json!([{"action": "tap", "reason": "点搜索"}]).to_string();
+        let delta_obj = compact_ws_delta_text("买苹果", 1, false, &obj_hist, "", "", false);
+        assert!(delta_obj.contains("用户指令：买苹果"));
+        assert!(delta_obj.contains("点搜索"));
 
         let mut st = SessionState::default();
         assert!(!st.insists((100, 200)));

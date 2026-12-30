@@ -29,12 +29,14 @@ object SubtitleStore {
         val kind: Kind,
         val text: String,
         val isError: Boolean = false,
+        val revision: Long = 0L,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val entries = ArrayDeque<Entry>(MAX_ENTRIES)
     private val nextId = AtomicLong(1L)
+    private val nextRevision = AtomicLong(1L)
     private val listeners = mutableSetOf<(List<Entry>) -> Unit>()
 
     @Volatile
@@ -42,9 +44,6 @@ object SubtitleStore {
 
     @Volatile
     private var lastLiveCaption: String = ""
-
-    @Volatile
-    private var streamingHeardId: Long = 0L
 
     @Volatile
     var lastErrorText: String = ""
@@ -75,7 +74,6 @@ object SubtitleStore {
         val snap = synchronized(lock) {
             if (entries.isEmpty()) return
             entries.clear()
-            streamingHeardId = 0L
             lastLiveCaption = ""
             entries.toList()
         }
@@ -95,17 +93,22 @@ object SubtitleStore {
             val last = entries.lastOrNull()
             if (replaceLastIfSameKind && last != null && last.kind == kind && last.isError == effectiveError) {
                 entries.removeLast()
-                entries.addLast(last.copy(text = text))
+                entries.addLast(last.copy(text = text, revision = nextRevision.getAndIncrement()))
             } else if (last != null && last.kind == kind && last.isError == effectiveError && last.text == text) {
                 return
             } else {
-                if (kind == Kind.HEARD) {
-                    streamingHeardId = 0L
-                }
                 if (effectiveError) {
                     lastErrorText = text
                 }
-                entries.addLast(Entry(id = nextId.getAndIncrement(), kind = kind, text = text, isError = effectiveError))
+                entries.addLast(
+                    Entry(
+                        id = nextId.getAndIncrement(),
+                        kind = kind,
+                        text = text,
+                        isError = effectiveError,
+                        revision = nextRevision.getAndIncrement(),
+                    ),
+                )
                 while (entries.size > MAX_ENTRIES) {
                     entries.removeFirst()
                 }
@@ -135,7 +138,6 @@ object SubtitleStore {
             if (seq <= lastTranscriptSeq) return
             lastTranscriptSeq = seq
             lastLiveCaption = ""
-            streamingHeardId = 0L
         }
     }
 

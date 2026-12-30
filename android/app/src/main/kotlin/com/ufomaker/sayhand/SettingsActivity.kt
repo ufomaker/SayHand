@@ -1291,6 +1291,16 @@ class SettingsActivity : Activity() {
                 }
                 else -> updateKeyHint(voiceKeyHint, false, "", "")
             }
+        } else if (selectedVoicePreset == "ptt_xiaoma") {
+            val xmSt = keySlotMap["xiaoma_key"]
+            voiceKeyLabel.text = "小马网关 API Key（语音复用）"
+            voiceKeyInput.isEnabled = false
+            voiceKeyHint.text = if (xmSt?.has == true) {
+                "当前复用 ${slotLabel("xiaoma_key")}（${xmSt.tail}）"
+            } else {
+                "请在上方小马预设下填写小马网关 API Key"
+            }
+            voiceKeyHint.setTextColor(if (xmSt?.has == true) COLOR_ACCENT else COLOR_TEXT_DIM)
         } else {
             val mainSlot = presetKeySlot(selectedModelPreset)
             val mainSt = keySlotMap[mainSlot]
@@ -1437,17 +1447,23 @@ class SettingsActivity : Activity() {
             "custom" -> providerModelInput.text.toString().trim()
             else -> ModelPresets.modelById(selectedModelPreset).defaultModel
         }
+        val isXiaomaMain = selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds"
+        val xiaomaEndpoint = if (isXiaomaMain) {
+            resolvedProviderUrl.ifEmpty { savedXiaomaUrl }
+        } else {
+            savedXiaomaUrl
+        }
         val resolvedLiveUrl = when (selectedVoicePreset) {
             "minicpm", "minicpm_omni", "minicpm_hybrid" -> ModelPresets.MINICPM_URL
             "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
-            "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
+            "ptt_xiaoma" -> xiaomaEndpoint.ifEmpty { ModelPresets.OPENAI_URL }
             else -> liveUrlInput.text.toString().trim()
         }
         val resolvedTranscribeUrl = when (selectedVoicePreset) {
             "minicpm", "minicpm_omni", "minicpm_hybrid", "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
-            "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
+            "ptt_xiaoma" -> xiaomaEndpoint.ifEmpty { ModelPresets.OPENAI_URL }
             else -> transcribeUrlInput.text.toString().trim()
         }
         val resolvedLiveModel = when (selectedVoicePreset) {
@@ -1481,7 +1497,7 @@ class SettingsActivity : Activity() {
             put("budget_since", budgetSinceInput.text.toString().trim())
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
-            put("minicpm_omni_enabled", selectedVoicePreset == "minicpm_omni")
+            put("minicpm_omni_enabled", selectedVoicePreset == "minicpm_omni" || selectedVoicePreset == "minicpm_hybrid")
 
             // Route any entered key strictly to its own isolated Keystore slot.
             if (!isSub) {
@@ -1765,17 +1781,20 @@ class SettingsActivity : Activity() {
         providerUrlInput.setText(defaultXiaomaUrl)
         providerModelInput.setText("codex/gpt-6.1-terra")
         selectedModelPreset = "xiaoma_gpt"
-        selectedVoicePreset = "gpt_live"
+        selectedVoicePreset = "minicpm"
         selectedAuthMode = "api_key"
-        liveUrlInput.setText(ModelPresets.OPENAI_URL)
-        liveModelInput.setText("gpt-live-1.2")
+        liveUrlInput.setText(ModelPresets.MINICPM_URL)
+        liveModelInput.setText(ModelPresets.MINICPM_MODEL)
         transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
         transcribeModelInput.setText("gpt-transcribe")
+        if (::minicpmOmniSwitch.isInitialized) {
+            minicpmOmniSwitch.isChecked = false
+        }
         twiceSwitch.isChecked = false
         preciseClickSwitch.isChecked = false
         proxyInput.setText("")
         selectedRate = 16000
-        selectedMode = "ptt"
+        selectedMode = "open_mic"
         voiceNoticeText.visibility = View.GONE
         updatePresetViews()
         updateChoiceStyles()
@@ -1838,7 +1857,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
-        "minicpm", "minicpm_omni" -> "minicpm_key"
+        "minicpm", "minicpm_omni", "minicpm_hybrid" -> "minicpm_key"
         "gpt_live" -> "voice_openai_key"
         "deepseek_open" -> "voice_deepseek_key"
         else -> null
@@ -2017,7 +2036,7 @@ class SettingsActivity : Activity() {
             }
         }
         val previewLine = TextView(this).apply {
-            text = "听：帮我圈出设置图标\n答：已为你标出右上角设置图标"
+            text = "答：已为你标出右上角设置图标\n需确认：请确认是否继续"
             setLineSpacing(dp(3).toFloat(), 1f)
         }
         previewBox.addView(previewLine)
@@ -2034,7 +2053,7 @@ class SettingsActivity : Activity() {
         val alwaysVisibleSwitch = switchRow(
             styleCard,
             "常驻显示字幕框",
-            "关闭（推荐）：仅在说话转写、模型回复、需确认或报错时显示；执行步骤不刷屏",
+            "关闭（推荐）：仅在模型回复、需确认或报错时显示；执行步骤不刷屏",
             cfg.alwaysVisible,
         )
         styleCard.addView(spacer(10))

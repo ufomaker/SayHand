@@ -35,6 +35,9 @@ pub struct CoreInfo {
     pub tls_backend: &'static str,
     pub files_dir: String,
     pub initialized: bool,
+    pub keystore_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keystore_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +59,8 @@ pub fn core_info_json() -> String {
         milestone: "A4",
         tls_backend: "rustls",
         initialized: !dir.is_empty(),
+        keystore_ready: crate::wincrypt::keystore_ready(),
+        keystore_error: crate::wincrypt::last_init_error(),
         files_dir: dir,
     };
     serde_json::to_string(&info).unwrap_or_else(|_| "{}".into())

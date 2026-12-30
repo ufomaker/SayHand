@@ -1,6 +1,19 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` v1.0.9 / `versionCode=16` + Mac `feat-dock-app`）
+## 当前状态（macOS `0.2.5` + Android `android-port` `v1.0.19` / `versionCode=26`）
+- **已完成全量 Code Review 发现的所有 P0/P1/P2 修复、主机全量单测（513 passed / 0 failed）、macOS `0.2.5` 打包与安装（`~/Applications/SayHand.app`）、`assets/settings.html` `440×672` 实测截图复核、旧配置自动迁移实测（`CHECK_EXIT=0`）以及 Android `1.0.19 (vc26)` Release/Debug 双包构建与签名校验。**
+- **报告路径**：`~/Downloads/sayhand-review-fixes-report.md`
+- **交付产物（`dist/`）**：
+  - macOS：`SayHand-0.2.5-macos-arm64.zip`（`07941fe9ca33814fb40bc7eff807fce027101e71d9ad0456d5d2beee96b79cef`）、`SayHand-0.2.5-macos-arm64.dmg`（`229e208e803d3c75fb65288417fc54a662c2ee813f27c38fe5ecf77235e13d75`），已安装 `~/Applications/SayHand.app`（`0.2.5`, ad-hoc）。
+  - Android Release：`SayHand-1.0.19-android-arm64-review-fixes-release.apk`（`540190349f7a69718634326c738151a7148713f9129c912c267b75b7874cad41`，V3.0 指纹 `15d0f4d8f1719cb11bfcd2662536ff7ca3fd20aff437d2ed45559beab3d34005`）。
+  - Android Debug：`SayHand-1.0.19-android-arm64-review-fixes-debug.apk`（`a08c6e9013f6e182f3924dfe26266087ad4ae3e35d85dcb86e4659db410394de`，V2 指纹 `65974887200ebb972a00b5e14f3348dc837c68d2e36ebc8cbdf0d67f0c87b9c4`）。
+- **待环境就绪后收尾项**：
+  1. 无连接 Android 真机（`adb devices` 为空），尚未在真机实测覆盖安装、`open_app`、字幕重显与 Hybrid 闭环。
+  2. macOS 无 GUI 会话下 35 个 Keychain 用例跳过，且仍沿用 ad-hoc 签名（升级需确认一次 Keychain/TCC 授权）。
+
+---
+
+## 历史状态（Android `android-port` v1.0.9 / `versionCode=16` + Mac `feat-dock-app`）
 - **已完成双端 Skydive 对齐三项能力实现、Android Release/Debug APK 打包（vc16）、Mac 单测与 Release 二进制编译、Mac 设置页 440×672 渲染截图与指针波纹 PNG 目检。**
 - **待环境就绪后收尾的验证项**：
   1. `adb devices -l` 与 `adb mdns services` 均无连接手机，未执行 `adb install -r` 装机、真机字幕自定义/指针动画/模型圈选截图验证。

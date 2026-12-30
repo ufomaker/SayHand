@@ -7,7 +7,7 @@
 
 use crate::android::settings;
 use crate::audio::{CHUNK, Chunker, RATE, peak};
-use crate::config::{Api, Budget, Live, Price, Transcribe};
+use crate::config::{Api, Live, Transcribe};
 use crate::ledger::Ledger;
 use crate::level_meter::{self, Monitor};
 use crate::listener::{ListenEv, Listener};
@@ -132,14 +132,14 @@ struct EngineInner {
     ptt_samples: Vec<i16>,
     last_ptt_samples: Vec<i16>,
     transcribe_started_at: Option<Instant>,
-    transcribe_cancel: Option<oneshot::Sender<()>>,
+    transcribe_cancels: Vec<oneshot::Sender<()>>,
     open_mic_tx: Option<mpsc::UnboundedSender<Vec<i16>>>,
     open_mic_stop: Option<oneshot::Sender<()>>,
     minicpm_cmd_tx: Option<mpsc::UnboundedSender<crate::minicpm_duplex::DuplexCmd>>,
     minicpm_audio_out: std::collections::VecDeque<f32>,
     minicpm_interrupt: bool,
+    minicpm_turn_fresh: bool,
     minicpm_pending_tools: std::collections::VecDeque<crate::minicpm_duplex::ToolCallRequest>,
-    minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder,
     hybrid_tracker: crate::minicpm_duplex::EscalationTracker,
     gate: Gate,
     pending_vad_piece: Option<(u64, Vec<i16>)>,
@@ -160,14 +160,14 @@ impl EngineInner {
             ptt_samples: Vec::new(),
             last_ptt_samples: Vec::new(),
             transcribe_started_at: None,
-            transcribe_cancel: None,
+            transcribe_cancels: Vec::new(),
             open_mic_tx: None,
             open_mic_stop: None,
             minicpm_cmd_tx: None,
             minicpm_audio_out: std::collections::VecDeque::new(),
             minicpm_interrupt: false,
+            minicpm_turn_fresh: true,
             minicpm_pending_tools: std::collections::VecDeque::new(),
-            minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder::default(),
             hybrid_tracker: crate::minicpm_duplex::EscalationTracker::default(),
             gate: Gate::default(),
             pending_vad_piece: None,
@@ -228,7 +228,7 @@ impl EngineInner {
                 let elapsed = started.elapsed();
                 self.stats.transcribe_elapsed_s = elapsed.as_secs_f32();
                 if elapsed >= TRANSCRIBE_HARD_TIMEOUT {
-                    if let Some(tx) = self.transcribe_cancel.take() {
+                    for tx in self.transcribe_cancels.drain(..) {
                         let _ = tx.send(());
                     }
                     self.generation += 1;
@@ -274,10 +274,15 @@ impl EngineInner {
 }
 
 static ENGINE: OnceLock<Mutex<EngineInner>> = OnceLock::new();
+static OMNI_ENCODER: OnceLock<Mutex<crate::minicpm_duplex::OmniFrameEncoder>> = OnceLock::new();
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 fn engine() -> &'static Mutex<EngineInner> {
     ENGINE.get_or_init(|| Mutex::new(EngineInner::new()))
+}
+
+fn omni_encoder() -> &'static Mutex<crate::minicpm_duplex::OmniFrameEncoder> {
+    OMNI_ENCODER.get_or_init(|| Mutex::new(crate::minicpm_duplex::OmniFrameEncoder::default()))
 }
 
 pub fn runtime() -> Result<&'static Runtime> {
@@ -285,7 +290,7 @@ pub fn runtime() -> Result<&'static Runtime> {
         return Ok(rt);
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_io()
         .enable_time()
         .thread_name("sayhand-voice")
@@ -315,7 +320,8 @@ fn logs_dir() -> PathBuf {
 fn open_ledger_and_log() -> Result<(Ledger, Log)> {
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
-    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?;
+    let cfg = settings::current();
+    let ledger = crate::android::agent_loop::open_shared_ledger(&cfg, false)?;
     let log = Log::open(&dir, false)?;
     Ok((ledger, log))
 }
@@ -372,13 +378,26 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
     let cfg = settings::current();
     let rate = if sample_rate == 48000 { 48000 } else { 16000 };
     let is_open_mic = mode.eq_ignore_ascii_case("open_mic");
+    let is_minicpm = settings::is_minicpm_model(&cfg.live_model);
 
-    let (session_id, prev_stop, prev_tr_cancel, audio_rx_opt, should_spawn_live) = {
+    if let Ok(mut enc) = omni_encoder().lock() {
+        *enc = crate::minicpm_duplex::OmniFrameEncoder::default();
+    }
+
+    let (
+        session_id,
+        prev_stop,
+        prev_tr_cancels,
+        audio_rx_opt,
+        stop_rx_opt,
+        cmd_pair_opt,
+        should_spawn_live,
+    ) = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
         let prev_stop = g.open_mic_stop.take();
-        let prev_tr_cancel = g.transcribe_cancel.take();
+        let prev_tr_cancels: Vec<_> = g.transcribe_cancels.drain(..).collect();
         g.transcribe_started_at = None;
         g.open_mic_tx = None;
         g.ptt_samples.clear();
@@ -416,25 +435,41 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.minicpm_cmd_tx = None;
         g.minicpm_audio_out.clear();
         g.minicpm_interrupt = false;
+        g.minicpm_turn_fresh = true;
         g.minicpm_pending_tools.clear();
-        g.minicpm_encoder = crate::minicpm_duplex::OmniFrameEncoder::default();
         g.hybrid_tracker.reset();
         g.stats.service_running = true;
 
         if is_open_mic {
             g.stats.mode = "open_mic".into();
-            let is_minicpm = settings::is_minicpm_model(&cfg.live_model);
             // DeepSeek has no `/live/sessions` WebSocket; use local VAD Gate + `/v1/tools/asr` directly.
             let live_ws_supported = !cfg.live_model.trim().is_empty()
                 && (is_minicpm || !settings::same_url(&cfg.live_url, settings::DEEPSEEK_URL));
             let live_key_res = settings::effective_voice_key(&cfg, &cfg.live_url);
             if live_ws_supported && live_key_res.is_ok() {
                 let (tx, rx) = mpsc::unbounded_channel();
+                let (stop_tx, stop_rx) = oneshot::channel();
                 g.open_mic_tx = Some(tx);
+                g.open_mic_stop = Some(stop_tx);
+                let cmd_pair = if is_minicpm {
+                    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                    g.minicpm_cmd_tx = Some(cmd_tx.clone());
+                    Some((cmd_tx, cmd_rx))
+                } else {
+                    None
+                };
                 g.stats.state = "connecting".into();
                 g.stats.network_active = true;
                 g.touch();
-                (g.generation, prev_stop, prev_tr_cancel, Some(rx), true)
+                (
+                    g.generation,
+                    prev_stop,
+                    prev_tr_cancels,
+                    Some(rx),
+                    Some(stop_rx),
+                    cmd_pair,
+                    true,
+                )
             } else {
                 g.stats.state = "listening_local".into();
                 g.stats.network_active = false;
@@ -449,31 +484,33 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
                     g.stats.last_error = format!("本地 VAD 转写监听中（{e}）");
                 }
                 g.touch();
-                (g.generation, prev_stop, prev_tr_cancel, None, false)
+                (g.generation, prev_stop, prev_tr_cancels, None, None, None, false)
             }
         } else {
             g.stats.mode = "ptt".into();
             g.stats.state = "recording".into();
             g.stats.network_active = false;
             g.touch();
-            (g.generation, prev_stop, prev_tr_cancel, None, false)
+            (g.generation, prev_stop, prev_tr_cancels, None, None, None, false)
         }
     };
 
     if let Some(stop_tx) = prev_stop {
         let _ = stop_tx.send(());
     }
-    if let Some(tr_cancel) = prev_tr_cancel {
+    for tr_cancel in prev_tr_cancels {
         let _ = tr_cancel.send(());
     }
 
     if should_spawn_live
-        && let Some(audio_rx) = audio_rx_opt
+        && let (Some(audio_rx), Some(stop_rx)) = (audio_rx_opt, stop_rx_opt)
     {
-        if settings::is_minicpm_model(&cfg.live_model) {
-            spawn_minicpm_listener(session_id, cfg, audio_rx);
+        if is_minicpm {
+            if let Some((cmd_tx, cmd_rx)) = cmd_pair_opt {
+                spawn_minicpm_listener(session_id, cfg, audio_rx, cmd_tx, cmd_rx, stop_rx);
+            }
         } else {
-            spawn_open_mic_listener(session_id, cfg, audio_rx);
+            spawn_open_mic_listener(session_id, cfg, audio_rx, stop_rx);
         }
     }
 
@@ -484,6 +521,9 @@ fn spawn_minicpm_listener(
     session_id: u64,
     cfg: settings::AndroidSettings,
     audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    cmd_tx: mpsc::UnboundedSender<crate::minicpm_duplex::DuplexCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<crate::minicpm_duplex::DuplexCmd>,
+    stop_rx: oneshot::Receiver<()>,
 ) {
     let key = match settings::effective_voice_key(&cfg, &cfg.live_url) {
         Ok(k) => k,
@@ -499,14 +539,6 @@ fn spawn_minicpm_listener(
             return;
         }
     };
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    if let Ok(mut g) = engine().lock()
-        && g.generation == session_id
-    {
-        g.open_mic_stop = Some(stop_tx);
-        g.minicpm_cmd_tx = Some(cmd_tx.clone());
-    }
     let hybrid = settings::is_minicpm_hybrid_model(&cfg.live_model);
     let omni = settings::is_minicpm_omni_model(&cfg.live_model) || cfg.minicpm_omni_enabled || hybrid;
     let endpoint = crate::minicpm_duplex::resolve_endpoint(&cfg.live_url);
@@ -517,12 +549,13 @@ fn spawn_minicpm_listener(
         } else {
             (1080, 2400)
         };
-        let mut enc = crate::minicpm_duplex::OmniFrameEncoder::default();
-        let ((fw, fh), slices) = enc.lock_for_source(src_w, src_h);
+        let ((fw, fh), slices) = {
+            let mut enc = omni_encoder().lock().unwrap_or_else(|e| e.into_inner());
+            enc.lock_for_source(src_w, src_h)
+        };
         if let Ok(mut g) = engine().lock()
             && g.generation == session_id
         {
-            g.minicpm_encoder = enc;
             g.stats.minicpm_omni = true;
             g.stats.minicpm_hybrid = hybrid;
             g.stats.minicpm_frame_w = fw;
@@ -574,6 +607,7 @@ fn spawn_minicpm_listener(
                         g.stats.network_active = true;
                         g.stats.minicpm_session_id = sid;
                         g.stats.minicpm_connect_ms = connect_ms;
+                        g.minicpm_turn_fresh = true;
                         g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
@@ -599,6 +633,10 @@ fn spawn_minicpm_listener(
                             g.stats.minicpm_first_audio_ms = ms;
                         }
                         if !text.is_empty() {
+                            if g.minicpm_turn_fresh {
+                                g.stats.live_reply_caption.clear();
+                                g.minicpm_turn_fresh = false;
+                            }
                             g.stats.live_reply_caption.push_str(&text);
                             if g.stats.live_reply_caption.chars().count() > 280 {
                                 let tail: String = g
@@ -631,6 +669,7 @@ fn spawn_minicpm_listener(
                         ..
                     } => {
                         if turn_done {
+                            g.minicpm_turn_fresh = true;
                             if let Some(ft) = full_text.filter(|s| !s.trim().is_empty()) {
                                 g.stats.live_reply_caption = ft;
                                 g.stats.live_reply_seq += 1;
@@ -640,6 +679,7 @@ fn spawn_minicpm_listener(
                     DuplexEvent::Interrupt => {
                         g.minicpm_audio_out.clear();
                         g.minicpm_interrupt = true;
+                        g.minicpm_turn_fresh = true;
                     }
                     DuplexEvent::ToolCall(req) => {
                         g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
@@ -665,8 +705,10 @@ fn spawn_minicpm_listener(
                         g.open_mic_tx = None;
                         g.open_mic_stop = None;
                         g.minicpm_cmd_tx = None;
+                        g.minicpm_turn_fresh = true;
                         if let Some(err) = error {
                             g.stats.state = "error".into();
+                            g.stats.mode = "idle".into();
                             g.stats.last_error = settings::redact_text(&err);
                         } else if g.stats.mode == "open_mic" {
                             g.stats.state = "idle".into();
@@ -702,7 +744,13 @@ pub fn poll_minicpm_tool_call() -> Option<String> {
     let is_omni = g.stats.minicpm_omni;
     let is_hybrid = g.stats.minicpm_hybrid;
     let d = crate::android::displays::get_primary();
-    let (sw, sh) = (d.w.max(1), d.h.max(1));
+    let (sw, sh) = if d.w > 0 && d.h > 0 {
+        (d.w, d.h)
+    } else if let Some(f) = crate::capture::frame_store().latest() {
+        (f.w.max(1), f.h.max(1))
+    } else {
+        (1080, 2400)
+    };
     let mut obj = serde_json::json!({
         "tool_call_id": req.tool_call_id,
         "name": req.name,
@@ -754,28 +802,40 @@ pub fn submit_minicpm_video_frame(jpeg_b64: &str) -> bool {
 }
 
 /// Encodes the latest frame in `crate::capture::frame_store()` using the session-locked
-/// `OmniFrameEncoder` and pushes it into the active MiniCPM omni session.
+/// `OmniFrameEncoder` (in its own mutex, without holding the global `ENGINE` lock)
+/// and pushes it into the active MiniCPM omni session.
 /// Returns encoded JPEG byte count, or 0 if no frame/session is available.
 pub fn push_minicpm_omni_frame_from_store() -> usize {
     let Some(frame) = crate::capture::frame_store().latest() else {
         return 0;
     };
-    let Ok(mut g) = engine().lock() else {
+    let (tx, is_omni) = {
+        let Ok(g) = engine().lock() else {
+            return 0;
+        };
+        (g.minicpm_cmd_tx.clone(), g.stats.minicpm_omni)
+    };
+    let Some(tx) = tx else {
         return 0;
     };
-    let Some(tx) = g.minicpm_cmd_tx.clone() else {
-        return 0;
-    };
-    if !g.stats.minicpm_omni {
+    if !is_omni {
         return 0;
     }
-    match g.minicpm_encoder.encode_frame(&frame) {
+    let encoded = {
+        let Ok(mut enc) = omni_encoder().lock() else {
+            return 0;
+        };
+        enc.encode_frame(&frame)
+    };
+    match encoded {
         Ok((b64, bytes, (fw, fh))) => {
             if tx.send(crate::minicpm_duplex::DuplexCmd::VideoFrame(b64)).is_ok() {
-                g.stats.minicpm_frame_w = fw;
-                g.stats.minicpm_frame_h = fh;
-                g.stats.minicpm_last_frame_bytes = bytes;
-                g.touch();
+                if let Ok(mut g) = engine().lock() {
+                    g.stats.minicpm_frame_w = fw;
+                    g.stats.minicpm_frame_h = fh;
+                    g.stats.minicpm_last_frame_bytes = bytes;
+                    g.touch();
+                }
                 bytes
             } else {
                 0
@@ -890,6 +950,7 @@ fn spawn_open_mic_listener(
     session_id: u64,
     cfg: settings::AndroidSettings,
     audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    stop_rx: oneshot::Receiver<()>,
 ) {
     let key = match settings::effective_voice_key(&cfg, &cfg.live_url) {
         Ok(k) => k,
@@ -919,13 +980,6 @@ fn spawn_open_mic_listener(
             return;
         }
     };
-
-    let (stop_tx, stop_rx) = oneshot::channel();
-    if let Ok(mut g) = engine().lock()
-        && g.generation == session_id
-    {
-        g.open_mic_stop = Some(stop_tx);
-    }
 
     rt.spawn(async move {
         let (ledger, log) = match open_ledger_and_log() {
@@ -1186,15 +1240,29 @@ pub fn stop_session() -> VoiceStats {
         return st;
     }
 
-    let (session_id, mode, samples, stop_tx) = {
+    let (session_id, mode, samples, stop_tx, prev_cancels) = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
         let mode = g.stats.mode.clone();
         let stop_tx = g.open_mic_stop.take();
+        let prev_cancels: Vec<_> = if mode != "ptt" {
+            g.transcribe_cancels.drain(..).collect()
+        } else {
+            Vec::new()
+        };
         let elapsed_ms = g.session_start.take().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
         let frames_in = g.stats.frames_in;
+        g.generation += 1;
         g.open_mic_tx = None;
+        g.minicpm_cmd_tx = None;
+        g.minicpm_audio_out.clear();
+        g.minicpm_interrupt = false;
+        g.minicpm_turn_fresh = true;
+        g.minicpm_pending_tools.clear();
+        g.stats.minicpm_omni = false;
+        g.stats.minicpm_hybrid = false;
+        g.reset_open_mic_buffers();
         g.stats.service_running = false;
         g.stats.voice_active = false;
         g.stats.level = 0.0;
@@ -1239,10 +1307,13 @@ pub fn stop_session() -> VoiceStats {
             g.stats.mode = "idle".into();
         }
         g.touch();
-        (g.generation, mode, samples, stop_tx)
+        (g.generation, mode, samples, stop_tx, prev_cancels)
     };
 
     if let Some(tx) = stop_tx {
+        let _ = tx.send(());
+    }
+    for tx in prev_cancels {
         let _ = tx.send(());
     }
 
@@ -1255,11 +1326,11 @@ pub fn stop_session() -> VoiceStats {
 }
 
 pub fn cancel_transcribe() -> VoiceStats {
-    let cancel_tx = {
+    let cancel_txs: Vec<_> = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
-        let tx = g.transcribe_cancel.take();
+        let txs = g.transcribe_cancels.drain(..).collect();
         g.transcribe_started_at = None;
         g.generation += 1;
         g.stats.network_active = false;
@@ -1271,16 +1342,16 @@ pub fn cancel_transcribe() -> VoiceStats {
         }
         g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
         g.touch();
-        tx
+        txs
     };
-    if let Some(tx) = cancel_tx {
+    for tx in cancel_txs {
         let _ = tx.send(());
     }
     stats()
 }
 
 pub fn retry_transcribe() -> VoiceStats {
-    let (session_id, samples, prev_cancel) = {
+    let (session_id, samples, prev_cancels) = {
         let Ok(mut g) = engine().lock() else {
             return VoiceStats::default();
         };
@@ -1292,7 +1363,7 @@ pub fn retry_transcribe() -> VoiceStats {
             g.touch();
             return g.stats.clone();
         }
-        let prev = g.transcribe_cancel.take();
+        let prev: Vec<_> = g.transcribe_cancels.drain(..).collect();
         g.generation += 1;
         g.stats.state = "transcribing".into();
         g.stats.mode = "idle".into();
@@ -1303,7 +1374,7 @@ pub fn retry_transcribe() -> VoiceStats {
         g.touch();
         (g.generation, g.last_ptt_samples.clone(), prev)
     };
-    if let Some(tx) = prev_cancel {
+    for tx in prev_cancels {
         let _ = tx.send(());
     }
     let cfg = settings::current();
@@ -1326,7 +1397,7 @@ impl Drop for TranscribeGuard {
             && g.generation == self.session_id
             && g.stats.state == "transcribing"
         {
-            g.transcribe_cancel = None;
+            g.transcribe_cancels.clear();
             g.transcribe_started_at = None;
             g.stats.network_active = false;
             g.stats.transcribe_elapsed_s = 0.0;
@@ -1348,10 +1419,10 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
             if let Ok(mut g) = engine().lock()
                 && g.generation == session_id
             {
-                g.transcribe_cancel = None;
-                g.transcribe_started_at = None;
-                g.stats.transcribe_elapsed_s = 0.0;
                 if is_ptt {
+                    g.transcribe_cancels.clear();
+                    g.transcribe_started_at = None;
+                    g.stats.transcribe_elapsed_s = 0.0;
                     g.stats.state = "error".into();
                     g.stats.mode = "idle".into();
                 }
@@ -1369,11 +1440,13 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
             if let Ok(mut g) = engine().lock()
                 && g.generation == session_id
             {
-                g.transcribe_cancel = None;
-                g.transcribe_started_at = None;
-                g.stats.transcribe_elapsed_s = 0.0;
-                g.stats.state = "error".into();
-                g.stats.mode = "idle".into();
+                if is_ptt {
+                    g.transcribe_cancels.clear();
+                    g.transcribe_started_at = None;
+                    g.stats.transcribe_elapsed_s = 0.0;
+                    g.stats.state = "error".into();
+                    g.stats.mode = "idle".into();
+                }
                 g.stats.network_active = false;
                 g.stats.last_error = settings::redact_text(&e.to_string());
                 g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
@@ -1387,8 +1460,10 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
         && g.generation == session_id
     {
         g.stats.network_active = true;
-        g.transcribe_started_at = Some(Instant::now());
-        g.transcribe_cancel = Some(cancel_tx);
+        if is_ptt {
+            g.transcribe_started_at = Some(Instant::now());
+        }
+        g.transcribe_cancels.push(cancel_tx);
         g.touch();
     }
     rt.spawn(async move {
@@ -1423,10 +1498,12 @@ fn spawn_transcribe_job(session_id: u64, cfg: settings::AndroidSettings, samples
         if let Ok(mut g) = engine().lock()
             && g.generation == session_id
         {
-            g.transcribe_cancel = None;
-            g.transcribe_started_at = None;
+            if is_ptt {
+                g.transcribe_cancels.clear();
+                g.transcribe_started_at = None;
+                g.stats.transcribe_elapsed_s = 0.0;
+            }
             g.stats.network_active = false;
-            g.stats.transcribe_elapsed_s = 0.0;
             g.stats.can_retry_transcribe = !g.last_ptt_samples.is_empty();
             match res {
                 Ok(text) => {

@@ -19,8 +19,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -52,7 +54,8 @@ class ScreenCaptureService : Service() {
     private var lastFrameRowStride: Int = 0
     private var lastFramePixelStride: Int = 4
     private var lastFramePushMs: Long = 0L
-    @Volatile private var resizeEpoch: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val resizeEpoch = AtomicLong(0L)
 
     private val keepaliveRunnable = object : Runnable {
         override fun run() {
@@ -88,8 +91,10 @@ class ScreenCaptureService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            stopCaptureInternal()
-            stopSelf()
+            mainHandler.post {
+                stopCaptureInternal()
+                stopSelf()
+            }
         }
     }
 
@@ -102,19 +107,21 @@ class ScreenCaptureService : Service() {
         val vd = virtualDisplay ?: return
         val (capW, capH, dpi) = computeEvenCaptureSize()
         if (capW == captureWidth && capH == captureHeight) return
-        val epoch = ++resizeEpoch
+        val epoch = resizeEpoch.incrementAndGet()
         handler.post {
-            if (!isCapturing || epoch != resizeEpoch) return@post
+            if (!isCapturing || epoch != resizeEpoch.get()) return@post
+            var newReader: ImageReader? = null
             try {
                 // Retire previous static frame before changing format (ResizeFence pattern).
                 lastFrameBuf = null
                 lastFrameW = 0
                 lastFrameH = 0
-                val newReader = createConfiguredImageReader(capW, capH, handler, epoch)
+                newReader = createConfiguredImageReader(capW, capH, handler, epoch)
                 vd.resize(capW, capH, dpi)
                 vd.surface = newReader.surface
                 val oldReader = imageReader
                 imageReader = newReader
+                newReader = null
                 captureWidth = capW
                 captureHeight = capH
                 try {
@@ -124,6 +131,11 @@ class ScreenCaptureService : Service() {
                 }
                 notifyStateChanged()
             } catch (t: Throwable) {
+                try {
+                    newReader?.setOnImageAvailableListener(null, null)
+                    newReader?.close()
+                } catch (_: Throwable) {
+                }
                 lastError = "录屏分辨率旋转适配失败: ${t.javaClass.simpleName}: ${t.message}"
                 notifyStateChanged()
             }
@@ -151,7 +163,7 @@ class ScreenCaptureService : Service() {
     ): ImageReader {
         val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         reader.setOnImageAvailableListener({ r ->
-            if (epoch != resizeEpoch) return@setOnImageAvailableListener
+            if (epoch != resizeEpoch.get()) return@setOnImageAvailableListener
             val image = try {
                 r.acquireLatestImage()
             } catch (_: Throwable) {
@@ -307,7 +319,7 @@ class ScreenCaptureService : Service() {
             // Required on API 34+ before createVirtualDisplay().
             projection.registerCallback(projectionCallback, handler)
 
-            val epoch = ++resizeEpoch
+            val epoch = resizeEpoch.incrementAndGet()
             val reader = createConfiguredImageReader(capW, capH, handler, epoch)
             imageReader = reader
 
@@ -342,7 +354,7 @@ class ScreenCaptureService : Service() {
     ) {
         val wasCapturing = isCapturing
         isCapturing = false
-        resizeEpoch++
+        resizeEpoch.incrementAndGet()
         captureHandler?.removeCallbacks(keepaliveRunnable)
         lastFrameBuf = null
         lastFrameW = 0

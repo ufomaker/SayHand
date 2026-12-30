@@ -57,12 +57,13 @@ fn costs_path() -> PathBuf {
 }
 
 fn is_deepseek_url(url: &str) -> bool {
-    url.to_ascii_lowercase().contains("deepseek")
+    settings::same_url(url, settings::DEEPSEEK_URL)
 }
 
 fn build_android_config(s: &settings::AndroidSettings) -> (Config, Provider) {
     let mut cfg = Config::delivered();
-    let use_deepseek = is_deepseek_url(&s.provider_url);
+    let slot = settings::active_provider_slot(s);
+    let use_deepseek = slot == settings::KEY_OFFICIAL_DEEPSEEK;
     cfg.provider.api = if use_deepseek { Api::DeepSeek } else { Api::OpenAi };
     cfg.provider.auth = if s.auth_mode == "chatgpt" {
         AuthMode::Chatgpt
@@ -78,7 +79,7 @@ fn build_android_config(s: &settings::AndroidSettings) -> (Config, Provider) {
 
     let url = if s.provider_url.trim().is_empty() {
         if use_deepseek {
-            "https://api.deepseek.com".to_string()
+            settings::DEEPSEEK_URL.to_string()
         } else {
             crate::config::OPENAI_URL.to_string()
         }
@@ -102,8 +103,9 @@ pub fn sync_local() -> Snapshot {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let summary = ledger::summary(&costs_path(), Some(&cfg.budget.since), &today);
     let has_plan = chatgpt::signed_in();
-    let has_openai_key = !is_deepseek_url(&s.provider_url) && !s.official_openai_key.trim().is_empty();
-    let has_deepseek_key = is_deepseek_url(&s.provider_url) && !s.official_deepseek_key.trim().is_empty();
+    let slot = settings::active_provider_slot(&s);
+    let has_openai_key = slot == settings::KEY_OFFICIAL_OPENAI && !s.official_openai_key.trim().is_empty();
+    let has_deepseek_key = slot == settings::KEY_OFFICIAL_DEEPSEEK && !s.official_deepseek_key.trim().is_empty();
     let has_admin_key = !s.admin_key.trim().is_empty();
 
     let Ok(mut st) = state().lock() else {
@@ -158,12 +160,13 @@ pub fn refresh_async() -> Snapshot {
     };
 
     let s = settings::current();
-    let (cfg, provider) = build_android_config(&s);
+    let (cfg, _provider) = build_android_config(&s);
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let costs = costs_path();
     let has_plan = chatgpt::signed_in();
-    let has_deepseek = is_deepseek_url(&s.provider_url) && !s.official_deepseek_key.trim().is_empty();
-    let has_openai = !is_deepseek_url(&s.provider_url) && !s.official_openai_key.trim().is_empty();
+    let slot = settings::active_provider_slot(&s);
+    let has_deepseek = slot == settings::KEY_OFFICIAL_DEEPSEEK && !s.official_deepseek_key.trim().is_empty();
+    let has_openai = slot == settings::KEY_OFFICIAL_OPENAI && !s.official_openai_key.trim().is_empty();
     let has_admin = !s.admin_key.trim().is_empty();
 
     let snap_now = sync_local();
@@ -182,7 +185,13 @@ pub fn refresh_async() -> Snapshot {
                 Ok(client) => {
                     if has_deepseek {
                         if let Ok(key) = Key::from("DEEPSEEK_API_KEY", &s.official_deepseek_key) {
-                            match quota::fetch_deepseek_balance(&client, &provider, &key).await {
+                            // Always send official DeepSeek key strictly to official DeepSeek API.
+                            let ds_provider = Provider {
+                                api: Api::DeepSeek,
+                                url: settings::DEEPSEEK_URL.into(),
+                                ..Default::default()
+                            };
+                            match quota::fetch_deepseek_balance(&client, &ds_provider, &key).await {
                                 Ok(bal) => remote.deepseek_balance = Some(bal),
                                 Err(FetchErr::Permission(m)) => {
                                     remote.permission_note = Some(quota::redact_secrets(&m));
@@ -260,4 +269,26 @@ pub fn refresh_async() -> Snapshot {
     });
 
     snap_now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_url_containing_deepseek_does_not_match_official() {
+        assert!(!is_deepseek_url("https://proxy.example/deepseek/v1"));
+        assert!(!is_deepseek_url("https://api.deepseek.com.evil.example"));
+        assert!(is_deepseek_url("https://api.deepseek.com"));
+        assert!(is_deepseek_url("https://api.deepseek.com/"));
+
+        let s = settings::AndroidSettings {
+            provider_url: "https://proxy.example/deepseek/v1".into(),
+            provider_model: "deepseek-flash".into(),
+            ..Default::default()
+        };
+        let (cfg, _) = build_android_config(&s);
+        assert_eq!(cfg.provider.api, Api::OpenAi);
+        assert_ne!(settings::active_provider_slot(&s), settings::KEY_OFFICIAL_DEEPSEEK);
+    }
 }

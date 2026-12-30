@@ -283,16 +283,13 @@ pub fn same_url(a: &str, b: &str) -> bool {
 pub fn detect_model_preset(url: &str, model: &str) -> &'static str {
     let m = model.trim();
     let u = url.trim();
-    if same_url(u, OPENAI_URL) && m == "gpt-6.1-terra" {
+    if same_url(u, OPENAI_URL) {
         "official_gpt"
-    } else if same_url(u, DEEPSEEK_URL) && (m == "deepseek-flash" || m == "deepseek-chat") {
+    } else if same_url(u, DEEPSEEK_URL) {
         "official_ds"
-    } else if m == "codex/gpt-6.1-terra" && !same_url(u, OPENAI_URL) && !same_url(u, DEEPSEEK_URL) {
+    } else if m == "codex/gpt-6.1-terra" {
         "xiaoma_gpt"
-    } else if m == "auto/deepseek-v4.1-flash"
-        && !same_url(u, OPENAI_URL)
-        && !same_url(u, DEEPSEEK_URL)
-    {
+    } else if m == "auto/deepseek-v4.1-flash" {
         "xiaoma_ds"
     } else if u.is_empty() && m == "gpt-6.1-terra" {
         "xiaoma_gpt"
@@ -726,7 +723,90 @@ fn migrate_legacy_slot_files(s: &mut AndroidSettings, st: &mut StorageState) {
                 remove_legacy_secret(KEY_VOICE);
             }
         } else {
-            remove_legacy_secret(KEY_VOICE);
+            // Unknown/custom URL: preserve legacy `voice_key.dat` so user doesn't lose an unmigrated secret.
+            st.note = "检测到旧版 voice_key.dat，但当前语音地址无匹配槽位，已保留待迁移".into();
+        }
+    }
+}
+
+/// Sanitizes non-secret fields individually on load so a single invalid field never wipes
+/// valid settings or any of the 8 decrypted Android Keystore API keys.
+fn sanitize_loaded_settings(s: &mut AndroidSettings, notes: &mut Vec<String>) {
+    let def = AndroidSettings::default();
+    s.provider_url = s.provider_url.trim().to_string();
+    if !s.provider_url.is_empty() && !valid_http_url(&s.provider_url, false) {
+        notes.push("provider_url 无效已清空".into());
+        s.provider_url.clear();
+    }
+    s.xiaoma_url = s.xiaoma_url.trim().to_string();
+    if !s.xiaoma_url.is_empty() && !valid_http_url(&s.xiaoma_url, false) {
+        notes.push("xiaoma_url 无效已清空".into());
+        s.xiaoma_url.clear();
+    }
+    s.provider_model = s.provider_model.trim().to_string();
+    if s.provider_model.is_empty() {
+        s.provider_model = def.provider_model;
+    }
+    s.auth_mode = s.auth_mode.trim().to_lowercase();
+    if s.auth_mode != "api_key" && s.auth_mode != "chatgpt" {
+        s.auth_mode = def.auth_mode;
+    }
+    s.live_url = s.live_url.trim().to_string();
+    if s.live_url.is_empty() || !valid_http_url(&s.live_url, true) {
+        if !s.live_url.is_empty() {
+            notes.push("live_url 无效已重置".into());
+        }
+        s.live_url = def.live_url;
+    }
+    s.live_model = s.live_model.trim().to_string();
+    s.transcribe_url = s.transcribe_url.trim().to_string();
+    if s.transcribe_url.is_empty() || !valid_http_url(&s.transcribe_url, false) {
+        if !s.transcribe_url.is_empty() {
+            notes.push("transcribe_url 无效已重置".into());
+        }
+        s.transcribe_url = def.transcribe_url;
+    }
+    s.transcribe_model = s.transcribe_model.trim().to_string();
+    if s.transcribe_model.is_empty() {
+        s.transcribe_model = def.transcribe_model;
+    }
+    s.voice_mode = s.voice_mode.trim().to_lowercase();
+    if s.voice_mode != "ptt" && s.voice_mode != "open_mic" {
+        notes.push("voice_mode 无效已重置".into());
+        s.voice_mode = def.voice_mode;
+    }
+    if s.sample_rate != 16000 && s.sample_rate != 48000 {
+        notes.push("sample_rate 无效已重置".into());
+        s.sample_rate = def.sample_rate;
+    }
+    if !s.budget_daily_usd.is_finite() || s.budget_daily_usd < 0.0 {
+        notes.push("budget_daily_usd 无效已重置".into());
+        s.budget_daily_usd = 0.0;
+    }
+    if !s.budget_total_usd.is_finite() || s.budget_total_usd < 0.0 {
+        notes.push("budget_total_usd 无效已重置".into());
+        s.budget_total_usd = 0.0;
+    }
+    s.budget_since = s.budget_since.trim().to_string();
+    if !s.budget_since.is_empty()
+        && chrono::NaiveDate::parse_from_str(&s.budget_since, "%Y-%m-%d").is_err()
+    {
+        notes.push("budget_since 无效已清空".into());
+        s.budget_since.clear();
+    }
+    if s.budget_refresh_s != 0 && !(30..=3600).contains(&s.budget_refresh_s) {
+        notes.push("budget_refresh_s 无效已重置".into());
+        s.budget_refresh_s = def.budget_refresh_s;
+    }
+    s.proxy = s.proxy.trim().to_string();
+    match crate::proxy::parse(&s.proxy) {
+        Ok(mode) => crate::proxy::set(mode),
+        Err(e) => {
+            notes.push(format!("proxy 无效已重置: {e}"));
+            s.proxy.clear();
+            if let Ok(mode) = crate::proxy::parse("") {
+                crate::proxy::set(mode);
+            }
         }
     }
 }
@@ -737,107 +817,154 @@ pub fn load_from_disk() -> AndroidSettings {
         mode: if crate::wincrypt::keystore_ready() {
             "android_keystore_per_preset".into()
         } else {
-            "keystore_not_initialized".into()
+            let err = crate::wincrypt::last_init_error().unwrap_or_default();
+            if err.is_empty() {
+                "keystore_not_initialized".into()
+            } else {
+                format!("keystore_error: {}", redact_text(&err))
+            }
         },
         migrated_from_a2: false,
         note: String::new(),
     };
+    let mut notes: Vec<String> = Vec::new();
 
-    if let Some(path) = settings_path()
-        && let Ok(txt) = std::fs::read_to_string(&path)
-        && let Ok(raw_val) = serde_json::from_str::<Value>(&txt)
-    {
-        if let Ok(parsed) = serde_json::from_value::<PersistedSettings>(raw_val.clone()) {
-            s.apply_persisted(parsed);
-        }
+    if let Some(path) = settings_path() {
+        match std::fs::read_to_string(&path) {
+            Ok(txt) => match serde_json::from_str::<Value>(&txt) {
+                Ok(raw_val) => {
+                    match serde_json::from_value::<PersistedSettings>(raw_val.clone()) {
+                        Ok(parsed) => s.apply_persisted(parsed),
+                        Err(e) => {
+                            let msg = format!("settings.json 字段解析失败（已保留默认值与加密密钥）: {e}");
+                            eprintln!("[SayHand] {}", redact_text(&msg));
+                            notes.push(msg);
+                        }
+                    }
 
-        // Load each isolated key slot from `<files_dir>/secrets/<slot>.dat`.
-        for slot in ALL_KEY_SLOTS {
-            match unseal_secret(slot) {
-                Ok(Some(val)) => {
-                    if let Some(target) = s.key_slot_mut(slot) {
+                    // Load each isolated key slot from `<files_dir>/secrets/<slot>.dat`.
+                    for slot in ALL_KEY_SLOTS {
+                        match unseal_secret(slot) {
+                            Ok(Some(val)) => {
+                                if let Some(target) = s.key_slot_mut(slot) {
+                                    *target = val;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                notes.push(format!("读取独立加密槽位 {slot} 失败: {e:#}"));
+                            }
+                        }
+                    }
+
+                    // Migrate any legacy A2 plaintext keys inside `settings.json` into per-preset Keystore slots.
+                    if has_legacy_key_fields(&raw_val) {
+                        let mut migrate_ok = true;
+                        let mut migrated_count = 0usize;
+                        let active_slot = active_provider_slot(&s);
+                        let voice_slot = active_voice_slot_for_url(&s.live_url).unwrap_or(KEY_VOICE_OPENAI);
+                        let mappings: [(&str, &str); 3] = [
+                            (KEY_PROVIDER, active_slot),
+                            (KEY_VOICE, voice_slot),
+                            (KEY_ADMIN, KEY_ADMIN),
+                        ];
+                        for (legacy_field, target_slot) in mappings {
+                            let legacy = raw_val
+                                .get(legacy_field)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !legacy.is_empty() && s.key_slot(target_slot).trim().is_empty() {
+                                if let Err(e) = seal_secret(target_slot, &legacy) {
+                                    migrate_ok = false;
+                                    st.mode = "migration_pending_keystore_error".into();
+                                    notes.push(redact_text(&format!(
+                                        "A2 明文迁移失败（原文件已保留未删除）: {e:#}"
+                                    )));
+                                } else {
+                                    if let Some(slot_ref) = s.key_slot_mut(target_slot) {
+                                        *slot_ref = legacy;
+                                    }
+                                    migrated_count += 1;
+                                }
+                            }
+                        }
+                        for slot in ALL_KEY_SLOTS {
+                            let legacy = raw_val
+                                .get(slot)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !legacy.is_empty() && s.key_slot(slot).trim().is_empty() {
+                                if let Err(e) = seal_secret(slot, &legacy) {
+                                    migrate_ok = false;
+                                    st.mode = "migration_pending_keystore_error".into();
+                                    notes.push(redact_text(&format!("明文槽位迁移失败: {e:#}")));
+                                } else {
+                                    if let Some(slot_ref) = s.key_slot_mut(slot) {
+                                        *slot_ref = legacy;
+                                    }
+                                    migrated_count += 1;
+                                }
+                            }
+                        }
+                        if migrate_ok {
+                            sanitize_loaded_settings(&mut s, &mut notes);
+                            if let Err(e) = write_persisted(&s.persisted()) {
+                                st.mode = "migration_pending_keystore_error".into();
+                                notes.push(redact_text(&format!("迁移后重写 settings.json 失败: {e:#}")));
+                            } else {
+                                st.mode = "android_keystore_per_preset".into();
+                                st.migrated_from_a2 = migrated_count > 0;
+                                notes.push(if migrated_count > 0 {
+                                    format!("已将 {migrated_count} 个明文 Key 迁移至独立 Keystore 槽位")
+                                } else {
+                                    "已清理 settings.json 中的旧版 Key 字段".into()
+                                });
+                            }
+                        }
+                    }
+
+                    // Migrate legacy A3 shared `provider_key.dat` / `voice_key.dat` into per-preset slots.
+                    migrate_legacy_slot_files(&mut s, &mut st);
+                }
+                Err(e) => {
+                    let msg = format!("settings.json JSON 解析失败（已保留加密密钥）: {e}");
+                    eprintln!("[SayHand] {}", redact_text(&msg));
+                    notes.push(msg);
+                    for slot in ALL_KEY_SLOTS {
+                        if let Ok(Some(val)) = unseal_secret(slot)
+                            && let Some(target) = s.key_slot_mut(slot)
+                        {
+                            *target = val;
+                        }
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for slot in ALL_KEY_SLOTS {
+                    if let Ok(Some(val)) = unseal_secret(slot)
+                        && let Some(target) = s.key_slot_mut(slot)
+                    {
                         *target = val;
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    st.note = redact_text(&format!("读取独立加密槽位 {slot} 失败: {e:#}"));
-                }
             }
-        }
-
-        // Migrate any legacy A2 plaintext keys inside `settings.json` into per-preset Keystore slots.
-        if has_legacy_key_fields(&raw_val) {
-            let mut migrate_ok = true;
-            let mut migrated_count = 0usize;
-            let active_slot = active_provider_slot(&s);
-            let voice_slot = active_voice_slot_for_url(&s.live_url).unwrap_or(KEY_VOICE_OPENAI);
-            let mappings: [(&str, &str); 3] = [
-                (KEY_PROVIDER, active_slot),
-                (KEY_VOICE, voice_slot),
-                (KEY_ADMIN, KEY_ADMIN),
-            ];
-            for (legacy_field, target_slot) in mappings {
-                let legacy = raw_val
-                    .get(legacy_field)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !legacy.is_empty() && s.key_slot(target_slot).trim().is_empty() {
-                    if let Err(e) = seal_secret(target_slot, &legacy) {
-                        migrate_ok = false;
-                        st.mode = "migration_pending_keystore_error".into();
-                        st.note = format!("A2 明文迁移失败（原文件已保留未删除）: {e:#}");
-                    } else {
-                        if let Some(slot_ref) = s.key_slot_mut(target_slot) {
-                            *slot_ref = legacy;
-                        }
-                        migrated_count += 1;
+            Err(e) => {
+                let msg = format!("读取 settings.json 失败（已保留加密密钥）: {e}");
+                eprintln!("[SayHand] {}", redact_text(&msg));
+                notes.push(msg);
+                for slot in ALL_KEY_SLOTS {
+                    if let Ok(Some(val)) = unseal_secret(slot)
+                        && let Some(target) = s.key_slot_mut(slot)
+                    {
+                        *target = val;
                     }
                 }
             }
-            for slot in ALL_KEY_SLOTS {
-                let legacy = raw_val
-                    .get(slot)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !legacy.is_empty() && s.key_slot(slot).trim().is_empty() {
-                    if let Err(e) = seal_secret(slot, &legacy) {
-                        migrate_ok = false;
-                        st.mode = "migration_pending_keystore_error".into();
-                        st.note = format!("明文槽位迁移失败: {e:#}");
-                    } else {
-                        if let Some(slot_ref) = s.key_slot_mut(slot) {
-                            *slot_ref = legacy;
-                        }
-                        migrated_count += 1;
-                    }
-                }
-            }
-            if migrate_ok {
-                if let Ok(validated) = normalize_and_validate(s.clone()) {
-                    s = validated;
-                }
-                if let Err(e) = write_persisted(&s.persisted()) {
-                    st.mode = "migration_pending_keystore_error".into();
-                    st.note = format!("迁移后重写 settings.json 失败: {e:#}");
-                } else {
-                    st.mode = "android_keystore_per_preset".into();
-                    st.migrated_from_a2 = migrated_count > 0;
-                    st.note = if migrated_count > 0 {
-                        format!("已将 {migrated_count} 个明文 Key 迁移至独立 Keystore 槽位")
-                    } else {
-                        "已清理 settings.json 中的旧版 Key 字段".into()
-                    };
-                }
-            }
         }
-
-        // Migrate legacy A3 shared `provider_key.dat` / `voice_key.dat` into per-preset slots.
-        migrate_legacy_slot_files(&mut s, &mut st);
     } else {
         for slot in ALL_KEY_SLOTS {
             if let Ok(Some(val)) = unseal_secret(slot)
@@ -848,20 +975,22 @@ pub fn load_from_disk() -> AndroidSettings {
         }
     }
 
-    let final_s = match normalize_and_validate(s) {
-        Ok(valid) => valid,
-        Err(e) => {
-            st.note = redact_text(&format!("已读取设置校验失败，已回退默认配置: {e:#}"));
-            AndroidSettings::default()
+    sanitize_loaded_settings(&mut s, &mut notes);
+    if !notes.is_empty() {
+        let joined = redact_text(&notes.join("；"));
+        if st.note.is_empty() {
+            st.note = joined;
+        } else {
+            st.note = redact_text(&format!("{}；{joined}", st.note));
         }
-    };
+    }
     if let Ok(mut g) = cache().lock() {
-        *g = final_s.clone();
+        *g = s.clone();
     }
     if let Ok(mut g) = storage_state().lock() {
         *g = st;
     }
-    final_s
+    s
 }
 
 pub fn current() -> AndroidSettings {
@@ -962,7 +1091,10 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     }
     if is_minicpm_omni_model(&next.live_model) {
         next.minicpm_omni_enabled = true;
-    } else if next.live_model.eq_ignore_ascii_case(MINICPM_MODEL) && obj.get("minicpm_omni_enabled").is_none() && obj.get("live_model").is_some() {
+    } else if next.live_model.eq_ignore_ascii_case(MINICPM_MODEL)
+        && obj.get("live_model").is_some()
+        && obj.get("minicpm_omni_enabled").and_then(Value::as_bool) != Some(true)
+    {
         next.minicpm_omni_enabled = false;
     }
 
@@ -1055,7 +1187,7 @@ pub fn clear_key(name: &str) -> Result<AndroidSettings> {
     let target_slot = match name {
         KEY_PROVIDER => active_provider_slot(&s),
         KEY_VOICE => active_voice_slot_for_url(active_voice_target_url(&s))
-            .unwrap_or(KEY_VOICE_OPENAI),
+            .context("当前语音地址没有匹配的独立 Key 槽位，未删除任何密钥")?,
         other if ALL_KEY_SLOTS.contains(&other) => {
             ALL_KEY_SLOTS.iter().copied().find(|k| *k == other).unwrap()
         }

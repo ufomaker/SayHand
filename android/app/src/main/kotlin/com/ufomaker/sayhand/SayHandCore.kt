@@ -157,6 +157,21 @@ object SayHandCore {
         hintX: Int,
         hintY: Int,
     ): String
+    external fun nativeGetUploadDimensions(screenW: Int, screenH: Int, isHybrid: Boolean): Long
+
+    fun getUploadDimensions(screenW: Int, screenH: Int, isHybrid: Boolean): Pair<Int, Int> {
+        if (!isLoaded || screenW <= 0 || screenH <= 0) {
+            return screenW.coerceAtLeast(1) to screenH.coerceAtLeast(1)
+        }
+        return runCatching {
+            val packed = nativeGetUploadDimensions(screenW, screenH, isHybrid)
+            val w = (packed ushr 32).toInt().coerceAtLeast(1)
+            val h = (packed and 0xffff_ffffL).toInt().coerceAtLeast(1)
+            w to h
+        }.getOrElse {
+            screenW.coerceAtLeast(1) to screenH.coerceAtLeast(1)
+        }
+    }
 
     fun getScreenMetrics(context: Context): Triple<Int, Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -208,12 +223,14 @@ object SayHandCore {
 
     private const val TAG = "SayHandCore"
     private const val PREFS_BOOTSTRAP = "sayhand_bootstrap"
-    private const val KEY_DEFAULTS_SEEDED_V1 = "preset_defaults_v1_seeded"
-    private const val KEY_MINICPM_SEEDED_V1 = "preset_defaults_minicpm_v1_seeded"
+    private const val KEY_SEED_XIAOMA_URL_V1 = "seeded_xiaoma_url_v1"
+    private const val KEY_SEED_XIAOMA_KEY_V1 = "seeded_xiaoma_key_v1"
+    private const val KEY_SEED_OFFICIAL_OPENAI_KEY_V1 = "seeded_official_openai_key_v1"
+    private const val KEY_SEED_MINICPM_KEY_V1 = "seeded_minicpm_key_v1"
     private val initLock = Any()
 
     /**
-     * Initializes the Rust core and, on first launch only, seeds any debug-injected
+     * Initializes the Rust core and, on first launch only (per slot), seeds any build-injected
      * preset URL/keys into isolated Android Keystore slots without overwriting user values.
      */
     fun ensureInitializedAndSeeded(context: Context) {
@@ -235,11 +252,11 @@ object SayHandCore {
         }
 
         val prefs = context.getSharedPreferences(PREFS_BOOTSTRAP, Context.MODE_PRIVATE)
-        val v1Done = prefs.getBoolean(KEY_DEFAULTS_SEEDED_V1, false)
-        val miniCpmDone = prefs.getBoolean(KEY_MINICPM_SEEDED_V1, false)
-        val needV1 = !v1Done
-        val needMiniCpm = defaultMiniCpmKey.isNotEmpty() && !miniCpmDone
-        if (!needV1 && !needMiniCpm) {
+        val needXiaomaUrl = defaultXiaomaUrl.isNotEmpty() && !prefs.getBoolean(KEY_SEED_XIAOMA_URL_V1, false)
+        val needXiaomaKey = defaultXiaomaKey.isNotEmpty() && !prefs.getBoolean(KEY_SEED_XIAOMA_KEY_V1, false)
+        val needOfficialKey = defaultOfficialKey.isNotEmpty() && !prefs.getBoolean(KEY_SEED_OFFICIAL_OPENAI_KEY_V1, false)
+        val needMiniCpmKey = defaultMiniCpmKey.isNotEmpty() && !prefs.getBoolean(KEY_SEED_MINICPM_KEY_V1, false)
+        if (!needXiaomaUrl && !needXiaomaKey && !needOfficialKey && !needMiniCpmKey) {
             return
         }
 
@@ -254,33 +271,33 @@ object SayHandCore {
             val curXiaomaUrl = current.optString("xiaoma_url", "").trim()
 
             val patch = JSONObject()
-            if (needV1) {
-                if (defaultXiaomaUrl.isNotEmpty()) {
-                    if (curXiaomaUrl.isEmpty()) {
-                        patch.put("xiaoma_url", defaultXiaomaUrl)
-                    }
-                    if (curProviderUrl.isEmpty()) {
-                        patch.put("provider_url", defaultXiaomaUrl)
-                        if (curProviderModel.isEmpty() || curProviderModel == "gpt-6.1-terra") {
-                            patch.put("provider_model", "codex/gpt-6.1-terra")
-                        }
-                    }
+            if (needXiaomaUrl) {
+                if (curXiaomaUrl.isEmpty()) {
+                    patch.put("xiaoma_url", defaultXiaomaUrl)
                 }
-                if (defaultXiaomaKey.isNotEmpty() && !hasXiaoma) {
-                    patch.put("xiaoma_key", defaultXiaomaKey)
-                }
-                if (defaultOfficialKey.isNotEmpty() && !hasOfficial) {
-                    patch.put("official_openai_key", defaultOfficialKey)
+                if (curProviderUrl.isEmpty()) {
+                    patch.put("provider_url", defaultXiaomaUrl)
+                    if (curProviderModel.isEmpty() || curProviderModel == "gpt-6.1-terra") {
+                        patch.put("provider_model", "codex/gpt-6.1-terra")
+                    }
                 }
             }
-            if (needMiniCpm && !hasMiniCpm) {
+            if (needXiaomaKey && !hasXiaoma) {
+                patch.put("xiaoma_key", defaultXiaomaKey)
+            }
+            if (needOfficialKey && !hasOfficial) {
+                patch.put("official_openai_key", defaultOfficialKey)
+            }
+            if (needMiniCpmKey && !hasMiniCpm) {
                 patch.put("minicpm_key", defaultMiniCpmKey)
             }
 
             if (patch.length() == 0) {
                 val ed = prefs.edit()
-                if (needV1) ed.putBoolean(KEY_DEFAULTS_SEEDED_V1, true)
-                if (needMiniCpm) ed.putBoolean(KEY_MINICPM_SEEDED_V1, true)
+                if (needXiaomaUrl) ed.putBoolean(KEY_SEED_XIAOMA_URL_V1, true)
+                if (needXiaomaKey) ed.putBoolean(KEY_SEED_XIAOMA_KEY_V1, true)
+                if (needOfficialKey) ed.putBoolean(KEY_SEED_OFFICIAL_OPENAI_KEY_V1, true)
+                if (needMiniCpmKey) ed.putBoolean(KEY_SEED_MINICPM_KEY_V1, true)
                 ed.apply()
                 return
             }
@@ -296,14 +313,19 @@ object SayHandCore {
             val xiaomaObj = updatedKeys?.optJSONObject("xiaoma_key")
             val officialObj = updatedKeys?.optJSONObject("official_openai_key")
             val miniCpmObj = updatedKeys?.optJSONObject("minicpm_key")
-            val xiaomaOk = !needV1 || defaultXiaomaKey.isEmpty() || xiaomaObj?.optBoolean("has", false) == true
-            val officialOk = !needV1 || defaultOfficialKey.isEmpty() || officialObj?.optBoolean("has", false) == true
-            val miniCpmOk = !needMiniCpm || miniCpmObj?.optBoolean("has", false) == true
+            val urlOk = !needXiaomaUrl ||
+                updated.optString("xiaoma_url", "").isNotEmpty() ||
+                updated.optString("provider_url", "").isNotEmpty()
+            val xiaomaOk = !needXiaomaKey || xiaomaObj?.optBoolean("has", false) == true
+            val officialOk = !needOfficialKey || officialObj?.optBoolean("has", false) == true
+            val miniCpmOk = !needMiniCpmKey || miniCpmObj?.optBoolean("has", false) == true
             val ed = prefs.edit()
-            if (needV1 && xiaomaOk && officialOk) ed.putBoolean(KEY_DEFAULTS_SEEDED_V1, true)
-            if (needMiniCpm && miniCpmOk) ed.putBoolean(KEY_MINICPM_SEEDED_V1, true)
+            if (needXiaomaUrl && urlOk) ed.putBoolean(KEY_SEED_XIAOMA_URL_V1, true)
+            if (needXiaomaKey && xiaomaOk) ed.putBoolean(KEY_SEED_XIAOMA_KEY_V1, true)
+            if (needOfficialKey && officialOk) ed.putBoolean(KEY_SEED_OFFICIAL_OPENAI_KEY_V1, true)
+            if (needMiniCpmKey && miniCpmOk) ed.putBoolean(KEY_SEED_MINICPM_KEY_V1, true)
             ed.apply()
-            if (xiaomaOk && officialOk && miniCpmOk) {
+            if (urlOk && xiaomaOk && officialOk && miniCpmOk) {
                 Log.i(
                     TAG,
                     "preset defaults seeded: provider_url=${updated.optString("provider_url")} " +
@@ -313,7 +335,7 @@ object SayHandCore {
                         "plaintext_on_disk=${updated.optBoolean("plaintext_keys_on_disk", false)}",
                 )
             } else {
-                Log.w(TAG, "preset defaults seed incomplete: xiaomaOk=$xiaomaOk officialOk=$officialOk minicpmOk=$miniCpmOk")
+                Log.w(TAG, "preset defaults seed incomplete: urlOk=$urlOk xiaomaOk=$xiaomaOk officialOk=$officialOk minicpmOk=$miniCpmOk")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "preset defaults seed error: ${t.javaClass.simpleName}: ${t.message}")

@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -117,6 +118,10 @@ class FloatingBallService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = (screenW - dp(BALL_SIZE_DP) - dp(EDGE_MARGIN_DP)).coerceAtLeast(0)
             y = (screenH / 3).coerceAtLeast(dp(140))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
 
         rootView = FrameLayout(this)
@@ -159,6 +164,32 @@ class FloatingBallService : Service() {
             isRunning = false
             onStateChanged?.invoke()
             stopSelf()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!isRunning || !::params.isInitialized) return
+        val (screenW, screenH, _) = SayHandCore.getScreenMetrics(this)
+        val margin = dp(EDGE_MARGIN_DP)
+        val viewW = if (::rootView.isInitialized && rootView.width > 0) rootView.width else dp(BALL_SIZE_DP)
+        val viewH = if (::rootView.isInitialized && rootView.height > 0) rootView.height else dp(BALL_SIZE_DP)
+        params.x = if (expanded) {
+            params.x.coerceIn(0, (screenW - viewW).coerceAtLeast(0))
+        } else if (snappedRight) {
+            (screenW - viewW - margin).coerceAtLeast(0)
+        } else {
+            margin
+        }
+        params.y = params.y.coerceIn(dp(28), (screenH - viewH - dp(24)).coerceAtLeast(dp(28)))
+        if (::rootView.isInitialized && rootView.isAttachedToWindow) {
+            try {
+                windowManager.updateViewLayout(rootView, params)
+            } catch (_: Throwable) {
+            }
+        }
+        if (::subtitleOverlay.isInitialized) {
+            subtitleOverlay.onScreenSizeChanged()
         }
     }
 

@@ -66,7 +66,7 @@ class PermissionGuideActivity : Activity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left + dp(18), bars.top + dp(16), bars.right + dp(18), bars.bottom + dp(24))
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
 
