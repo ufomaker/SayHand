@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
     private lateinit var modelChip: TextView
+    private lateinit var captureHintText: TextView
     private lateinit var permBanner: LinearLayout
     private lateinit var permBannerText: TextView
     private lateinit var permBannerBtn: TextView
@@ -246,7 +247,20 @@ class MainActivity : Activity() {
         )
         root.addView(statusRow)
 
-        root.addView(spacer(12))
+        captureHintText = TextView(this).apply {
+            text = "仅无障碍可用 · 开启「录屏」可解锁零限流多帧极速"
+            setTextColor(COLOR_TEXT_DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(4), dp(7), dp(4), 0)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, PermissionGuideActivity::class.java))
+            }
+        }
+        root.addView(captureHintText)
+
+        root.addView(spacer(10))
 
         // 3. Single Compact One-Tap Permission Banner (hidden when all 5 core permissions are ready)
         permBanner = LinearLayout(this).apply {
@@ -738,6 +752,14 @@ class MainActivity : Activity() {
         }
 
         modelChip.text = ModelPresets.summaryFromSettings(settingsObj)
+
+        if (ScreenCaptureService.isCapturing) {
+            captureHintText.text = "多帧录屏已开启 · Windows 级零限流极速"
+            captureHintText.setTextColor(COLOR_ACCENT)
+        } else {
+            captureHintText.text = "仅无障碍可用 · 开启「录屏」解锁零限流多帧极速 ›"
+            captureHintText.setTextColor(COLOR_TEXT_DIM)
+        }
 
         val state = vs?.optString("state", "idle") ?: "idle"
         lastVoiceState = state

@@ -527,6 +527,48 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeResetAgentSes
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeMarkActionStart<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        agent_loop::mark_action_start();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeWaitScreenSettle<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    first_ms: jlong,
+    quiet_ms: jlong,
+    max_ms: jlong,
+) -> jboolean {
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        Ok(agent_loop::wait_screen_settle(
+            first_ms.max(0) as u64,
+            quiet_ms.max(0) as u64,
+            max_ms.max(0) as u64,
+        ))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeWarmModelLine<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        agent_loop::warm_ws_line();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSnapshotPreActionFrame<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

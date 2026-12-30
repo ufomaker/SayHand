@@ -73,12 +73,17 @@ class FloatingBallService : Service() {
     private var snappedRight = false
     private var lastVoiceState = "idle"
 
+    private fun pollIntervalMs(): Long = when {
+        VoiceForegroundService.isRunning || pttActiveByBall || lastVoiceState == "transcribing" -> 50L
+        else -> 250L
+    }
+
     private val agentListener: () -> Unit = {
         if (isRunning) {
             updateStatusText()
             handler.removeCallbacks(refreshTick)
             if (expanded || VoiceForegroundService.isRunning || pttActiveByBall || AgentRunner.isRunning || lastVoiceState == "transcribing") {
-                handler.postDelayed(refreshTick, 180L)
+                handler.postDelayed(refreshTick, pollIntervalMs())
             }
         }
     }
@@ -88,7 +93,7 @@ class FloatingBallService : Service() {
             if (!isRunning) return
             updateStatusText()
             if (expanded || VoiceForegroundService.isRunning || pttActiveByBall || AgentRunner.isRunning || lastVoiceState == "transcribing") {
-                handler.postDelayed(this, 180L)
+                handler.postDelayed(this, pollIntervalMs())
             }
         }
     }
@@ -553,7 +558,7 @@ class FloatingBallService : Service() {
                     showPttFeedback(true)
                     Log.i(TAG, "ball long-press PTT started token=$token")
                     handler.removeCallbacks(refreshTick)
-                    handler.postDelayed(refreshTick, 120L)
+                    handler.postDelayed(refreshTick, 50L)
                 } else {
                     pttActiveByBall = false
                     pttToken = 0L
@@ -583,7 +588,7 @@ class FloatingBallService : Service() {
                 AgentRunner.watchPendingTranscript(applicationContext)
                 updateStatusText()
                 handler.removeCallbacks(refreshTick)
-                handler.postDelayed(refreshTick, 180L)
+                handler.postDelayed(refreshTick, 50L)
             } else if (dragging && !expanded) {
                 snapToNearestEdge()
             } else if (!dragging && !longPressTriggered && toggleOnTap && allowTap) {

@@ -87,6 +87,9 @@ object SayHandCore {
         prevUnmoved: Boolean,
     ): String
     external fun nativeResetAgentSession()
+    external fun nativeMarkActionStart()
+    external fun nativeWaitScreenSettle(firstMs: Long, quietMs: Long, maxMs: Long): Boolean
+    external fun nativeWarmModelLine()
     external fun nativeSnapshotPreActionFrame(tapX: Int, tapY: Int): Boolean
     external fun nativeCheckScreenChanged(tapX: Int, tapY: Int, radiusPx: Int): String
     external fun nativeCancelAgentStep()

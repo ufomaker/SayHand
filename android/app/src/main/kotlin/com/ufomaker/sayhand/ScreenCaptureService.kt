@@ -472,7 +472,7 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "sayhand_screen_capture"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_CAPTURE_EDGE = 1280
-        private const val MIN_FRAME_INTERVAL_MS = 200L // ~5 fps max
+        private const val MIN_FRAME_INTERVAL_MS = 80L // ~12.5 fps max when screen changes; zero extra CPU when static
         private const val STATIC_KEEPALIVE_MS = 1_000L // Joyride FrameKeepalive interval
 
         @Volatile

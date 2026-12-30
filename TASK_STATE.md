@@ -1,6 +1,21 @@
 # TASK_STATE
 
-## 当前状态（macOS `0.2.5` + Android `android-port` `v1.0.19` / `versionCode=26`）
+## 当前状态（macOS `0.2.6` + Android `android-port` `v1.0.20` / `versionCode=27`）
+- **已完成双端延迟对齐与多帧优化保留**：
+  - **macOS `0.2.6`**：修复真实日志暴露的 `stream_id` WS 400 循环（自动单通道降级并同 `hold` 重试一次）、为 `Auth::Key`/网关通道补齐 `service_tier` 400 自动降级（`Provider::plain_tier`）、移植上游 `b2937e4 Act sooner`（`Settle::after_a_step`、`Config::looks_early`、`Executor::short`、说话前缀提前起手）、`MacInput::move_to` 收紧至 12ms 且循环内直接接受 `<= 2px`。已安装 `~/Applications/SayHand.app`（`0.2.6`, ad-hoc），宿主机单测 **515 passed / 0 failed**（+ 4 个新增单测全绿）。
+  - **Android `1.0.20 (vc27)`**：保留 100% 双帧对比/静默检测优化的前提下消除 1fps `takeScreenshot()` 自限流（优先走 `ScreenCaptureService` MediaProjection `80ms`/12.5fps 连续内存帧 + 原生 `FrameStore::settle`；纯无障碍模式复用 `F_after`、`1020ms` 精准冷却、监听窗口变化事件静默窗，并限制 UI 树节点数 `64`/字符 `1000`）；补齐 `service_tier: "fast"` 自动降级及 `stream_id` 单通道兜底；默认上传分辨率对齐上游 `600`（Hybrid/放大精修保留 `1080`）；新增 `act(steps:[...])` 多步批处理（最多 5 步，逐子步安全校验）；收紧 `WS_CONNECT_WAIT` 至 `600ms` 并收紧 `step_needs_think`；启动任务/语音时预热 WS 连接；修复 `voice.rs` 空 `Prompts` 并收紧 `LIVE_DISPATCH_PAUSE` 至 `350ms`、悬浮球轮询至 `50ms`；新增全链路分阶段耗时日志与 `MainActivity` 录屏加速提示。
+- **交付产物（`dist/` 与 `~/Downloads/`）**：
+  - macOS：`SayHand-0.2.6-macos-arm64.zip`（`d2c2c9f3c2594722de4d022a096fc2df75b06b5d547c83db1ff6c13a2e5dca76`）、`SayHand-0.2.6-macos-arm64.dmg`（`d99a2f631c3c379590a934798863cbf935f3d933dfcaf762ceade249ea1df3c7`），已安装 `~/Applications/SayHand.app`（`0.2.6`, ad-hoc）。
+  - Android Release：`SayHand-1.0.20-android-arm64-release.apk`（`c88204f5e9dc2168935fad5f875814019904cf09acc05035cf659c99ebd40e55`，`versionCode=27`，V3.0 指纹 `15d0f4d8f1719cb11bfcd2662536ff7ca3fd20aff437d2ed45559beab3d34005`）。
+  - Android Debug：`SayHand-1.0.20-android-arm64-debug.apk`（`716a3fd41d59e46756468337d880204db95b8728e2392d832f87febf950b1339`，`versionCode=27`，V2 指纹 `65974887200ebb972a00b5e14f3348dc837c68d2e36ebc8cbdf0d67f0c87b9c4`）。
+- **待真机验证 / 后续小项**：
+  1. 无连接 Android 真机（`adb devices` 为空），待用户覆盖安装 `1.0.20` 后查看 logcat 全链路耗时行（`shot / tree / encode / ws / model / exec / settle`）。
+  2. `scripts/build-android.sh` 仍使用旧输出文件名 `SayHand-1.0.19-android-arm64-review-fixes-*.apk`，本次已另存 `1.0.20` 正式文件名；后续可改为动态读取 `versionName`。
+  3. `PermissionGuideActivity.kt` 仍保留旧录屏说明文案，可在下轮统一对齐 `MainActivity.kt`。
+
+---
+
+## 历史状态（macOS `0.2.5` + Android `android-port` `v1.0.19` / `versionCode=26`）
 - **已完成全量 Code Review 发现的所有 P0/P1/P2 修复、主机全量单测（513 passed / 0 failed）、macOS `0.2.5` 打包与安装（`~/Applications/SayHand.app`）、`assets/settings.html` `440×672` 实测截图复核、旧配置自动迁移实测（`CHECK_EXIT=0`）以及 Android `1.0.19 (vc26)` Release/Debug 双包构建与签名校验。**
 - **报告路径**：`~/Downloads/sayhand-review-fixes-report.md`
 - **交付产物（`dist/`）**：

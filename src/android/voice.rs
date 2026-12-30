@@ -28,7 +28,7 @@ const MAX_PTT_SAMPLES: usize = RATE as usize * 180;
 /// Hard wall-clock deadline for one transcription job so the UI can never hang in "transcribing".
 pub const TRANSCRIBE_HARD_TIMEOUT: Duration = Duration::from_secs(28);
 /// Pause after the last actionable Live transcript delta before finalizing and dispatching the command.
-pub const LIVE_DISPATCH_PAUSE: Duration = Duration::from_millis(750);
+pub const LIVE_DISPATCH_PAUSE: Duration = Duration::from_millis(350);
 /// Drop stale unactionable Live transcript buffers after this much silence.
 const LIVE_BUFFER_STALE: Duration = Duration::from_millis(2500);
 /// Live decision thresholds aligned with desktop defaults (`config.rs`: gate=0.6, act_gate=0.3).
@@ -1012,7 +1012,7 @@ fn spawn_open_mic_listener(
             log,
             screen: None,
             http,
-            prompts: Arc::default(),
+            prompts: Arc::new(Prompts::of(Api::OpenAi)),
             line_url: String::new(),
         };
         listener
@@ -1733,5 +1733,13 @@ mod tests {
         }
         assert_eq!(committed.len(), 1, "expected exactly 1 finalized utterance");
         assert!(transcriber::speaks(&committed[0]));
+    }
+
+    #[test]
+    fn voice_prompts_use_upstream_openai_templates() {
+        let prompts = Prompts::of(Api::OpenAi);
+        assert!(!prompts.live(false).trim().is_empty(), "listen prompt must be non-empty");
+        assert!(!prompts.live(true).trim().is_empty(), "watch prompt must be non-empty");
+        assert_eq!(LIVE_DISPATCH_PAUSE, Duration::from_millis(350));
     }
 }

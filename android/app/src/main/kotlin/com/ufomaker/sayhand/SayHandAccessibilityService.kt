@@ -38,6 +38,8 @@ class SayHandAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var activeImePackage: String = ""
     @Volatile private var activeImeWindowId: Int = -1
+    @Volatile var lastTakeScreenshotElapsedMs: Long = 0L
+    @Volatile var lastWindowChangeElapsedMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -47,11 +49,17 @@ class SayHandAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (activeGestureCount.get() == 0 && now - lastInjectEndMs > SELF_TOUCH_GRACE_MS) {
-                lastUserTouchMs = now
-                onUserTakeover?.invoke(now)
+        val now = android.os.SystemClock.elapsedRealtime()
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                lastWindowChangeElapsedMs = now
+            }
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
+                if (activeGestureCount.get() == 0 && now - lastInjectEndMs > SELF_TOUCH_GRACE_MS) {
+                    lastUserTouchMs = now
+                    onUserTakeover?.invoke(now)
+                }
             }
         }
     }
@@ -276,7 +284,7 @@ class SayHandAccessibilityService : AccessibilityService() {
      * Capture the current default display via `AccessibilityService.takeScreenshot` (API 30+)
      * and push it into Rust `FrameStore`. No MediaProjection permission dialog is required.
      */
-    fun captureScreenshotToCore(retriesLeft: Int = 2, onResult: (Boolean, String) -> Unit) {
+    fun captureScreenshotToCore(retriesLeft: Int = 1, onResult: (Boolean, String) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onResult(false, "系统版本低于 Android 11，请先开启「屏幕采集 (MediaProjection)」")
             return
@@ -285,12 +293,25 @@ class SayHandAccessibilityService : AccessibilityService() {
             onResult(false, "Rust 核心未加载")
             return
         }
+        val elapsed = android.os.SystemClock.elapsedRealtime() - lastTakeScreenshotElapsedMs
+        if (lastTakeScreenshotElapsedMs > 0L && elapsed < TAKE_SCREENSHOT_COOLDOWN_MS) {
+            mainHandler.postDelayed({
+                takeScreenshotNow(retriesLeft = retriesLeft, onResult = onResult)
+            }, TAKE_SCREENSHOT_COOLDOWN_MS - elapsed)
+            return
+        }
+        takeScreenshotNow(retriesLeft = retriesLeft, onResult = onResult)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun takeScreenshotNow(retriesLeft: Int, onResult: (Boolean, String) -> Unit) {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
+                        lastTakeScreenshotElapsedMs = android.os.SystemClock.elapsedRealtime()
                         var hwBitmap: Bitmap? = null
                         var softBitmap: Bitmap? = null
                         var scaledBitmap: Bitmap? = null
@@ -363,11 +384,11 @@ class SayHandAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
+                        lastTakeScreenshotElapsedMs = android.os.SystemClock.elapsedRealtime()
                         if (retriesLeft > 0 && errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                            val delayMs = if (retriesLeft >= 2) 520L else 760L
                             mainHandler.postDelayed({
-                                captureScreenshotToCore(retriesLeft = retriesLeft - 1, onResult = onResult)
-                            }, delayMs)
+                                takeScreenshotNow(retriesLeft = retriesLeft - 1, onResult = onResult)
+                            }, TAKE_SCREENSHOT_RETRY_DELAY_MS)
                             return
                         }
                         val label = when (errorCode) {
@@ -385,6 +406,7 @@ class SayHandAccessibilityService : AccessibilityService() {
                 },
             )
         } catch (t: Throwable) {
+            lastTakeScreenshotElapsedMs = android.os.SystemClock.elapsedRealtime()
             val msg = "调用 takeScreenshot 异常：${t.javaClass.simpleName}: ${t.message}"
             setError(msg)
             onResult(false, msg)
@@ -542,7 +564,7 @@ class SayHandAccessibilityService : AccessibilityService() {
         screenW: Int,
         screenH: Int,
         maxItems: Int = 36,
-        maxChars: Int = 1600,
+        maxChars: Int = 1000,
     ): String {
         val roots = collectExternalRoots()
         if (roots.isEmpty()) return ""
@@ -557,11 +579,13 @@ class SayHandAccessibilityService : AccessibilityService() {
         val rect = Rect()
         val seen = HashSet<String>()
         var count = 0
+        var visitedNodes = 0
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         for (r in roots) queue.add(r)
 
-        while (queue.isNotEmpty() && count < maxItems && out.length < maxChars) {
+        while (queue.isNotEmpty() && visitedNodes < MAX_UI_TREE_NODES && count < maxItems && out.length < maxChars) {
             val node = queue.removeFirst()
+            visitedNodes++
             if (node.isVisibleToUser) {
                 node.getBoundsInScreen(rect)
                 val w = rect.width()
@@ -653,6 +677,9 @@ class SayHandAccessibilityService : AccessibilityService() {
         private const val MIN_LONG_PRESS_MS = 400L
         private const val DEFAULT_LONG_PRESS_MS = 600L
         private const val MAX_GESTURE_MS = 5000L
+        private const val TAKE_SCREENSHOT_COOLDOWN_MS = 1020L
+        private const val TAKE_SCREENSHOT_RETRY_DELAY_MS = 450L
+        private const val MAX_UI_TREE_NODES = 64
 
         @Volatile
         var instance: SayHandAccessibilityService? = null

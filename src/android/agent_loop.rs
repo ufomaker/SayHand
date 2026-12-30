@@ -44,7 +44,8 @@ const PRECISE_HAIR_PX: i32 = 4;
 /// Upstream `9abd531` / `dab3b09`: reject pressing where an enlarged look did not find the target.
 const SAME_PLACE: i32 = 12;
 const NOT_THERE_MOST: usize = 2;
-const MAX_UPLOAD_HEIGHT: u32 = 960;
+const MAX_UPLOAD_HEIGHT: u32 = 600;
+const HYBRID_UPLOAD_HEIGHT: u32 = 1080;
 const JPEG_QUALITY: u8 = 72;
 /// Aligned with upstream SayHand default `[screen].jpeg_quality` (85) for hybrid GPT escalation.
 pub const UPSTREAM_HD_JPEG_QUALITY: u8 = crate::minicpm_duplex::UPSTREAM_DEFAULT_JPEG_QUALITY;
@@ -52,8 +53,9 @@ pub const UPSTREAM_HD_JPEG_QUALITY: u8 = crate::minicpm_duplex::UPSTREAM_DEFAULT
 const CLEARING_SHARE: f64 = 0.85;
 const KEEP_TOKENS_OPENAI: u64 = 32_000;
 const KEEP_TOKENS_DEEPSEEK: u64 = 48_000;
-const WS_CONNECT_WAIT: Duration = Duration::from_millis(1200);
-const MAX_UI_TREE_CHARS: usize = 1800;
+const WS_CONNECT_WAIT: Duration = Duration::from_millis(600);
+const MAX_UI_TREE_CHARS: usize = 1000;
+const MAX_ACT_STEPS: usize = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -175,16 +177,24 @@ pub struct StepResponse {
     pub cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<AndroidDecision>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<AndroidDecision>,
+    pub steps_count: usize,
     pub model: String,
     pub api: String,
     /// Actual transport used: "ws_multilane" | "ws_one_lane" | "http_responses" | "http_chat"
     pub transport: String,
+    pub tier: String,
     pub ms: u64,
+    pub encode_ms: u64,
+    pub ws_wait_ms: u64,
+    pub model_ms: u64,
     pub sent_w: u32,
     pub sent_h: u32,
     pub native_w: u32,
     pub native_h: u32,
     pub image_kb: usize,
+    pub kb: usize,
     pub hedged_twice: bool,
     pub needs_confirm: bool,
     pub refined_miss: bool,
@@ -207,15 +217,22 @@ impl StepResponse {
             ok: false,
             cancelled,
             decision: None,
+            steps: Vec::new(),
+            steps_count: 0,
             model: String::new(),
             api: String::new(),
             transport: String::new(),
+            tier: String::new(),
             ms: 0,
+            encode_ms: 0,
+            ws_wait_ms: 0,
+            model_ms: 0,
             sent_w: 0,
             sent_h: 0,
             native_w: 0,
             native_h: 0,
             image_kb: 0,
+            kb: 0,
             hedged_twice: false,
             needs_confirm: false,
             refined_miss: false,
@@ -249,6 +266,8 @@ struct SessionState {
     config_sig: String,
     line: Option<Line>,
     ws_single_lane: bool,
+    /// When true, omit `"service_tier": "fast"` for the current `config_sig`.
+    plain_tier: bool,
     last_conn: Option<u64>,
     last_response_id: Option<String>,
     last_call_id: Option<String>,
@@ -259,6 +278,8 @@ struct SessionState {
     pending_closer: Option<[i32; 4]>,
     /// Last tap coordinate in native screen coordinates for `pressed` red-ring zoom.
     last_tap_native: Option<(i32, i32)>,
+    /// Timestamp when the last mutating action began (for `FrameStore::settle`).
+    last_action_start: Option<Instant>,
     /// Frame captured right before the last gesture for static-screen / target-region diffing.
     pre_action_frame: Option<Arc<Frame>>,
     /// Dedicated diff detector instance (independent from live capture store).
@@ -273,6 +294,7 @@ impl Default for SessionState {
             config_sig: String::new(),
             line: None,
             ws_single_lane: false,
+            plain_tier: false,
             last_conn: None,
             last_response_id: None,
             last_call_id: None,
@@ -281,6 +303,7 @@ impl Default for SessionState {
             cleared_warned: false,
             pending_closer: None,
             last_tap_native: None,
+            last_action_start: None,
             pre_action_frame: None,
             diff_store: FrameStore::default(),
             not_there: Vec::new(),
@@ -307,6 +330,7 @@ impl SessionState {
         self.reset_conversation();
         self.pending_closer = None;
         self.last_tap_native = None;
+        self.last_action_start = None;
         self.pre_action_frame = None;
         self.not_there.clear();
     }
@@ -366,16 +390,49 @@ pub fn should_ask_off_lane(single_lane: bool, think: bool) -> bool {
     single_lane && think
 }
 
-/// Lightweight check for whether a task/step benefits from deeper thinking effort.
-fn step_needs_think(task: &str, step: u32, prev_unmoved: bool, meanwhile_note: &str) -> bool {
-    if step == 1 && task.chars().count() >= 28 {
+fn is_deepseek(base_url: &str, model: &str) -> bool {
+    let u = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    u.contains("deepseek") || m.contains("deepseek")
+}
+
+pub fn is_service_tier_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("service_tier")
+}
+
+pub fn is_stream_id_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("stream_id")
+}
+
+fn has_complex_plan_keywords(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "如果", "并且", "对比", "比较", "分别", "先", "再", "然后", "筛选", "挑选", "综合",
+        "if ", "then ", "compare", "contrast",
+    ];
+    KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+fn is_repeated_stuck(history_json: &str) -> bool {
+    history_json.contains("未变化×")
+}
+
+/// Tight think gate: keep normal steps fast (`effort: "none"`); escalate to `effort: "low"`
+/// only for voice corrections, repeated stuckness, or long complex Step 1 planning tasks.
+pub fn step_needs_think(
+    task: &str,
+    step: u32,
+    _prev_unmoved: bool,
+    repeated_stuck: bool,
+    meanwhile_note: &str,
+) -> bool {
+    if !meanwhile_note.trim().is_empty() {
         return true;
     }
-    if prev_unmoved {
+    if repeated_stuck {
         return true;
     }
-    let m = meanwhile_note.to_lowercase();
-    m.contains("不对") || m.contains("换个") || m.contains("重试") || m.contains("instead")
+    step == 1 && task.chars().count() >= 56 && has_complex_plan_keywords(task)
 }
 
 /// Exact upload dimensions matching `Frame::size_in(max_edge)` so Kotlin's `dumpCompactUiTree`
@@ -394,7 +451,7 @@ pub fn compute_upload_dimensions(frame_w: u32, frame_h: u32, max_edge: u32) -> (
 
 pub fn upload_max_height(is_hybrid: bool) -> u32 {
     if is_hybrid {
-        crate::frame::FULL
+        HYBRID_UPLOAD_HEIGHT
     } else {
         MAX_UPLOAD_HEIGHT
     }
@@ -486,6 +543,60 @@ pub fn reset_agent_session() {
     if let Ok(mut s) = session_slot().lock() {
         s.reset_task();
     }
+}
+
+/// Records the start time of an upcoming action and snapshots the current frame for diffing.
+pub fn mark_action_start() {
+    let now = Instant::now();
+    let frame = crate::capture::frame_store().latest();
+    if let Ok(mut s) = session_slot().lock() {
+        s.last_action_start = Some(now);
+        if let Some(f) = frame {
+            s.pre_action_frame = Some(f);
+        }
+    }
+}
+
+/// Blocks on continuous `FrameStore` frames until the screen reacts and settles after `mark_action_start()`.
+pub fn wait_screen_settle(first_ms: u64, quiet_ms: u64, max_ms: u64) -> bool {
+    let step_gen = STEP_GEN.load(Ordering::SeqCst);
+    let since = session_slot()
+        .lock()
+        .ok()
+        .and_then(|s| s.last_action_start)
+        .unwrap_or_else(Instant::now);
+    let settle = crate::frame::Settle {
+        first: Duration::from_millis(first_ms.clamp(100, 3000)),
+        quiet: Duration::from_millis(quiet_ms.clamp(50, 1500)),
+        max: Duration::from_millis(max_ms.clamp(200, 5000)),
+    };
+    crate::capture::frame_store().settle(since, settle, || {
+        STEP_GEN.load(Ordering::SeqCst) != step_gen
+    })
+}
+
+/// Asynchronously pre-opens the WebSocket `Line` and HTTP keep-alive pool when a task or voice session starts.
+pub fn warm_ws_line() {
+    voice::ensure_tls_provider();
+    let cfg = settings::current();
+    let Ok((auth, base_url, model)) = resolve_auth_and_url(&cfg) else {
+        return;
+    };
+    let on_plan = auth.plan().is_some();
+    let Ok(rt) = voice::runtime() else {
+        return;
+    };
+    let sig = config_signature(&base_url, &model, &cfg.auth_mode);
+    let Ok((_, log)) = open_ledger_and_log(&cfg, on_plan) else {
+        return;
+    };
+    let _ = shared_http();
+    if !should_try_ws(&base_url, on_plan) {
+        return;
+    }
+    rt.spawn(async move {
+        let _ = ensure_ws_line(&base_url, &auth, &sig, &log).await;
+    });
 }
 
 /// Snapshots the latest frame right before executing a gesture so we can tell if the UI moved.
@@ -664,7 +775,7 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
 如果同时提供了无障碍节点摘要，可用来辅助确认按钮文字与位置；但以截图画面为准。\n\
 \n\
 规则：\n\
-1. 每步只调用一个最合适的动作工具，直接推进任务。\n\
+1. 每步调用一个最合适的动作工具；如果画面上接下来 2~5 步清晰可见且不依赖中间新页面（例如：点击搜索框 -> input_text -> press_key(enter)），优先合并成一次 act(steps: [...]) 批量执行以提速；其余情况正常调用单个动作工具。\n\
 2. 忽略画面边缘的 SayHand 小悬浮球/停止条/透明字幕条。\n\
 3. 若文字或小图标太小看不清，优先调用 look_closer(x0, y0, x1, y1) 放大查看，不要盲点。\n\
 4. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，调用 circle 或 annotate 在目标区域画圈/框选/箭头/文字标注。\n\
@@ -684,6 +795,42 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
 
 fn responses_tools() -> Value {
     json!([
+        {
+            "type": "function",
+            "name": "act",
+            "description": "批量连续执行 1~5 个清晰可见的原子动作（如：点击搜索框 -> input_text -> press_key(enter)），减少往返耗时。仅限不需要先看新页面即可确定的连续动作。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["tap", "long_press", "swipe", "input_text", "press_key", "wait"]},
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "x1": {"type": "number"},
+                                "y1": {"type": "number"},
+                                "x2": {"type": "number"},
+                                "y2": {"type": "number"},
+                                "duration_ms": {"type": "integer"},
+                                "text": {"type": "string"},
+                                "key": {"type": "string", "enum": ["back", "home", "recents", "enter"]},
+                                "ms": {"type": "integer"},
+                                "target": {"type": "string"},
+                                "reason": {"type": "string"}
+                            },
+                            "required": ["action"]
+                        }
+                    },
+                    "reason": {"type": "string", "description": "简短说明这组动作的目的"}
+                },
+                "required": ["steps", "reason"]
+            }
+        },
         {
             "type": "function",
             "name": "tap",
@@ -1152,8 +1299,69 @@ fn parse_args_value(raw: &Value) -> Value {
     }
 }
 
+/// Parses either a single tool call or a batched `act(steps: [...])` call.
+/// For single calls, returns `(decision, Vec::new())`.
+/// For `act`, clamps to `MAX_ACT_STEPS` (5), validates each atomic sub-step, and returns
+/// `(steps[0].clone(), steps)`.
+pub fn parse_decision_or_steps(
+    name: &str,
+    args: &Value,
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<(AndroidDecision, Vec<AndroidDecision>)> {
+    if name.trim().eq_ignore_ascii_case("act") {
+        let arr = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .context("act 缺少 steps 数组")?;
+        if arr.is_empty() {
+            bail!("act 的 steps 不能为空");
+        }
+        let batch_reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let mut steps = Vec::new();
+        for (idx, item) in arr.iter().take(MAX_ACT_STEPS).enumerate() {
+            let act_name = item
+                .get("action")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("do"))
+                .and_then(Value::as_str)
+                .context(format!("act steps[{idx}] 缺少 action"))?;
+            let act_lower = act_name.trim().to_ascii_lowercase();
+            let allowed = matches!(
+                act_lower.as_str(),
+                "tap" | "click" | "long_press" | "longpress" | "swipe" | "scroll" | "drag"
+                    | "input_text" | "input" | "type_text" | "type"
+                    | "press_key" | "key" | "hotkey" | "wait" | "pause"
+            );
+            if !allowed {
+                bail!("act steps[{idx}] 不支持原子动作: {act_name}");
+            }
+            let mut sub_args = item.clone();
+            if let Some(obj) = sub_args.as_object_mut() {
+                let has_reason = obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_reason && !batch_reason.is_empty() {
+                    obj.insert("reason".into(), json!(batch_reason));
+                }
+            }
+            steps.push(parse_decision(act_name, &sub_args, sent, native)?);
+        }
+        let first = steps[0].clone();
+        return Ok((first, steps));
+    }
+    let dec = parse_decision(name, args, sent, native)?;
+    Ok((dec, Vec::new()))
+}
+
 struct ParsedOutcome {
     decision: AndroidDecision,
+    steps: Vec<AndroidDecision>,
     usage: Value,
     response_id: Option<String>,
     call_id: Option<String>,
@@ -1181,8 +1389,10 @@ fn extract_from_responses_value(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(String::from);
+                let (decision, steps) = parse_decision_or_steps(name, &args, sent, native)?;
                 return Ok(ParsedOutcome {
-                    decision: parse_decision(name, &args, sent, native)?,
+                    decision,
+                    steps,
                     usage,
                     response_id,
                     call_id,
@@ -1193,10 +1403,11 @@ fn extract_from_responses_value(
             if let Some(parts) = item["content"].as_array() {
                 for p in parts {
                     if let Some(t) = p["text"].as_str()
-                        && let Some(dec) = try_parse_json_text_decision(t, sent, native)
+                        && let Some((dec, steps)) = try_parse_json_text_decision(t, sent, native)
                     {
                         return Ok(ParsedOutcome {
                             decision: dec,
+                            steps,
                             usage,
                             response_id,
                             call_id: None,
@@ -1208,8 +1419,10 @@ fn extract_from_responses_value(
     }
     if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+        let (decision, steps) = parse_decision_or_steps(&name, &val, sent, native)?;
         return Ok(ParsedOutcome {
-            decision: parse_decision(&name, &val, sent, native)?,
+            decision,
+            steps,
             usage,
             response_id,
             call_id,
@@ -1307,8 +1520,10 @@ fn extract_outcome_from_responses_text(
     }
     if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+        let (decision, steps) = parse_decision_or_steps(&name, &val, sent, native)?;
         return Ok(ParsedOutcome {
-            decision: parse_decision(&name, &val, sent, native)?,
+            decision,
+            steps,
             usage: json!({}),
             response_id: None,
             call_id,
@@ -1327,7 +1542,7 @@ fn extract_from_chat_text(
     text: &str,
     sent: (u32, u32),
     native: (u32, u32),
-) -> Result<(AndroidDecision, Value)> {
+) -> Result<(AndroidDecision, Vec<AndroidDecision>, Value)> {
     let root: Value = serde_json::from_str(text).context("Chat Completions 响应 JSON 解析失败")?;
     let usage = root["usage"].clone();
     let msg = &root["choices"][0]["message"];
@@ -1336,12 +1551,13 @@ fn extract_from_chat_text(
         && let Some(name) = first["function"]["name"].as_str()
     {
         let args = parse_args_value(&first["function"]["arguments"]);
-        return Ok((parse_decision(name, &args, sent, native)?, usage));
+        let (dec, steps) = parse_decision_or_steps(name, &args, sent, native)?;
+        return Ok((dec, steps, usage));
     }
     if let Some(content) = msg["content"].as_str()
-        && let Some(dec) = try_parse_json_text_decision(content, sent, native)
+        && let Some((dec, steps)) = try_parse_json_text_decision(content, sent, native)
     {
-        return Ok((dec, usage));
+        return Ok((dec, steps, usage));
     }
     bail!(
         "Chat Completions 响应中没有 tool_call：{}",
@@ -1353,7 +1569,7 @@ fn try_parse_json_text_decision(
     text: &str,
     sent: (u32, u32),
     native: (u32, u32),
-) -> Option<AndroidDecision> {
+) -> Option<(AndroidDecision, Vec<AndroidDecision>)> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     if end <= start {
@@ -1365,7 +1581,7 @@ fn try_parse_json_text_decision(
         .or_else(|| val.get("do"))
         .or_else(|| val.get("name"))
         .and_then(Value::as_str)?;
-    parse_decision(name, &val, sent, native).ok()
+    parse_decision_or_steps(name, &val, sent, native).ok()
 }
 
 fn resolve_auth_and_url(cfg: &settings::AndroidSettings) -> Result<(Auth, String, String)> {
@@ -1672,6 +1888,7 @@ struct ModelCallResult {
     outcome: ParsedOutcome,
     api: String,
     transport: String,
+    tier: String,
     conn: Option<u64>,
     lane: Option<String>,
 }
@@ -1686,32 +1903,87 @@ async fn ensure_ws_line(
     if !should_try_ws(base_url, on_plan) {
         return None;
     }
-    let line = {
+    let (line, single_lane) = {
         let mut s = session_slot().lock().ok()?;
         if s.config_sig != sig || s.line.is_none() {
+            let sig_changed = s.config_sig != sig;
             s.reset_conversation();
             s.config_sig = sig.to_string();
+            if sig_changed {
+                s.plain_tier = false;
+                s.ws_single_lane = on_plan;
+            }
+            let single = s.ws_single_lane || on_plan;
             let l = Line::new(&at(base_url, "responses"), auth.clone(), log.clone())
-                .on_one_lane(on_plan);
-            s.ws_single_lane = on_plan;
+                .on_one_lane(single);
+            s.ws_single_lane = single;
             s.line = Some(l);
         }
-        s.line.clone()?
+        (s.line.clone()?, s.ws_single_lane)
     };
     line.open();
     if let Some(n) = line.number() {
-        return Some((line, n, on_plan));
+        return Some((line, n, single_lane));
     }
     let deadline = Instant::now() + WS_CONNECT_WAIT;
     while Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         if let Some(n) = line.number() {
-            return Some((line, n, on_plan));
+            return Some((line, n, single_lane));
         }
     }
     None
 }
 
+async fn recreate_ws_one_lane(
+    base_url: &str,
+    auth: &Auth,
+    sig: &str,
+    log: &Log,
+) -> Option<(Line, u64)> {
+    let line = {
+        let mut s = session_slot().lock().ok()?;
+        s.reset_conversation();
+        s.config_sig = sig.to_string();
+        s.ws_single_lane = true;
+        let l = Line::new(&at(base_url, "responses"), auth.clone(), log.clone())
+            .on_one_lane(true);
+        s.line = Some(l.clone());
+        l
+    };
+    line.open();
+    if let Some(n) = line.number() {
+        return Some((line, n));
+    }
+    let deadline = Instant::now() + WS_CONNECT_WAIT;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some(n) = line.number() {
+            return Some((line, n));
+        }
+    }
+    None
+}
+
+fn current_plain_tier() -> bool {
+    session_slot().lock().map(|s| s.plain_tier).unwrap_or(false)
+}
+
+fn mark_plain_tier() {
+    if let Ok(mut s) = session_slot().lock() {
+        s.plain_tier = true;
+    }
+}
+
+fn resolved_tier_label(body: &Value) -> String {
+    body.get("service_tier")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("plain")
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn call_via_ws(
     line: &Line,
     conn: u64,
@@ -1722,6 +1994,7 @@ async fn call_via_ws(
     prev_lane: Option<&str>,
     think: bool,
     auth: &Auth,
+    base_url: &str,
     model: &str,
     sys: &str,
     user_txt: &str,
@@ -1729,6 +2002,7 @@ async fn call_via_ws(
     extras: &[ExtraImage],
     sent: (u32, u32),
     native: (u32, u32),
+    use_fast_tier: bool,
 ) -> Result<ModelCallResult> {
     let effort = if think { "low" } else { "none" };
     let mut input = Vec::new();
@@ -1761,12 +2035,16 @@ async fn call_via_ws(
         "tools": responses_tools(),
         "input": input,
     });
+    if use_fast_tier && !is_deepseek(base_url, model) {
+        body["service_tier"] = json!("fast");
+    }
     if let Some(prev) = use_prev {
         body["previous_response_id"] = json!(prev);
     }
     if let Some(p) = auth.plan() {
         p.fit(&mut body)?;
     }
+    let tier = resolved_tier_label(&body);
     let mut ans = line.ask(conn, body, use_prev.and(prev_lane))?;
     let mut completed: Option<Value> = None;
     let mut fallback_call: Option<(String, String, Option<String>)> = None;
@@ -1821,6 +2099,7 @@ async fn call_via_ws(
         } else {
             "ws_multilane".into()
         },
+        tier,
         conn: Some(conn),
         lane: Some(ans.lane),
     })
@@ -1841,6 +2120,7 @@ async fn call_model_http(
 ) -> Result<ModelCallResult> {
     let auth_header = auth.header().await?;
     let effort = if think { "low" } else { "none" };
+    let mut use_fast = !is_deepseek(base_url, model) && !current_plain_tier();
     let mut resp_body = json!({
         "model": model,
         "stream": true,
@@ -1854,6 +2134,9 @@ async fn call_model_http(
             "content": build_user_content(user_txt, main_data_url, extras, false)
         }]
     });
+    if use_fast {
+        resp_body["service_tier"] = json!("fast");
+    }
     if let Some(p) = auth.plan() {
         p.fit(&mut resp_body)?;
     }
@@ -1871,47 +2154,68 @@ async fn call_model_http(
     let mut primary_err: Option<String> = None;
     let mut allow_chat_fallback = false;
     for (idx, responses_url) in candidate_urls.iter().enumerate() {
-        let r = http
-            .post(responses_url)
-            .header(AUTHORIZATION, auth_header.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .body(resp_body.to_string())
-            .send()
-            .await;
+        let mut retried_tier = false;
+        loop {
+            let tier = resolved_tier_label(&resp_body);
+            let r = http
+                .post(responses_url)
+                .header(AUTHORIZATION, auth_header.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(resp_body.to_string())
+                .send()
+                .await;
 
-        match r {
-            Ok(resp) => {
-                let st = resp.status();
-                if st.is_success() {
-                    let body_text = read_responses_body(resp).await?;
-                    let outcome = extract_outcome_from_responses_text(&body_text, sent, native)?;
-                    return Ok(ModelCallResult {
-                        outcome,
-                        api: "responses".into(),
-                        transport: if is_official_ds && idx == 0 {
-                            "http_deepseek_beta_responses".into()
-                        } else {
-                            "http_responses".into()
-                        },
-                        conn: None,
-                        lane: None,
-                    });
+            match r {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() {
+                        let body_text = read_responses_body(resp).await?;
+                        let outcome = extract_outcome_from_responses_text(&body_text, sent, native)?;
+                        return Ok(ModelCallResult {
+                            outcome,
+                            api: "responses".into(),
+                            transport: if is_official_ds && idx == 0 {
+                                "http_deepseek_beta_responses".into()
+                            } else {
+                                "http_responses".into()
+                            },
+                            tier,
+                            conn: None,
+                            lane: None,
+                        });
+                    }
+                    let body_text = resp.text().await.unwrap_or_default();
+                    if st.as_u16() == 400
+                        && use_fast
+                        && !retried_tier
+                        && is_service_tier_error(&body_text)
+                    {
+                        retried_tier = true;
+                        use_fast = false;
+                        mark_plain_tier();
+                        if let Some(obj) = resp_body.as_object_mut() {
+                            obj.remove("service_tier");
+                        }
+                        continue;
+                    }
+                    let err_msg = classify_http_error(st, &body_text, "Responses");
+                    // Official DeepSeek: if `/beta/responses` strict endpoint rejected with 4xx, try `/responses`.
+                    if is_official_ds && idx == 0 && matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
+                        primary_err = Some(err_msg);
+                        break;
+                    }
+                    if auth.plan().is_none() && matches!(st.as_u16(), 404 | 405 | 501) {
+                        primary_err = Some(err_msg);
+                        allow_chat_fallback = true;
+                        break;
+                    }
+                    bail!("{err_msg}");
                 }
-                let body_text = resp.text().await.unwrap_or_default();
-                let err_msg = classify_http_error(st, &body_text, "Responses");
-                // Official DeepSeek: if `/beta/responses` strict endpoint rejected with 4xx, try `/responses`.
-                if is_official_ds && idx == 0 && matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
-                    primary_err = Some(err_msg);
-                    continue;
-                }
-                if auth.plan().is_none() && matches!(st.as_u16(), 404 | 405 | 501) {
-                    primary_err = Some(err_msg);
-                    allow_chat_fallback = true;
-                    break;
-                }
-                bail!("{err_msg}");
+                Err(e) => bail!("{}", classify_transport_error(&e)),
             }
-            Err(e) => bail!("{}", classify_transport_error(&e)),
+        }
+        if allow_chat_fallback {
+            break;
         }
     }
 
@@ -1956,16 +2260,18 @@ async fn call_model_http(
         }
         bail!("{chat_err}");
     }
-    let (dec, usage) = extract_from_chat_text(&body_text, sent, native)?;
+    let (dec, steps, usage) = extract_from_chat_text(&body_text, sent, native)?;
     Ok(ModelCallResult {
         outcome: ParsedOutcome {
             decision: dec,
+            steps,
             usage,
             response_id: None,
             call_id: None,
         },
         api: "chat_completions".into(),
         transport: "http_chat".into(),
+        tier: "plain".into(),
         conn: None,
         lane: None,
     })
@@ -2366,11 +2672,7 @@ fn plan_step_blocking_internal(
     }
 
     let t0 = Instant::now();
-    let upload_height = if hd_escalation {
-        crate::frame::FULL
-    } else {
-        MAX_UPLOAD_HEIGHT
-    };
+    let upload_height = upload_max_height(hd_escalation);
     let jpeg_q = if hd_escalation {
         UPSTREAM_HD_JPEG_QUALITY
     } else {
@@ -2384,6 +2686,7 @@ fn plan_step_blocking_internal(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&jpeg)
     );
+    let encode_ms = t0.elapsed().as_millis() as u64;
 
     // Pull pending `look_closer` crop and previous unmoved tap for red-ring zoom.
     let sig = config_signature(&base_url, &model, &cfg.auth_mode);
@@ -2397,8 +2700,13 @@ fn plan_step_blocking_internal(
             s.not_there.clear();
         }
         if s.config_sig != sig || s.tokens_used > keep_limit {
+            let sig_changed = s.config_sig != sig;
             s.reset_conversation();
             s.config_sig = sig.clone();
+            if sig_changed {
+                s.plain_tier = false;
+                s.ws_single_lane = on_plan;
+            }
         }
         let warn_now = !s.cleared_warned
             && s.tokens_used as f64 >= keep_limit as f64 * CLEARING_SHARE;
@@ -2442,12 +2750,20 @@ fn plan_step_blocking_internal(
     let sys = system_prompt(sent, native, step, max_steps);
     let user_txt = user_message_text(task_trimmed, history_json, ui_tree_text, meanwhile_note, clearing_notice);
     let last_step_output = latest_history_entry(history_json);
-    let think_step = step_needs_think(task_trimmed, step, prev_unmoved, meanwhile_note);
+    let think_step = step_needs_think(
+        task_trimmed,
+        step,
+        prev_unmoved,
+        is_repeated_stuck(history_json),
+        meanwhile_note,
+    );
 
     let want_twice = cfg.twice && !on_plan;
     let mut hedged_twice = false;
     let mut ws_reused = false;
     let mut off_lane_think = false;
+    let mut ws_wait_ms: u64 = 0;
+    let mut model_ms: u64 = 0;
     let mut precise_moved: Option<[i32; 2]> = None;
     let mut refined_miss = false;
 
@@ -2457,7 +2773,10 @@ fn plan_step_blocking_internal(
             // 1. Try upstream `conversation::Line` WebSocket reuse first when endpoint supports it.
             // Upstream `38e161b`: when on single-lane ChatGPT subscription AND this step wants deeper
             // thinking, ask separately over HTTP so the WS conversation lane stays clean.
+            let t_ws = Instant::now();
             let ws_opt = ensure_ws_line(&base_url, &auth, &sig, &log).await;
+            ws_wait_ms = t_ws.elapsed().as_millis() as u64;
+            let t_model = Instant::now();
             let (call_res, winning_hold) = if let Some((line, conn, single_lane)) = ws_opt {
                 if should_ask_off_lane(single_lane, think_step) {
                     off_lane_think = true;
@@ -2503,6 +2822,7 @@ fn plan_step_blocking_internal(
                     } else {
                         user_txt.clone()
                     };
+                    let use_fast = !is_deepseek(&base_url, &model) && !current_plain_tier();
                     let h1 = active_hold.take().expect("hold present");
                     let ws_try = if !single_lane && want_twice {
                         if let Some(h2) = h1.another(&model, "", image_count) {
@@ -2518,6 +2838,7 @@ fn plan_step_blocking_internal(
                                     prev_lane.as_deref(),
                                     think_step,
                                     &auth,
+                                    &base_url,
                                     &model,
                                     &sys,
                                     &ws_text,
@@ -2525,6 +2846,7 @@ fn plan_step_blocking_internal(
                                     &extras,
                                     sent,
                                     native,
+                                    use_fast,
                                 )
                                 .await;
                                 match r {
@@ -2570,6 +2892,7 @@ fn plan_step_blocking_internal(
                                 prev_lane.as_deref(),
                                 think_step,
                                 &auth,
+                                &base_url,
                                 &model,
                                 &sys,
                                 &ws_text,
@@ -2577,12 +2900,13 @@ fn plan_step_blocking_internal(
                                 &extras,
                                 sent,
                                 native,
+                                use_fast,
                             )
                             .await
                             .map(|r| (r, h1))
                         }
                     } else {
-                        call_via_ws(
+                        let first_ws = call_via_ws(
                             &line,
                             conn,
                             single_lane,
@@ -2592,6 +2916,7 @@ fn plan_step_blocking_internal(
                             prev_lane.as_deref(),
                             think_step,
                             &auth,
+                            &base_url,
                             &model,
                             &sys,
                             &ws_text,
@@ -2599,9 +2924,72 @@ fn plan_step_blocking_internal(
                             &extras,
                             sent,
                             native,
+                            use_fast,
                         )
-                        .await
-                        .map(|r| (r, h1))
+                        .await;
+                        match first_ws {
+                            Ok(r) => Ok((r, h1)),
+                            Err(e) => {
+                                let err_str = format!("{e:#}");
+                                if use_fast && is_service_tier_error(&err_str) {
+                                    mark_plain_tier();
+                                    call_via_ws(
+                                        &line,
+                                        conn,
+                                        single_lane,
+                                        prev_id,
+                                        prev_cid,
+                                        &last_step_output,
+                                        prev_lane.as_deref(),
+                                        think_step,
+                                        &auth,
+                                        &base_url,
+                                        &model,
+                                        &sys,
+                                        &ws_text,
+                                        &main_data_url,
+                                        &extras,
+                                        sent,
+                                        native,
+                                        false,
+                                    )
+                                    .await
+                                    .map(|r| (r, h1))
+                                } else if !single_lane && !on_plan && is_stream_id_error(&err_str) {
+                                    ws_reused = false;
+                                    if let Some((one_lane, new_conn)) =
+                                        recreate_ws_one_lane(&base_url, &auth, &sig, &log).await
+                                    {
+                                        call_via_ws(
+                                            &one_lane,
+                                            new_conn,
+                                            true,
+                                            None,
+                                            None,
+                                            &last_step_output,
+                                            None,
+                                            think_step,
+                                            &auth,
+                                            &base_url,
+                                            &model,
+                                            &sys,
+                                            &user_txt,
+                                            &main_data_url,
+                                            &extras,
+                                            sent,
+                                            native,
+                                            !is_deepseek(&base_url, &model) && !current_plain_tier(),
+                                        )
+                                        .await
+                                        .map(|r| (r, h1))
+                                    } else {
+                                        Err(e)
+                                    }
+                                } else {
+                                    Err(e)
+                                }
+                            }
+                        }
                     };
                     match ws_try {
                         Ok((v, h)) => {
@@ -2727,7 +3115,9 @@ fn plan_step_blocking_internal(
                 (r, h)
             };
 
+            model_ms = t_model.elapsed().as_millis() as u64;
             let mut final_dec = call_res.outcome.decision;
+            let final_steps = call_res.outcome.steps;
 
             // 2. Opt-in pre-tap `precise_click` enlarged verification (upstream `dab3b09` + `9abd531`).
             // Covers both `Tap` and `LongPress`, rejects `not_here` instead of silently waiting,
@@ -2811,8 +3201,10 @@ fn plan_step_blocking_internal(
 
             Ok::<_, anyhow::Error>((
                 final_dec,
+                final_steps,
                 call_res.api,
                 call_res.transport,
+                call_res.tier,
                 call_res.outcome.usage,
                 call_res.outcome.response_id,
                 call_res.outcome.call_id,
@@ -2845,7 +3237,7 @@ fn plan_step_blocking_internal(
     let ms = t0.elapsed().as_millis() as u64;
     match res {
         Ok(None) => StepResponse::err("已停止执行".into(), true),
-        Ok(Some((mut decision, api, transport, usage, response_id, call_id, conn, lane, winning_hold))) => {
+        Ok(Some((mut decision, mut steps, api, transport, tier, usage, response_id, call_id, conn, lane, winning_hold))) => {
             // Settle ledger cost.
             let step_tokens = usage["input_tokens"].as_u64()
                 .or_else(|| usage["prompt_tokens"].as_u64())
@@ -2860,6 +3252,7 @@ fn plan_step_blocking_internal(
                 "step": step,
                 "api": api,
                 "transport": transport,
+                "tier": tier,
                 "twice": hedged_twice,
                 "usage": usage,
             });
@@ -2897,54 +3290,31 @@ fn plan_step_blocking_internal(
                 s.tokens_used
             };
 
-            // Programmatic sensitive-action guard (Open-AutoGLM pattern).
+            // Programmatic sensitive-action guard (Open-AutoGLM pattern) across single action and every sub-step of `act`.
             let mut needs_confirm = false;
-            match &decision {
-                AndroidDecision::Tap { target, reason, .. } => {
-                    if is_sensitive_action(reason, target) {
-                        needs_confirm = true;
-                        decision = AndroidDecision::Fail {
-                            reason: format!("高危操作需您手动确认：{reason}"),
-                        };
-                    }
+            let find_sensitive = |d: &AndroidDecision| -> Option<String> {
+                match d {
+                    AndroidDecision::Tap { target, reason, .. } if is_sensitive_action(reason, target) => Some(reason.clone()),
+                    AndroidDecision::LongPress { reason, .. } if is_sensitive_action(reason, "") => Some(reason.clone()),
+                    AndroidDecision::Swipe { reason, .. } if is_sensitive_action(reason, "") => Some(reason.clone()),
+                    AndroidDecision::InputText { text, reason, .. } if is_sensitive_action(reason, text) => Some(reason.clone()),
+                    AndroidDecision::PressKey { key, reason } if key.eq_ignore_ascii_case("enter") && is_sensitive_action(reason, "") => Some(reason.clone()),
+                    _ => None,
                 }
-                AndroidDecision::LongPress { reason, .. } => {
-                    if is_sensitive_action(reason, "") {
-                        needs_confirm = true;
-                        decision = AndroidDecision::Fail {
-                            reason: format!("高危操作需您手动确认：{reason}"),
-                        };
-                    }
-                }
-                AndroidDecision::Swipe { reason, .. } => {
-                    if is_sensitive_action(reason, "") {
-                        needs_confirm = true;
-                        decision = AndroidDecision::Fail {
-                            reason: format!("高危操作需您手动确认：{reason}"),
-                        };
-                    }
-                }
-                AndroidDecision::InputText { text, reason, .. } => {
-                    if is_sensitive_action(reason, text) {
-                        needs_confirm = true;
-                        decision = AndroidDecision::Fail {
-                            reason: format!("高危操作需您手动确认：{reason}"),
-                        };
-                    }
-                }
-                AndroidDecision::PressKey { key, reason } => {
-                    if key.eq_ignore_ascii_case("enter") && is_sensitive_action(reason, "") {
-                        needs_confirm = true;
-                        decision = AndroidDecision::Fail {
-                            reason: format!("高危操作需您手动确认：{reason}"),
-                        };
-                    }
-                }
-                AndroidDecision::Fail { .. } => {
-                    // Do not mark generic Fail messages as needs_confirm based on substrings like "确认"/"手动".
-                }
-                _ => {}
+            };
+            let sensitive_hit = if steps.is_empty() {
+                find_sensitive(&decision)
+            } else {
+                steps.iter().find_map(find_sensitive)
+            };
+            if let Some(hit_reason) = sensitive_hit {
+                needs_confirm = true;
+                steps.clear();
+                decision = AndroidDecision::Fail {
+                    reason: format!("高危操作需您手动确认：{hit_reason}"),
+                };
             }
+            let steps_count = if steps.is_empty() { 1 } else { steps.len() };
 
             log.ev(
                 "android_agent_step",
@@ -2956,6 +3326,7 @@ fn plan_step_blocking_internal(
                     "key_tail": key_tail,
                     "api": api,
                     "transport": transport,
+                    "tier": tier,
                     "twice": hedged_twice,
                     "precise_moved": precise_moved,
                     "refined_miss": refined_miss,
@@ -2964,7 +3335,11 @@ fn plan_step_blocking_internal(
                     "pressed_ring_attached": pressed_ring_attached,
                     "tokens_used": total_tokens,
                     "ms": ms,
+                    "encode_ms": encode_ms,
+                    "ws_wait_ms": ws_wait_ms,
+                    "model_ms": model_ms,
                     "kb": image_kb,
+                    "steps_count": steps_count,
                     "sent": [sent.0, sent.1],
                     "native": [native.0, native.1],
                     "decision": decision,
@@ -2975,15 +3350,22 @@ fn plan_step_blocking_internal(
                 ok: true,
                 cancelled: false,
                 decision: Some(decision),
+                steps,
+                steps_count,
                 model,
                 api,
                 transport,
+                tier,
                 ms,
+                encode_ms,
+                ws_wait_ms,
+                model_ms,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
                 native_h: native.1,
                 image_kb,
+                kb: image_kb,
                 hedged_twice,
                 needs_confirm,
                 refined_miss,
@@ -3008,6 +3390,9 @@ fn plan_step_blocking_internal(
                     "key_slot": key_slot,
                     "key_tail": key_tail,
                     "ms": ms,
+                    "encode_ms": encode_ms,
+                    "ws_wait_ms": ws_wait_ms,
+                    "model_ms": model_ms,
                     "kb": image_kb,
                     "error": msg,
                 }),
@@ -3016,15 +3401,22 @@ fn plan_step_blocking_internal(
                 ok: false,
                 cancelled: false,
                 decision: None,
+                steps: Vec::new(),
+                steps_count: 0,
                 model,
                 api: String::new(),
                 transport: String::new(),
+                tier: String::new(),
                 ms,
+                encode_ms,
+                ws_wait_ms,
+                model_ms,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
                 native_h: native.1,
                 image_kb,
+                kb: image_kb,
                 hedged_twice,
                 needs_confirm: false,
                 refined_miss,
@@ -3471,6 +3863,7 @@ mod tests {
             None,
             false,
             &auth,
+            &url,
             "gpt-6.1-terra",
             "sys",
             "hi",
@@ -3478,16 +3871,77 @@ mod tests {
             &extras,
             (400, 800),
             (1200, 2400),
+            true,
         )
         .await
         .unwrap();
         assert_eq!(res.transport, "ws_one_lane");
+        assert_eq!(res.tier, "fast");
         assert_eq!(res.outcome.decision, AndroidDecision::Done { summary: "ws-ok".into() });
         let sent_msg = got.recv().await.unwrap();
         assert!(sent_msg.get("stream_id").is_none(), "single-lane must omit stream_id");
+        assert_eq!(sent_msg["service_tier"], json!("fast"));
         let content = sent_msg["input"][0]["content"].as_array().unwrap();
         assert!(content.iter().all(|p| p.get(ONCE).is_none()), "ONCE marker must never leave client");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_act_batch_clamps_to_five_and_maps_coords() {
+        let args = json!({
+            "reason": "搜索并回车",
+            "steps": [
+                {"action": "tap", "x": 200, "y": 100},
+                {"action": "input_text", "text": "玫瑰"},
+                {"action": "press_key", "key": "enter"},
+                {"action": "wait", "ms": 400},
+                {"action": "swipe", "x1": 200, "y1": 600, "x2": 200, "y2": 200},
+                {"action": "tap", "x": 10, "y": 10}
+            ]
+        });
+        let (first, steps) = parse_decision_or_steps("act", &args, (400, 800), (1200, 2400)).unwrap();
+        assert_eq!(steps.len(), MAX_ACT_STEPS, "act batch must clamp to 5");
+        assert_eq!(first, steps[0]);
+        assert!(matches!(steps[0], AndroidDecision::Tap { x: 601, y: 300, .. }));
+        assert!(matches!(steps[1], AndroidDecision::InputText { ref text, .. } if text == "玫瑰"));
+        assert!(matches!(steps[2], AndroidDecision::PressKey { ref key, .. } if key == "enter"));
+
+        // Reject invalid non-atomic sub-step inside act
+        let bad = json!({"reason": "x", "steps": [{"action": "done", "summary": "ok"}]});
+        assert!(parse_decision_or_steps("act", &bad, (400, 800), (1200, 2400)).is_err());
+    }
+
+    #[test]
+    fn service_tier_and_stream_id_detection_and_upload_sizes_and_think_gate() {
+        assert!(is_service_tier_error("Unknown parameter: 'service_tier'"));
+        assert!(!is_service_tier_error("Rate limit reached"));
+        assert!(is_stream_id_error("Invalid param: stream_id is not supported"));
+        assert!(!is_stream_id_error("timeout"));
+
+        assert_eq!(upload_max_height(false), 600);
+        assert_eq!(upload_max_height(true), 1080);
+        let (w_norm, h_norm) = compute_upload_dimensions(1080, 2400, upload_max_height(false));
+        let (w_hyb, h_hyb) = compute_upload_dimensions(1080, 2400, upload_max_height(true));
+        assert!(w_norm < w_hyb && h_norm < h_hyb, "600 upload must be smaller than 1080 hybrid");
+
+        // Tight think gate checks
+        assert!(!step_needs_think("请帮我打开微信然后搜索一下张三的聊天记录发个表情包测试一下", 1, false, false, ""));
+        assert!(!step_needs_think("打开微信", 2, true, false, ""));
+        assert!(step_needs_think("打开微信", 2, false, false, "换成支付宝"));
+        assert!(step_needs_think("打开微信", 3, true, true, ""));
+        assert!(step_needs_think(
+            "请先打开美团搜索鲜花，再进入店铺对比三家价格，并且筛选距离最近配送最快的花束给我看下具体商品和满减规则然后停在结算页之前",
+            1,
+            false,
+            false,
+            ""
+        ));
+        assert!(is_repeated_stuck(r#"["点击 (1,2) 【未变化×3，请换位置/滑动/返回】"]"#));
+        assert!(!is_repeated_stuck(r#"["点击 (1,2) 【未变化】"]"#));
+
+        let prompts = crate::prompts::Prompts::of(crate::config::Api::OpenAi);
+        assert!(!prompts.live(false).trim().is_empty());
+        assert!(!prompts.live(true).trim().is_empty());
     }
 
     #[test]

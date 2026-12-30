@@ -245,6 +245,9 @@ class VoiceForegroundService : Service() {
         if (SayHandCore.isLoaded) {
             try {
                 SayHandCore.ensureInitializedAndSeeded(this)
+                thread(name = "SayHandWarmWs", isDaemon = true) {
+                    runCatching { SayHandCore.nativeWarmModelLine() }
+                }
                 SayHandCore.nativeUpdateVoiceStatus(
                     micPermission = SayHandCore.micStatusString(this),
                     notifPermission = SayHandCore.notifStatusString(this),
