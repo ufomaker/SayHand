@@ -125,6 +125,9 @@ pub fn close() {
         if let Some(a) = asking_slot().lock().unwrap().take() {
             a.abort();
         }
+        if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
+            app.guided(None);
+        }
         emit(json!({"say": "_close"}));
     }
 }
@@ -495,7 +498,11 @@ pub fn handle_message(json_str: &str) {
         }
         // Android has no physical desktop hotkey grabber; cancel gracefully.
         "grab" => emit(json!({"say": "key", "stop": true})),
-        "finish" | "close" => close(),
+        "finish" => {
+            app.guided(None);
+            close();
+        }
+        "close" => close(),
         _ => {}
     }
 }

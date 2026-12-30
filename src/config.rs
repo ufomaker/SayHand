@@ -94,13 +94,20 @@ pub enum Lang {
 impl Lang {
     /// What Windows shows its own windows in. Whoever does not read Chinese gets English.
     fn of_windows() -> Self {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            const CHINESE: u16 = 4;
+            // tests must not depend on where they run
+            if cfg!(test) || unsafe { GetUserDefaultUILanguage() } & 0x3FF == CHINESE { Self::Zh } else { Self::En }
         }
-        const CHINESE: u16 = 4;
-        // tests must not depend on where they run
-        if cfg!(test) || unsafe { GetUserDefaultUILanguage() } & 0x3FF == CHINESE { Self::Zh } else { Self::En }
+        #[cfg(not(windows))]
+        {
+            Self::Zh
+        }
     }
 
     pub fn name(self) -> &'static str {

@@ -1,6 +1,17 @@
 # TASK_STATE
 
-## 当前状态（Android `android-v0.3.0-parity` 方向 A Stage 2–3 完成，进入 Stage 4 构建验证）
+## 当前状态（Android `android-port` `v1.0.29` / `versionCode=36` — 方向 A 1:1 对齐上游 `v0.3.0` 已构建合并，待手机重连装机，未推送）
+- **已完成方向 A 全部 4 阶段（合并 `upstream/main` `b4b66d0`）**：
+  - **Rust 共享核心统一（`cd41bd5` + 本次提交）**：删除 `gemini_live.rs`、`minicpm_duplex.rs` 与旧 `android/{agent_loop,voice,settings,account,quota_bridge}.rs`；新增统一 `android/{runtime,ball,input,settings_window,jni_bridge,self_check}.rs`，直连上游 `crate::app::App` + `crate::agent::Agent` + `assets/settings.html`；修复 `src/config.rs` `kernel32` 平台门控与 `settings_window.rs` 首次引导结束回调（`app.guided(None)`）。
+  - **Kotlin 适配层瘦身（`0492c0e`）**：新增 `SayHandActionBridge.kt`；重写 `SettingsActivity.kt` 为 WebView 宿主（1:1 渲染上游 `assets/settings.html`）；精简重写 `SayHandCore.kt`、`VoiceForegroundService.kt`（16 kHz PCM16 直喂 `nativePushPcm16`）、`MainActivity.kt`、`FloatingBallService.kt`（Skydive 静默执行）；删除 `AgentRunner.kt`、`ModelPresets.kt`、`MiniCpmAudioPlayer.kt`（`ZERO_STALE_REFS`）。
+  - **Release 构建验证（`v1.0.29`, `versionCode=36`）**：`PROFILE=release ./scripts/build-android.sh` **BUILD SUCCESSFUL**（Rust `release` 0 errors / 3 warnings，Kotlin 0 errors / 1 deprecation warning），产出 `dist/SayHand-1.0.29-android-arm64-release.apk`（**25M**，SHA-256 `796885abeaa5585398f55c57d4ea5e980f5502a8d84cfd883ffecbae94a6d443`）。
+  - **真机状态**：`adb devices -l` 当前为空（`cd9fbfc4` 未连接），未执行装机截屏与 logcat 校验。
+  - **备注**：`android-v0.3.0-parity` 基于 `android-port` 分支，不含 `mac-port` 的桌面 `v0.3.0` 适配改动；macOS 端已于 `mac-port` (`72e9262`) 独立完成、签名并安装至 `~/Applications/SayHand.app`。
+- **未推送远端**：`mac-port` (`72e9262`) 与 `android-port`（含本次 `v1.0.29` 合并）均仅在本地就绪，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-v0.3.0-parity` 方向 A Stage 2–3 完成，进入 Stage 4 构建验证）
 - **已完成 Stage 2–3：重构精简统一 Kotlin 适配层**：
   - 新增 `SayHandActionBridge.kt`（`@JvmStatic` 回调无障碍 `tap`/`swipe`/`inputText`/`pressKey`、`AppLauncher.openApp`、`isFrontApp`/`foregroundId`/`isOwnAppForeground`、`requestScreenshot`、`pointerMove`/`pointerPress`/`pointerHide`、`onAnnotate`）；
   - 重写 `SettingsActivity.kt` 为 WebView 宿主，直接加载上游 1:1 `assets/settings.html`（`nativeSettingsHtml()` + `AndroidSettings.postMessage` + 50ms 轮询 `nativeSettingsPollMessages()`）；
