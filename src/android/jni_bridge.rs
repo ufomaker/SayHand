@@ -481,7 +481,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
         let resp = agent_loop::plan_step_blocking(
             &task_str,
             step.max(1) as u32,
-            max_steps.max(1) as u32,
+            max_steps.max(0) as u32,
             &hist_str,
             screen_w.max(0) as u32,
             screen_h.max(0) as u32,
@@ -514,7 +514,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
         let resp = agent_loop::plan_step_blocking_ext(
             &task_str,
             step.max(1) as u32,
-            max_steps.max(1) as u32,
+            max_steps.max(0) as u32,
             &hist_str,
             screen_w.max(0) as u32,
             screen_h.max(0) as u32,
@@ -562,7 +562,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartAgentSte
         let step_gen = agent_loop::start_step_async_ext(
             &task_str,
             step.max(1) as u32,
-            max_steps.max(1) as u32,
+            max_steps.max(0) as u32,
             &hist_str,
             screen_w.max(0) as u32,
             screen_h.max(0) as u32,
@@ -866,7 +866,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanHybridEsc
         let resp = agent_loop::plan_hybrid_escalation_blocking(
             &task_str,
             step.max(1) as u32,
-            max_steps.max(1) as u32,
+            max_steps.max(0) as u32,
             &hist_str,
             screen_w.max(0) as u32,
             screen_h.max(0) as u32,

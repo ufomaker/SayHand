@@ -1,6 +1,16 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.27` / `versionCode=34` 已完成并装机验证，未推送）
+## 当前状态（Android `android-port` `v1.0.28` / `versionCode=35` 已构建完成，待手机重连装机，未推送）
+- **移除 Android 硬性步数上限与 180 秒单任务超时（对齐 Windows/Mac，`v1.0.28`, `versionCode=35`）**：
+  - `AgentRunner.kt`：`DEFAULT_MAX_STEPS` `12 -> 0`（`0` = 不设上限）；移除 `MAX_TASK_DURATION_MS = 180_000L` 超时中断；`startHybridEscalation` / `startInternal` 不再 `coerceIn(1, 12)` / `coerceIn(1, 30)`（`planOnly` 仍保持 `1` 步）；循环改为 `while (maxSteps == 0 || step < maxSteps)`；安全兜底保持不变（用户接管/喊停、连点同位置 3 次原地卡死检测、`done`/`fail`、预算上限）。
+  - `MainActivity.kt` / `FloatingBallService.kt` / `AgentRunner.kt`：不限步数时显示 `第 X 步`，不再显示 `X/0`。
+  - `src/android/jni_bridge.rs` & `src/android/agent_loop.rs`：允许 `max_steps = 0` 透传过 JNI，提示词显示 `第 {step} 步` 而非 `第 {step}/0 步`。
+  - Release APK：`dist/SayHand-1.0.28-android-arm64-release.apk`（23M，SHA-256 `f7aee9dead4bf4a1ae3b395920a4ef39c5f059adb1ed33252e9140a58479c5b0`）。
+- **未推送远端**：本地提交于 `android-port`（含 `v1.0.26`、`v1.0.27`、`v1.0.28`）。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.27` / `versionCode=34` 已完成并装机验证，未推送）
 - **设置项大瘦身：从 `6 × 9 = 54` 种排列组合 + 4 个冗余开关精简为 `3 × 3 = 9` 种最快最强组合（`v1.0.27`, `versionCode=34`）**：
   - **主模型（6 → 3，`ModelPresets.kt`）**：仅保留 `ChatGPT 订阅`（推荐 · 免 Key）、`官方 GPT（API）`、`GPT（小马网关）`；移除 `xiaoma_ds`、`official_ds`、`custom`；
   - **语音链路（9 → 3，`ModelPresets.kt`）**：仅保留 `Gemini+GPT 混合（推荐）`、`纯 Gemini Live（极速）`、`纯 OpenAI 实时语音`；移除全部 3 个 `minicpm*`、`deepseek_open`、`ptt_xiaoma`、`custom_voice` 及冗余 `minicpmOmniSwitch`；

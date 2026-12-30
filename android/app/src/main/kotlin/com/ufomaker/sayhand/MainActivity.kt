@@ -796,7 +796,7 @@ class MainActivity : Activity() {
             !SayHandCore.isLoaded -> "核心未加载" to COLOR_FAIL
             isPtt -> "录音中 ${"%.1f".format(pttSecs)}s" to COLOR_FAIL
             state == "transcribing" -> "转写中 ${"%.0f".format(trElapsed)}/${trTimeout}s" to COLOR_PENDING
-            agentRunning -> "执行中 ${agentSt.step}/${agentSt.maxSteps}" to COLOR_WARN
+            agentRunning -> (if (agentSt.maxSteps > 0) "执行中 ${agentSt.step}/${agentSt.maxSteps}" else "执行中 第${agentSt.step}步") to COLOR_WARN
             state == "error" -> "转写失败" to COLOR_FAIL
             agentSt.state == AgentRunner.STATE_ERROR -> "执行失败" to COLOR_FAIL
             agentSt.state == AgentRunner.STATE_DONE -> "已完成" to COLOR_ACCENT
@@ -829,7 +829,7 @@ class MainActivity : Activity() {
                 COLOR_PENDING,
             )
             agentRunning -> Sextuple(
-                "自动执行中 ${agentSt.step}/${agentSt.maxSteps}",
+                if (agentSt.maxSteps > 0) "自动执行中 ${agentSt.step}/${agentSt.maxSteps}" else "自动执行中（第 ${agentSt.step} 步）",
                 agentSt.lastAction.ifBlank { agentSt.lastReason }.ifBlank { "截图并决策下一步…" },
                 "第 ${agentSt.step} 步",
                 "执行中",

@@ -21,8 +21,7 @@ import kotlin.concurrent.thread
  */
 object AgentRunner {
     private const val TAG = "SayHandAgent"
-    const val DEFAULT_MAX_STEPS = 12
-    private const val MAX_TASK_DURATION_MS = 180_000L
+    const val DEFAULT_MAX_STEPS = 0
     private const val SETTLE_INITIAL_MS = 260L
     private const val SETTLE_POLL_MS = 180L
     private const val SETTLE_MAX_MS = 1_260L
@@ -251,7 +250,7 @@ object AgentRunner {
         hintX: Int = -1,
         hintY: Int = -1,
         planOnly: Boolean = false,
-        maxSteps: Int = if (planOnly) 1 else 8,
+        maxSteps: Int = if (planOnly) 1 else DEFAULT_MAX_STEPS,
         onProgress: ((phase: String, detail: String) -> Unit)? = null,
     ): Boolean {
         val cfg = HybridConfig(
@@ -262,7 +261,7 @@ object AgentRunner {
             planOnly = planOnly,
             onProgress = onProgress,
         )
-        return startInternal(context, task, maxSteps.coerceIn(1, 12), cfg)
+        return startInternal(context, task, if (planOnly) 1 else maxSteps.coerceAtLeast(0), cfg)
     }
 
     private val QUESTION_HINTS = listOf(
@@ -366,7 +365,7 @@ object AgentRunner {
                         state = STATE_RUNNING,
                         task = cleaned,
                         step = 0,
-                        maxSteps = maxSteps.coerceIn(1, 30),
+                        maxSteps = maxSteps.coerceAtLeast(0),
                         lastReason = "等待无障碍服务重新连接…",
                     ),
                 )
@@ -433,7 +432,7 @@ object AgentRunner {
         workerThread?.interrupt()
 
         val appCtx = context.applicationContext
-        val limit = maxSteps.coerceIn(1, 30)
+        val limit = maxSteps.coerceAtLeast(0)
         // Overlap WS/TLS handshake with Step 1 screenshot capture.
         thread(name = "SayHandWarmWs", isDaemon = true) {
             runCatching { SayHandCore.nativeWarmModelLine() }
@@ -600,7 +599,9 @@ object AgentRunner {
             }
         }
 
-        for (step in 1..maxSteps) {
+        var step = 0
+        while (maxSteps == 0 || step < maxSteps) {
+            step += 1
             if (!isAlive()) {
                 return
             }
@@ -612,21 +613,6 @@ object AgentRunner {
                 return
             }
             val stepStartMs = SystemClock.elapsedRealtime()
-            if (SystemClock.elapsedRealtime() - startedMs > MAX_TASK_DURATION_MS) {
-                val msg = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）"
-                hybrid?.onProgress?.invoke("失败", msg)
-                SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
-                updateStatus(
-                    Status(
-                        state = STATE_ERROR,
-                        task = task,
-                        step = step - 1,
-                        maxSteps = maxSteps,
-                        lastError = msg,
-                    ),
-                )
-                return
-            }
 
             val a11y = SayHandAccessibilityService.instance
             if (a11y == null) {
@@ -721,7 +707,7 @@ object AgentRunner {
                     step = step,
                     maxSteps = maxSteps,
                     lastAction = status.lastAction,
-                    lastReason = "思考下一步 ($step/$maxSteps)…",
+                    lastReason = if (maxSteps > 0) "思考下一步 ($step/$maxSteps)…" else "思考下一步（第 ${step} 步）…",
                 ),
             )
             val histJson = buildCompressedHistory(history)
@@ -1520,18 +1506,20 @@ object AgentRunner {
             replanPending.set(false)
         }
 
-        val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"
-        hybrid?.onProgress?.invoke("失败", limitMsg)
-        SubtitleStore.append(SubtitleStore.Kind.ERROR, limitMsg)
-        updateStatus(
-            Status(
-                state = STATE_ERROR,
-                task = task,
-                step = maxSteps,
-                maxSteps = maxSteps,
-                lastError = limitMsg,
-            ),
-        )
+        if (maxSteps > 0) {
+            val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"
+            hybrid?.onProgress?.invoke("失败", limitMsg)
+            SubtitleStore.append(SubtitleStore.Kind.ERROR, limitMsg)
+            updateStatus(
+                Status(
+                    state = STATE_ERROR,
+                    task = task,
+                    step = maxSteps,
+                    maxSteps = maxSteps,
+                    lastError = limitMsg,
+                ),
+            )
+        }
     }
 
     private fun maybeStartQueuedFollowUp(context: Context, hybrid: HybridConfig?) {

@@ -633,8 +633,13 @@ fn compact_ws_delta_text(
 ) -> String {
     let last_step = latest_history_entry(history_json);
     let mut parts = Vec::new();
+    let step_label = if max_steps == 0 {
+        format!("第 {step} 步")
+    } else {
+        format!("第 {step}/{max_steps} 步")
+    };
     parts.push(format!(
-        "当前步骤：第 {step}/{max_steps} 步；截图分辨率：{}x{}（右下角({},{})，真机 {}x{}）。",
+        "当前步骤：{step_label}；截图分辨率：{}x{}（右下角({},{})，真机 {}x{}）。",
         sent.0,
         sent.1,
         sent.0.saturating_sub(1),
@@ -1226,8 +1231,13 @@ fn user_message_text(
         }
         _ => String::from("\n已执行步骤：无（这是第一步）。\n"),
     };
+    let step_label = if max_steps == 0 {
+        format!("第 {step} 步")
+    } else {
+        format!("第 {step}/{max_steps} 步")
+    };
     let mut out = format!(
-        "当前步骤：第 {step}/{max_steps} 步；截图分辨率：{}x{}（左上角(0,0)，右下角({},{})，对应真机 {}x{}）。\n用户指令：{task}\n{hist}",
+        "当前步骤：{step_label}；截图分辨率：{}x{}（左上角(0,0)，右下角({},{})，对应真机 {}x{}）。\n用户指令：{task}\n{hist}",
         sent.0,
         sent.1,
         sent.0.saturating_sub(1),

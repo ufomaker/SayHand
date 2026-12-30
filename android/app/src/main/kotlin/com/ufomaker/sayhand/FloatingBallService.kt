@@ -837,7 +837,10 @@ class FloatingBallService : Service() {
             else -> ""
         }
         val displayStrip = when {
-            agentRunning -> "执行 ${agentSt.step}/${agentSt.maxSteps}：${agentSt.lastAction.ifBlank { agentSt.lastReason }}"
+            agentRunning -> {
+                val stepTag = if (agentSt.maxSteps > 0) "${agentSt.step}/${agentSt.maxSteps}" else "第 ${agentSt.step} 步"
+                "执行 $stepTag：${agentSt.lastAction.ifBlank { agentSt.lastReason }}"
+            }
             isTranscribing -> "转写中 ${"%.1f".format(trElapsed)}/${trTimeout}s…"
             errNote.isNotEmpty() && !voiceRunning -> errNote
             agentSt.state == AgentRunner.STATE_DONE && agentSt.lastSummary.isNotBlank() -> "✓ ${agentSt.lastSummary}"
