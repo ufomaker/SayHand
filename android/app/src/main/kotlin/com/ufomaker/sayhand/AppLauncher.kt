@@ -416,6 +416,28 @@ object AppLauncher {
         return null
     }
 
+    fun getTopLaunchableAppNames(context: Context, maxCount: Int = 36): List<String> {
+        val apps = loadLaunchableApps(context, forceRefresh = false)
+        val result = mutableListOf<String>()
+        val seen = HashSet<String>()
+        for (alias in ALIAS_PACKAGES.keys) {
+            val target = findBestApp(context, alias, apps) ?: continue
+            val display = if (alias.length >= 2) alias else target.label
+            val key = display.lowercase()
+            if (seen.add(key)) {
+                result.add(display)
+                if (result.size >= maxCount) return result
+            }
+        }
+        for (app in apps) {
+            if (app.label.length in 2..12 && seen.add(app.labelLower)) {
+                result.add(app.label)
+                if (result.size >= maxCount) break
+            }
+        }
+        return result
+    }
+
     fun launchByName(context: Context, query: String): Pair<Boolean, String> {
         val (ok, labelOrErr, _) = launchByNameWithPackage(context, query)
         return ok to labelOrErr

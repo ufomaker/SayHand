@@ -59,6 +59,7 @@ object SayHandCore {
         sampleRate: Int,
     )
     external fun nativeUpdateKeepAliveStatus(batteryExempt: Boolean)
+    external fun nativeSetLaunchableApps(appsJson: String)
     external fun nativeStartVoiceSession(mode: String, sampleRate: Int): String
     external fun nativeStopVoiceSession(): String
     external fun nativeCancelTranscribe(): String

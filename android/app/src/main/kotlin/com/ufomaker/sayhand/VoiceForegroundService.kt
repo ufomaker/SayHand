@@ -254,6 +254,12 @@ class VoiceForegroundService : Service() {
                     serviceRunning = true,
                     sampleRate = actualRate,
                 )
+                if (mode == MODE_OPEN_MIC) {
+                    runCatching {
+                        val names = AppLauncher.getTopLaunchableAppNames(this, 36)
+                        SayHandCore.nativeSetLaunchableApps(org.json.JSONArray(names).toString())
+                    }
+                }
                 val startJson = SayHandCore.nativeStartVoiceSession(mode, actualRate)
                 val startObj = runCatching { org.json.JSONObject(startJson) }.getOrNull()
                 if (startObj != null && startObj.optString("state", "") == "error") {
@@ -570,6 +576,7 @@ class VoiceForegroundService : Service() {
         }
         miniCpmPumpThread = thread(name = "MiniCpmPump-$loopId", isDaemon = true) {
             var lastReplySeq = 0L
+            var lastEarlyAppSeq = 0L
             while (loopActive.get() && activeCaptureId.get() == loopId && currentMode == MODE_OPEN_MIC) {
                 try {
                     if (SayHandCore.nativeTakeMiniCpmInterruptFlag()) {
@@ -592,6 +599,17 @@ class VoiceForegroundService : Service() {
                     }
                     val st = org.json.JSONObject(SayHandCore.nativeVoiceStatus())
                     val vState = st.optString("state", "idle")
+                    val earlyAppSeq = st.optLong("early_open_app_seq", 0L)
+                    if (earlyAppSeq > lastEarlyAppSeq) {
+                        lastEarlyAppSeq = earlyAppSeq
+                        val earlyApp = st.optString("early_open_app", "").trim()
+                        if (earlyApp.isNotEmpty() && !AgentRunner.isRunning) {
+                            mainHandler.post {
+                                val (ok, label, pkg) = AppLauncher.launchByNameWithPackage(applicationContext, earlyApp)
+                                Log.i(TAG, "early_open_app ok=$ok app=$label($pkg) raw=$earlyApp seq=$earlyAppSeq")
+                            }
+                        }
+                    }
                     val trSeq = st.optLong("last_transcript_seq", 0L)
                     val trTxt = st.optString("last_transcript", "").trim()
                     if (trSeq > 0L && trTxt.isNotEmpty() && vState != "transcribing" && vState != "recording") {

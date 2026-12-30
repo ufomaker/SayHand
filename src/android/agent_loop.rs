@@ -1988,16 +1988,37 @@ fn should_try_ws(base_url: &str, on_plan: bool) -> bool {
     on_plan || u == OPENAI_URL.to_ascii_lowercase() || u.starts_with("wss://") || u.starts_with("ws://")
 }
 
-fn encode_frame(frame: &Frame, native_override: (u32, u32)) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
-    encode_frame_with_quality(frame, native_override, MAX_UPLOAD_HEIGHT, JPEG_QUALITY)
+struct PreEncodedFrame {
+    frame_ref: Arc<Frame>,
+    native_override: (u32, u32),
+    max_height: u32,
+    quality: u8,
+    jpeg: Vec<u8>,
+    sent: (u32, u32),
+    native: (u32, u32),
+}
+
+static PRE_ENCODED: OnceLock<Mutex<Option<PreEncodedFrame>>> = OnceLock::new();
+
+fn pre_encoded_slot() -> &'static Mutex<Option<PreEncodedFrame>> {
+    PRE_ENCODED.get_or_init(|| Mutex::new(None))
 }
 
 fn encode_frame_with_quality(
-    frame: &Frame,
+    frame: &Arc<Frame>,
     native_override: (u32, u32),
     max_height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
+    if let Ok(g) = pre_encoded_slot().lock()
+        && let Some(cached) = g.as_ref()
+        && Arc::ptr_eq(&cached.frame_ref, frame)
+        && cached.native_override == native_override
+        && cached.max_height == max_height
+        && cached.quality == quality
+    {
+        return Ok((cached.jpeg.clone(), cached.sent, cached.native));
+    }
     let sent = compute_upload_dimensions(frame.w, frame.h, max_height);
     let jpeg = frame.jpeg_in(quality, sent)?;
     let native = if native_override.0 > 0 && native_override.1 > 0 {
@@ -2005,7 +2026,46 @@ fn encode_frame_with_quality(
     } else {
         (frame.w, frame.h)
     };
+    if let Ok(mut g) = pre_encoded_slot().lock() {
+        *g = Some(PreEncodedFrame {
+            frame_ref: frame.clone(),
+            native_override,
+            max_height,
+            quality,
+            jpeg: jpeg.clone(),
+            sent,
+            native,
+        });
+    }
     Ok((jpeg, sent, native))
+}
+
+/// Asynchronously pre-encodes the latest captured frame at default fast upload resolution
+/// so the upcoming Step 1 planning call hits the `PRE_ENCODED` cache in ~0ms.
+pub fn preencode_latest_frame() {
+    let Some(frame) = crate::capture::frame_store().latest() else {
+        return;
+    };
+    let disp = displays::get_primary();
+    let native_override = if disp.w > 0 && disp.h > 0 {
+        (disp.w, disp.h)
+    } else {
+        (frame.w, frame.h)
+    };
+    if let Ok(g) = pre_encoded_slot().lock()
+        && let Some(cached) = g.as_ref()
+        && Arc::ptr_eq(&cached.frame_ref, &frame)
+        && cached.native_override == native_override
+        && cached.max_height == MAX_UPLOAD_HEIGHT
+        && cached.quality == JPEG_QUALITY
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("sayhand-preencode".into())
+        .spawn(move || {
+            let _ = encode_frame_with_quality(&frame, native_override, MAX_UPLOAD_HEIGHT, JPEG_QUALITY);
+        });
 }
 
 struct ExtraImage {
@@ -4769,5 +4829,39 @@ mod tests {
         );
         assert_eq!(poll_step_event(test_gen, 50), r#"{"type":"closed"}"#);
         assert!(stream_slot().lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn preencode_cache_reuses_same_frame_and_invalidates_new_frame() {
+        let mk_frame = |fill: u8| {
+            Arc::new(Frame {
+                w: 160,
+                h: 320,
+                bgra: vec![fill; 160 * 320 * 4],
+                x: 0,
+                y: 0,
+                display: 0,
+                at: Instant::now(),
+            })
+        };
+        let f1 = mk_frame(40);
+        let (j1a, s1a, n1a) = encode_frame_with_quality(&f1, (1080, 2160), MAX_UPLOAD_HEIGHT, JPEG_QUALITY).unwrap();
+        let (j1b, s1b, n1b) = encode_frame_with_quality(&f1, (1080, 2160), MAX_UPLOAD_HEIGHT, JPEG_QUALITY).unwrap();
+        assert_eq!(j1a, j1b);
+        assert_eq!(s1a, s1b);
+        assert_eq!(n1a, n1b);
+        {
+            let g = pre_encoded_slot().lock().unwrap();
+            assert!(g.as_ref().is_some_and(|c| Arc::ptr_eq(&c.frame_ref, &f1)));
+        }
+
+        // New Frame invalidates the cached Arc pointer and stores the new frame.
+        let f2 = mk_frame(200);
+        let (j2, _, _) = encode_frame_with_quality(&f2, (1080, 2160), MAX_UPLOAD_HEIGHT, JPEG_QUALITY).unwrap();
+        assert_ne!(j1a, j2);
+        {
+            let g = pre_encoded_slot().lock().unwrap();
+            assert!(g.as_ref().is_some_and(|c| Arc::ptr_eq(&c.frame_ref, &f2)));
+        }
     }
 }

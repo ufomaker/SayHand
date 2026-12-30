@@ -1,6 +1,20 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.22` / `versionCode=29`）
+## 当前状态（Android `android-port` 阶段 1 `v1.0.24` / `versionCode=31` 已完成，阶段 2 `v1.0.25` 进行中）
+- **阶段 1（`v1.0.24`, `versionCode=31`，零额外费用 Plan B）**：
+  - **帧预编码缓存**（`src/android/agent_loop.rs`）：新增基于 `Arc<Frame>` + `Arc::ptr_eq` 的 `PRE_ENCODED` 单帧缓存（防 ABA），新增异步 `preencode_latest_frame()`；
+  - **边听边开 App + 说话尾段预热**（`src/android/voice.rs`, `jni_bridge.rs`, `SayHandCore.kt`, `AppLauncher.kt`, `VoiceForegroundService.kt`）：将本机可启动 App 列表（默认常见 App 兜底）传入 `Live.apps`，处理 `ListenEv::App`（`addressed >= 0.6`, `sure >= 0.72`, 3s 同应用去重）在常开语音中提前本地拉起目标 App；在 `App`/`Decision`/`Handed`/PTT 停止时异步预热 WS 连接与预编码最新帧。
+  - **验证**：ARM64 真机（`cd9fbfc4`）单元测试 `27 passed; 0 failed`（新增 `preencode_cache_reuses_same_frame_and_invalidates_new_frame`、`early_open_app_threshold_and_cooldown_dedup`）。
+- **下一步（阶段 2 `v1.0.25`, `versionCode=32`）**：接入 **Gemini Live (`BidiGenerateContent`)** 全双工看屏 + 语音 + Function Calling + **GPT HD Hybrid 混合升级**模式，复用现有 `omni` / `hybrid` 管线。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.23` / `versionCode=30`，已推送 `origin` `f6c04ed`）
+- 静态 `system_prompt()` 修复 Prompt Cache 命中、180s 跨任务保活 WS `previous_response_id`、0-LLM 浏览器搜索直通（实测 **0.431s**）、复合指令本地前置开 App（**382–451ms**）、流式 `act` 边收边下发（`streamed=1`, `cached=2548`, 热 WS 首步 **2.71s** / 次步 `model=1940ms`）、常规步跳过 UI 树（`tree=0ms`）。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.22` / `versionCode=29`）
 - **针对真机录屏反馈完成两项核心修复与提速（"打开浏览器并搜索谷歌"耗时 >1 分钟 + 字幕弹窗堆叠旧历史 `答：`/`错：` 与误触发）**：
   1. **字幕弹窗精简与自动清空**（`SubtitleStore.kt`、`SubtitleOverlay.kt`、`FloatingBallService.kt`）：
      - 改为**仅保留当前一条**，新消息直接覆盖旧消息，不再堆叠历史记录；

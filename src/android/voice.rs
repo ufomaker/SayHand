@@ -34,6 +34,14 @@ const LIVE_BUFFER_STALE: Duration = Duration::from_millis(2500);
 /// Live decision thresholds aligned with desktop defaults (`config.rs`: gate=0.6, act_gate=0.6).
 const LIVE_ADDRESSED_GATE: f64 = 0.6;
 const LIVE_ACTIONABLE_GATE: f64 = 0.6;
+/// Confidence gate and per-app cooldown for mid-speech early `open_app` (`ListenEv::App`).
+const LIVE_EARLY_APP_SURE_GATE: f64 = 0.72;
+const EARLY_APP_COOLDOWN: Duration = Duration::from_secs(3);
+const DEFAULT_LIVE_APPS: &[&str] = &[
+    "微信", "QQ", "支付宝", "淘宝", "美团", "美团外卖", "京东", "拼多多",
+    "抖音", "小红书", "B站", "高德地图", "百度地图", "百度", "浏览器", "Chrome",
+    "夸克", "设置", "相机", "相册", "日历", "时钟", "计算器", "备忘录",
+];
 
 /// Drops stray single-character sounds and common filler words that should never launch an agent task.
 pub(crate) fn is_trivial_open_mic_noise(text: &str) -> bool {
@@ -90,6 +98,8 @@ pub struct VoiceStats {
     pub live_caption: String,
     pub live_reply_caption: String,
     pub live_reply_seq: u64,
+    pub early_open_app: String,
+    pub early_open_app_seq: u64,
     pub minicpm_session_id: String,
     pub minicpm_connect_ms: u64,
     pub minicpm_first_audio_ms: u64,
@@ -133,6 +143,8 @@ impl Default for VoiceStats {
             live_caption: String::new(),
             live_reply_caption: String::new(),
             live_reply_seq: 0,
+            early_open_app: String::new(),
+            early_open_app_seq: 0,
             minicpm_session_id: String::new(),
             minicpm_connect_ms: 0,
             minicpm_first_audio_ms: 0,
@@ -177,6 +189,8 @@ struct EngineInner {
     live_utterance_buf: String,
     live_last_heard_at: Option<Instant>,
     live_actionable_pending: bool,
+    last_early_app: Option<(String, Instant)>,
+    launchable_apps: Vec<String>,
     generation: u64,
     session_start: Option<Instant>,
 }
@@ -205,9 +219,34 @@ impl EngineInner {
             live_utterance_buf: String::new(),
             live_last_heard_at: None,
             live_actionable_pending: false,
+            last_early_app: None,
+            launchable_apps: Vec::new(),
             generation: 0,
             session_start: None,
         }
+    }
+
+    fn maybe_record_early_open_app(&mut self, name: &str, sure: f64, addressed: f64) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || addressed < LIVE_ADDRESSED_GATE
+            || sure < LIVE_EARLY_APP_SURE_GATE
+        {
+            return false;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if let Some((prev, at)) = &self.last_early_app
+            && prev == &key
+            && at.elapsed() < EARLY_APP_COOLDOWN
+        {
+            return false;
+        }
+        self.last_early_app = Some((key, Instant::now()));
+        self.stats.early_open_app = trimmed.to_string();
+        self.stats.early_open_app_seq += 1;
+        self.touch();
+        true
     }
 
     fn reset_open_mic_buffers(&mut self) {
@@ -381,6 +420,29 @@ fn make_transcribe_cfg(s: &settings::AndroidSettings) -> Transcribe {
     }
 }
 
+pub fn set_launchable_apps(apps_json: &str) {
+    let parsed: Vec<String> = serde_json::from_str::<Vec<String>>(apps_json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .collect();
+    let mut dedup = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for app in parsed {
+        let key = app.to_ascii_lowercase();
+        if seen.insert(key) {
+            dedup.push(app);
+            if dedup.len() >= 40 {
+                break;
+            }
+        }
+    }
+    if let Ok(mut g) = engine().lock() {
+        g.launchable_apps = dedup;
+    }
+}
+
 pub fn update_permissions(mic: String, notif: String, service_running: bool, sample_rate: u32) {
     if let Ok(mut g) = engine().lock() {
         g.stats.mic_permission = mic;
@@ -454,6 +516,8 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.stats.last_error.clear();
         g.stats.live_caption.clear();
         g.stats.live_reply_caption.clear();
+        g.stats.early_open_app.clear();
+        g.last_early_app = None;
         g.stats.minicpm_session_id.clear();
         g.stats.minicpm_connect_ms = 0;
         g.stats.minicpm_first_audio_ms = 0;
@@ -1031,13 +1095,19 @@ fn spawn_open_mic_listener(
                 return;
             }
         };
+        let apps_list: Vec<String> = engine()
+            .lock()
+            .ok()
+            .map(|g| g.launchable_apps.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_LIVE_APPS.iter().map(|s| s.to_string()).collect());
         let model = Live {
             model: cfg.live_model.clone(),
             watch: false,
             decide: "gpt-6-luna".into(),
             url: cfg.live_url.clone(),
             key_env: "VOICE_API_KEY".into(),
-            apps: Arc::default(),
+            apps: Arc::new(apps_list),
         };
         let (_notes_tx, notes_rx) = mpsc::unbounded_channel();
         let listener = Listener {
@@ -1052,94 +1122,115 @@ fn spawn_open_mic_listener(
         };
         listener
             .run(audio_rx, notes_rx, stop_rx, move |ev| {
-                let Ok(mut g) = engine().lock() else { return };
-                if g.generation != session_id {
-                    return;
-                }
-                match ev {
-                    ListenEv::Up { .. } => {
-                        g.stats.state = "listening".into();
-                        g.stats.network_active = true;
-                        g.stats.last_error.clear();
+                let mut should_warm = false;
+                {
+                    let Ok(mut g) = engine().lock() else { return };
+                    if g.generation != session_id {
+                        return;
                     }
-                    ListenEv::Heard { text, .. } => {
-                        if g.live_last_heard_at
-                            .is_some_and(|t| t.elapsed() >= LIVE_BUFFER_STALE)
-                            && !g.live_actionable_pending
-                        {
-                            g.live_utterance_buf.clear();
+                    match ev {
+                        ListenEv::Up { .. } => {
+                            g.stats.state = "listening".into();
+                            g.stats.network_active = true;
+                            g.stats.last_error.clear();
                         }
-                        g.live_utterance_buf.push_str(&text);
-                        g.live_last_heard_at = Some(Instant::now());
-                        g.stats.live_caption.push_str(&text);
-                        if g.stats.live_caption.chars().count() > 240 {
-                            let tail: String = g
-                                .stats
-                                .live_caption
-                                .chars()
-                                .rev()
-                                .take(240)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect();
-                            g.stats.live_caption = tail;
-                        }
-                    }
-                    ListenEv::Decision {
-                        addressed,
-                        actionable,
-                        ..
-                    } => {
-                        if addressed >= LIVE_ADDRESSED_GATE && actionable >= LIVE_ACTIONABLE_GATE {
-                            g.live_actionable_pending = true;
-                            if g.live_last_heard_at.is_none() {
-                                g.live_last_heard_at = Some(Instant::now());
+                        ListenEv::Heard { text, .. } => {
+                            if g.live_last_heard_at
+                                .is_some_and(|t| t.elapsed() >= LIVE_BUFFER_STALE)
+                                && !g.live_actionable_pending
+                            {
+                                g.live_utterance_buf.clear();
+                            }
+                            g.live_utterance_buf.push_str(&text);
+                            g.live_last_heard_at = Some(Instant::now());
+                            g.stats.live_caption.push_str(&text);
+                            if g.stats.live_caption.chars().count() > 240 {
+                                let tail: String = g
+                                    .stats
+                                    .live_caption
+                                    .chars()
+                                    .rev()
+                                    .take(240)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect();
+                                g.stats.live_caption = tail;
                             }
                         }
-                    }
-                    ListenEv::Handed { .. } => {
-                        let ready = !g.live_utterance_buf.trim().is_empty()
-                            && (g.live_actionable_pending
-                                || !is_trivial_open_mic_noise(&g.live_utterance_buf));
-                        if ready {
-                            let _ = g.flush_live_utterance_if_ready(true);
-                        } else {
-                            g.live_utterance_buf.clear();
-                            g.stats.live_caption.clear();
-                            g.live_last_heard_at = None;
-                            g.live_actionable_pending = false;
+                        ListenEv::App {
+                            name,
+                            sure,
+                            addressed,
+                            ..
+                        } => {
+                            if g.maybe_record_early_open_app(&name, sure, addressed) {
+                                should_warm = true;
+                            }
                         }
-                    }
-                    ListenEv::Words { text, .. } => {
-                        let _ = g.commit_open_mic_command(&text);
-                    }
-                    ListenEv::Warn(w) => {
-                        g.stats.last_error = settings::redact_text(&w);
-                    }
-                    ListenEv::Down { error } => {
-                        g.stats.network_active = false;
-                        g.open_mic_tx = None;
-                        g.open_mic_stop = None;
-                        g.reset_open_mic_buffers();
-                        if let Some(err) = error {
-                            // Keep local VAD + Transcriber listening alive when Live fails/times out.
-                            let safe_err = settings::redact_text(&err);
-                            if g.stats.mode == "open_mic" && g.stats.service_running {
-                                g.stats.state = "listening_local".into();
-                                g.stats.last_error = format!("Live 连接失败（已切本地 VAD 转写）：{safe_err}");
+                        ListenEv::Decision {
+                            addressed,
+                            actionable,
+                            ..
+                        } => {
+                            if addressed >= LIVE_ADDRESSED_GATE
+                                && actionable >= LIVE_ACTIONABLE_GATE
+                            {
+                                g.live_actionable_pending = true;
+                                should_warm = true;
+                                if g.live_last_heard_at.is_none() {
+                                    g.live_last_heard_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                        ListenEv::Handed { .. } => {
+                            should_warm = true;
+                            let ready = !g.live_utterance_buf.trim().is_empty()
+                                && (g.live_actionable_pending
+                                    || !is_trivial_open_mic_noise(&g.live_utterance_buf));
+                            if ready {
+                                let _ = g.flush_live_utterance_if_ready(true);
                             } else {
-                                g.stats.state = "error".into();
-                                g.stats.last_error = safe_err;
+                                g.live_utterance_buf.clear();
+                                g.stats.live_caption.clear();
+                                g.live_last_heard_at = None;
+                                g.live_actionable_pending = false;
                             }
-                        } else if g.stats.mode == "open_mic" {
-                            g.stats.state = "idle".into();
-                            g.stats.mode = "idle".into();
                         }
+                        ListenEv::Words { text, .. } => {
+                            let _ = g.commit_open_mic_command(&text);
+                        }
+                        ListenEv::Warn(w) => {
+                            g.stats.last_error = settings::redact_text(&w);
+                        }
+                        ListenEv::Down { error } => {
+                            g.stats.network_active = false;
+                            g.open_mic_tx = None;
+                            g.open_mic_stop = None;
+                            g.reset_open_mic_buffers();
+                            if let Some(err) = error {
+                                // Keep local VAD + Transcriber listening alive when Live fails/times out.
+                                let safe_err = settings::redact_text(&err);
+                                if g.stats.mode == "open_mic" && g.stats.service_running {
+                                    g.stats.state = "listening_local".into();
+                                    g.stats.last_error = format!("Live 连接失败（已切本地 VAD 转写）：{safe_err}");
+                                } else {
+                                    g.stats.state = "error".into();
+                                    g.stats.last_error = safe_err;
+                                }
+                            } else if g.stats.mode == "open_mic" {
+                                g.stats.state = "idle".into();
+                                g.stats.mode = "idle".into();
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    g.touch();
                 }
-                g.touch();
+                if should_warm {
+                    crate::android::agent_loop::warm_ws_line();
+                    crate::android::agent_loop::preencode_latest_frame();
+                }
             })
             .await;
     });
@@ -1363,6 +1454,8 @@ pub fn stop_session() -> VoiceStats {
     }
 
     if mode == "ptt" && transcriber::speaks(&samples) {
+        crate::android::agent_loop::warm_ws_line();
+        crate::android::agent_loop::preencode_latest_frame();
         let cfg = settings::current();
         spawn_transcribe_job(session_id, cfg, samples, true);
     }
@@ -1806,5 +1899,27 @@ mod tests {
             assert!(inner.commit_open_mic_command(real), "must dispatch {real:?}");
         }
         assert_eq!(inner.stats.last_transcript_seq, 3);
+    }
+
+    #[test]
+    fn early_open_app_threshold_and_cooldown_dedup() {
+        let mut inner = EngineInner::new();
+        assert!(!inner.maybe_record_early_open_app("none", 0.99, 0.99));
+        assert!(!inner.maybe_record_early_open_app("微信", 0.65, 0.90));
+        assert!(!inner.maybe_record_early_open_app("微信", 0.90, 0.50));
+        assert_eq!(inner.stats.early_open_app_seq, 0);
+
+        assert!(inner.maybe_record_early_open_app("Chrome", 0.85, 0.78));
+        assert_eq!(inner.stats.early_open_app, "Chrome");
+        assert_eq!(inner.stats.early_open_app_seq, 1);
+
+        // Same app (case-insensitive) within cooldown is deduplicated
+        assert!(!inner.maybe_record_early_open_app("chrome", 0.95, 0.95));
+        assert_eq!(inner.stats.early_open_app_seq, 1);
+
+        // Different app is allowed immediately
+        assert!(inner.maybe_record_early_open_app("微信", 0.82, 0.75));
+        assert_eq!(inner.stats.early_open_app, "微信");
+        assert_eq!(inner.stats.early_open_app_seq, 2);
     }
 }

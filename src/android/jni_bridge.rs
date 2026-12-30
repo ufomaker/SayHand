@@ -203,6 +203,20 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateKeepAli
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetLaunchableApps<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    apps_json: JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let json = jstr_opt(env, &apps_json)?;
+        voice::set_launchable_apps(&json);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartVoiceSession<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
