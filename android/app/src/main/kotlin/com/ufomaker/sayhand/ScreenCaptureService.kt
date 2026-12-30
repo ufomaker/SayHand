@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -18,12 +19,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Foreground service hosting Android MediaProjection capture (A1).
+ * Foreground service hosting Android MediaProjection capture.
  *
  * Strictly follows Android 14+ (API 34-36) ordering:
  * 1. `startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)`
@@ -31,8 +33,10 @@ import kotlin.math.roundToInt
  * 3. `mediaProjection.registerCallback(...)`
  * 4. `mediaProjection.createVirtualDisplay(...)`
  *
- * Captured `RGBA_8888` frames are forwarded to Rust `FrameStore` via `nativePushRgbaFrame`,
- * where they are validated and converted to tightly-packed BGRA.
+ * Improvements adapted from Joyride (fundotinc/joyride v0.1.30, MIT License, Copyright (c) 2026 Thomas Dimson):
+ * - Monotonic timestamps (`SystemClock.elapsedRealtime()`) so clock jumps never stall capture.
+ * - Even-aligned dimensions and epoch-fenced resize on rotation without restarting MediaProjection.
+ * - Static-screen keepalive heartbeat (`1000ms`) so downstream consumers never wait on a screen change.
  */
 class ScreenCaptureService : Service() {
 
@@ -42,7 +46,45 @@ class ScreenCaptureService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var reusableDirectBuf: ByteBuffer? = null
+    private var lastFrameBuf: ByteBuffer? = null
+    private var lastFrameW: Int = 0
+    private var lastFrameH: Int = 0
+    private var lastFrameRowStride: Int = 0
+    private var lastFramePixelStride: Int = 4
     private var lastFramePushMs: Long = 0L
+    @Volatile private var resizeEpoch: Long = 0L
+
+    private val keepaliveRunnable = object : Runnable {
+        override fun run() {
+            if (!isCapturing || !SayHandCore.isLoaded) return
+            val handler = captureHandler ?: return
+            val now = SystemClock.elapsedRealtime()
+            val buf = lastFrameBuf
+            if (buf != null && lastFrameW > 0 && lastFrameH > 0 && now - lastFramePushMs >= STATIC_KEEPALIVE_MS) {
+                try {
+                    buf.rewind()
+                    val count = SayHandCore.nativePushRgbaFrame(
+                        w = lastFrameW,
+                        h = lastFrameH,
+                        rowStride = lastFrameRowStride,
+                        pixelStride = lastFramePixelStride,
+                        buffer = buf,
+                        offset = 0,
+                        displayX = 0,
+                        displayY = 0,
+                        displayIndex = 0,
+                    )
+                    if (count >= 0) {
+                        lastFramePushMs = now
+                        lastCaptureElapsedMs = now
+                        framesCaptured = count
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            handler.postDelayed(this, STATIC_KEEPALIVE_MS)
+        }
+    }
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -52,6 +94,146 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!isCapturing) return
+        val handler = captureHandler ?: return
+        val vd = virtualDisplay ?: return
+        val (capW, capH, dpi) = computeEvenCaptureSize()
+        if (capW == captureWidth && capH == captureHeight) return
+        val epoch = ++resizeEpoch
+        handler.post {
+            if (!isCapturing || epoch != resizeEpoch) return@post
+            try {
+                // Retire previous static frame before changing format (ResizeFence pattern).
+                lastFrameBuf = null
+                lastFrameW = 0
+                lastFrameH = 0
+                val newReader = createConfiguredImageReader(capW, capH, handler, epoch)
+                vd.resize(capW, capH, dpi)
+                vd.surface = newReader.surface
+                val oldReader = imageReader
+                imageReader = newReader
+                captureWidth = capW
+                captureHeight = capH
+                try {
+                    oldReader?.setOnImageAvailableListener(null, null)
+                    oldReader?.close()
+                } catch (_: Throwable) {
+                }
+                notifyStateChanged()
+            } catch (t: Throwable) {
+                lastError = "录屏分辨率旋转适配失败: ${t.javaClass.simpleName}: ${t.message}"
+                notifyStateChanged()
+            }
+        }
+    }
+
+    private fun computeEvenCaptureSize(): Triple<Int, Int, Int> {
+        val (rawW, rawH, dpi) = SayHandCore.getScreenMetrics(this)
+        val maxEdge = MAX_CAPTURE_EDGE.toFloat()
+        val scale = if (max(rawW, rawH) > MAX_CAPTURE_EDGE) {
+            maxEdge / max(rawW, rawH).toFloat()
+        } else {
+            1f
+        }
+        val capW = ((rawW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+        val capH = ((rawH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+        return Triple(capW, capH, dpi)
+    }
+
+    private fun createConfiguredImageReader(
+        capW: Int,
+        capH: Int,
+        handler: Handler,
+        epoch: Long,
+    ): ImageReader {
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        reader.setOnImageAvailableListener({ r ->
+            if (epoch != resizeEpoch) return@setOnImageAvailableListener
+            val image = try {
+                r.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return@setOnImageAvailableListener
+            try {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastFramePushMs < MIN_FRAME_INTERVAL_MS) {
+                    return@setOnImageAvailableListener
+                }
+                val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
+                val srcBuf = plane.buffer
+                val offset = srcBuf.position()
+                val directBuf: ByteBuffer
+                val directOffset: Int
+                if (srcBuf.isDirect) {
+                    directBuf = srcBuf
+                    directOffset = offset
+                } else {
+                    val rem = srcBuf.remaining()
+                    var tmp = reusableDirectBuf
+                    if (tmp == null || tmp.capacity() < rem) {
+                        tmp = ByteBuffer.allocateDirect(rem)
+                        reusableDirectBuf = tmp
+                    }
+                    tmp.clear()
+                    val copy = srcBuf.duplicate()
+                    tmp.put(copy)
+                    tmp.flip()
+                    directBuf = tmp
+                    directOffset = 0
+                }
+
+                // Cache latest RGBA frame for static-screen keepalive replay.
+                val rem = srcBuf.remaining()
+                var keep = lastFrameBuf
+                if (keep == null || keep.capacity() < rem) {
+                    keep = ByteBuffer.allocateDirect(rem)
+                    lastFrameBuf = keep
+                }
+                keep.clear()
+                keep.put(srcBuf.duplicate())
+                keep.flip()
+                lastFrameW = image.width
+                lastFrameH = image.height
+                lastFrameRowStride = plane.rowStride
+                lastFramePixelStride = plane.pixelStride
+
+                if (SayHandCore.isLoaded) {
+                    val count = SayHandCore.nativePushRgbaFrame(
+                        w = image.width,
+                        h = image.height,
+                        rowStride = plane.rowStride,
+                        pixelStride = plane.pixelStride,
+                        buffer = directBuf,
+                        offset = directOffset,
+                        displayX = 0,
+                        displayY = 0,
+                        displayIndex = 0,
+                    )
+                    if (count >= 0) {
+                        lastFramePushMs = now
+                        lastCaptureElapsedMs = now
+                        framesCaptured = count
+                        captureWidth = image.width
+                        captureHeight = image.height
+                        lastError = ""
+                        if (count == 1L || count % 10L == 0L) {
+                            notifyStateChanged()
+                        }
+                    } else {
+                        lastError = "FrameStore 写入失败"
+                    }
+                }
+            } catch (t: Throwable) {
+                lastError = "取帧异常: ${t.javaClass.simpleName}: ${t.message}"
+            } finally {
+                image.close()
+            }
+        }, handler)
+        return reader
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -113,15 +295,7 @@ class ScreenCaptureService : Service() {
                 ?: throw IllegalStateException("getMediaProjection returned null")
             mediaProjection = projection
 
-            val (rawW, rawH, dpi) = SayHandCore.getScreenMetrics(this)
-            val maxEdge = MAX_CAPTURE_EDGE.toFloat()
-            val scale = if (max(rawW, rawH) > MAX_CAPTURE_EDGE) {
-                maxEdge / max(rawW, rawH).toFloat()
-            } else {
-                1f
-            }
-            val capW = (rawW * scale).roundToInt().coerceAtLeast(1)
-            val capH = (rawH * scale).roundToInt().coerceAtLeast(1)
+            val (capW, capH, dpi) = computeEvenCaptureSize()
             captureWidth = capW
             captureHeight = capH
 
@@ -133,73 +307,9 @@ class ScreenCaptureService : Service() {
             // Required on API 34+ before createVirtualDisplay().
             projection.registerCallback(projectionCallback, handler)
 
-            val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+            val epoch = ++resizeEpoch
+            val reader = createConfiguredImageReader(capW, capH, handler, epoch)
             imageReader = reader
-            reader.setOnImageAvailableListener({ r ->
-                val image = try {
-                    r.acquireLatestImage()
-                } catch (_: Throwable) {
-                    null
-                } ?: return@setOnImageAvailableListener
-                try {
-                    val now = System.currentTimeMillis()
-                    if (now - lastFramePushMs < MIN_FRAME_INTERVAL_MS) {
-                        return@setOnImageAvailableListener
-                    }
-                    val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                    val srcBuf = plane.buffer
-                    val offset = srcBuf.position()
-                    val directBuf: ByteBuffer
-                    val directOffset: Int
-                    if (srcBuf.isDirect) {
-                        directBuf = srcBuf
-                        directOffset = offset
-                    } else {
-                        val rem = srcBuf.remaining()
-                        var tmp = reusableDirectBuf
-                        if (tmp == null || tmp.capacity() < rem) {
-                            tmp = ByteBuffer.allocateDirect(rem)
-                            reusableDirectBuf = tmp
-                        }
-                        tmp.clear()
-                        val copy = srcBuf.duplicate()
-                        tmp.put(copy)
-                        tmp.flip()
-                        directBuf = tmp
-                        directOffset = 0
-                    }
-
-                    if (SayHandCore.isLoaded) {
-                        val count = SayHandCore.nativePushRgbaFrame(
-                            w = image.width,
-                            h = image.height,
-                            rowStride = plane.rowStride,
-                            pixelStride = plane.pixelStride,
-                            buffer = directBuf,
-                            offset = directOffset,
-                            displayX = 0,
-                            displayY = 0,
-                            displayIndex = 0,
-                        )
-                        if (count >= 0) {
-                            lastFramePushMs = now
-                            framesCaptured = count
-                            captureWidth = image.width
-                            captureHeight = image.height
-                            lastError = ""
-                            if (count == 1L || count % 10L == 0L) {
-                                notifyStateChanged()
-                            }
-                        } else {
-                            lastError = "FrameStore 写入失败"
-                        }
-                    }
-                } catch (t: Throwable) {
-                    lastError = "取帧异常: ${t.javaClass.simpleName}: ${t.message}"
-                } finally {
-                    image.close()
-                }
-            }, handler)
 
             virtualDisplay = projection.createVirtualDisplay(
                 "SayHandVirtualDisplay",
@@ -214,6 +324,7 @@ class ScreenCaptureService : Service() {
 
             isCapturing = true
             lastError = ""
+            handler.postDelayed(keepaliveRunnable, STATIC_KEEPALIVE_MS)
             SayHandCore.syncRuntimeState(this)
             notifyStateChanged()
         } catch (t: Throwable) {
@@ -231,6 +342,11 @@ class ScreenCaptureService : Service() {
     ) {
         val wasCapturing = isCapturing
         isCapturing = false
+        resizeEpoch++
+        captureHandler?.removeCallbacks(keepaliveRunnable)
+        lastFrameBuf = null
+        lastFrameW = 0
+        lastFrameH = 0
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -344,7 +460,8 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "sayhand_screen_capture"
         private const val NOTIFICATION_ID = 1001
         private const val MAX_CAPTURE_EDGE = 1280
-        private const val MIN_FRAME_INTERVAL_MS = 200L // ~5 fps max for A1
+        private const val MIN_FRAME_INTERVAL_MS = 200L // ~5 fps max
+        private const val STATIC_KEEPALIVE_MS = 1_000L // Joyride FrameKeepalive interval
 
         @Volatile
         var isCapturing: Boolean = false
@@ -352,6 +469,10 @@ class ScreenCaptureService : Service() {
 
         @Volatile
         var framesCaptured: Long = 0L
+            private set
+
+        @Volatile
+        var lastCaptureElapsedMs: Long = 0L
             private set
 
         @Volatile

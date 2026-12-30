@@ -614,7 +614,6 @@ fn spawn_minicpm_listener(
                                 g.stats.live_reply_caption = ft;
                                 g.stats.live_reply_seq += 1;
                             }
-                            g.stats.last_transcript = g.stats.live_reply_caption.clone();
                         }
                     }
                     DuplexEvent::Interrupt => {

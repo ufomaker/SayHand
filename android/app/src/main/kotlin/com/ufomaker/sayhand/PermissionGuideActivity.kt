@@ -37,6 +37,7 @@ class PermissionGuideActivity : Activity() {
     private lateinit var contentColumn: LinearLayout
     private var noticeMessage: String = ""
     private var noticeIsError: Boolean = false
+    private var awaitingA11yReturn: Boolean = false
 
     private data class StepItem(
         val id: String,
@@ -75,6 +76,22 @@ class PermissionGuideActivity : Activity() {
     override fun onResume() {
         super.onResume()
         SayHandCore.syncRuntimeState(this)
+        if (awaitingA11yReturn) {
+            awaitingA11yReturn = false
+            val st = SayHandAccessibilityService.statusString(this)
+            when (st) {
+                SayHandAccessibilityService.STATUS_ENABLED ->
+                    setNotice("无障碍服务已连接就绪", isError = false)
+                SayHandAccessibilityService.STATUS_ENABLED_NOT_BOUND ->
+                    setNotice("无障碍开关已打开，系统正在绑定服务（通常 1~5 秒内自动就绪）", isError = false)
+                else -> if (SayHandAccessibilityService.isRestrictedSettingsLikely()) {
+                    setNotice(
+                        "从无障碍设置返回仍未开启：若开关灰置/受限，请先点下方「应用信息」→ 右上角 ⋮ →「允许受限设置」，再回来开启无障碍。",
+                        isError = true,
+                    )
+                }
+            }
+        }
         render()
     }
 
@@ -208,7 +225,11 @@ class PermissionGuideActivity : Activity() {
                 },
                 granted = hasA11y,
                 actionLabel = if (hasA11y) "已开启" else "去开启",
-                onAction = { runNav(KeepAliveHelper.openAccessibilitySettings(this)) },
+                onAction = {
+                    val res = KeepAliveHelper.openAccessibilitySettings(this)
+                    if (res.first) awaitingA11yReturn = true
+                    runNav(res)
+                },
             ),
             StepItem(
                 id = "battery",

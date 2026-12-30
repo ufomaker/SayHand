@@ -1209,23 +1209,21 @@ pub fn parse_server_event(
                 .or_else(|| event.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let retryable = matches!(code, "queue_full" | "worker_busy");
             let formatted = if msg.is_empty() {
                 format!("MiniCPM 错误: {code}")
             } else {
                 format!("MiniCPM 错误 ({code}): {msg}")
             };
-            if retryable {
-                out.push(DuplexEvent::Closed {
-                    reason: code.to_string(),
-                    error: Some(formatted),
-                });
-            } else {
-                out.push(DuplexEvent::Closed {
-                    reason: code.to_string(),
-                    error: Some(formatted),
-                });
-            }
+            // Non-retryable protocol/auth errors map straight to fatal; transient codes stay retryable.
+            let close_reason = match code {
+                "input_mode_error" | "tool_result_error" | "invalid_api_key" | "unauthorized"
+                | "forbidden" | "insufficient_balance" | "quota_exceeded" => "input_mode_error",
+                other => other,
+            };
+            out.push(DuplexEvent::Closed {
+                reason: close_reason.to_string(),
+                error: Some(formatted),
+            });
         }
         "session.closed" => {
             let reason = event

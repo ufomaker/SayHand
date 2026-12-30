@@ -767,6 +767,7 @@ class MainActivity : Activity() {
 
         val isPtt = pttTouching || (VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_PTT)
         val isOpen = VoiceForegroundService.isRunning && VoiceForegroundService.currentMode == VoiceForegroundService.MODE_OPEN_MIC
+        val isMuted = isOpen && VoiceForegroundService.isMuted
 
         // 3. Status Pill
         val (stLabel, stColor) = when {
@@ -777,7 +778,8 @@ class MainActivity : Activity() {
             state == "error" -> "转写失败" to COLOR_FAIL
             agentSt.state == AgentRunner.STATE_ERROR -> "执行失败" to COLOR_FAIL
             agentSt.state == AgentRunner.STATE_DONE -> "已完成" to COLOR_ACCENT
-            state == "connecting" -> "连接语音…" to COLOR_PENDING
+            state == "connecting" -> if (isMuted) "连接中（已静音）" to COLOR_WARN else "连接语音…" to COLOR_PENDING
+            isOpen && isMuted -> "已静音" to COLOR_WARN
             isOpen && state == "listening" -> "实时聆听" to COLOR_ACCENT
             isOpen -> "本地拾音" to COLOR_WARN
             nextMissing != null -> "待授权 $readyCount/5" to COLOR_WARN
@@ -821,10 +823,18 @@ class MainActivity : Activity() {
                 COLOR_FAIL,
             )
             isOpen -> Sextuple(
-                if (state == "listening") "实时聆听中" else "本地拾音监听",
-                "点下方「停止常开」结束",
-                "聆听中",
-                if (state == "listening") "Live" else "本地",
+                when {
+                    isMuted -> "已静音（会话保持）"
+                    state == "listening" -> "实时聆听中"
+                    else -> "本地拾音监听"
+                },
+                if (isMuted) "在悬浮球取消静音继续对话 · 点下方结束" else "点下方「停止常开」结束",
+                if (isMuted) "已静音" else "聆听中",
+                when {
+                    isMuted -> "静音"
+                    state == "listening" -> "Live"
+                    else -> "本地"
+                },
                 COLOR_ORB_OPEN,
                 COLOR_WARN,
             )

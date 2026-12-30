@@ -169,10 +169,16 @@ class SubtitleOverlay(
             // Critical Android 12+ / HyperOS fix: keep <= maximumObscuringOpacityForTouch
             // so touches landing on the subtitle text always pass through cleanly.
             alpha = SayHandTheme.maxTouchThroughAlpha(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
 
         handleView = buildHandleView()
-        bodyView = buildBodyView()
+        bodyView = buildBodyView().apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
     }
 
     private fun attachWindowsIfNeeded() {

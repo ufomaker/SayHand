@@ -60,6 +60,7 @@ class FloatingBallService : Service() {
     private lateinit var statusQuota: TextView
     private lateinit var statusTranscript: TextView
     private lateinit var openMicBtn: Button
+    private lateinit var muteBtn: Button
 
     private val handler = Handler(Looper.getMainLooper())
     private var snapAnimator: ValueAnimator? = null
@@ -422,6 +423,10 @@ class FloatingBallService : Service() {
             }
             updateStatusText()
         }
+        muteBtn = smallBtn("静音", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            VoiceForegroundService.setMuted(!VoiceForegroundService.isMuted)
+            updateStatusText()
+        }.apply { visibility = View.GONE }
         val settingsBtn = smallBtn("设置", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
             setExpanded(false)
             val res = KeepAliveHelper.safeStartActivity(
@@ -431,8 +436,9 @@ class FloatingBallService : Service() {
             )
             if (!res.first) showShortToast(res.second)
         }
-        row1.addView(openMicBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f).apply { marginEnd = dp(6) })
-        row1.addView(settingsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row1.addView(openMicBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginEnd = dp(6) })
+        row1.addView(muteBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        row1.addView(settingsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f))
         panel.addView(row1)
 
         val row2 = LinearLayout(this).apply {
@@ -817,7 +823,15 @@ class FloatingBallService : Service() {
         }
 
         val isOpenMic = voiceRunning && voiceMode == VoiceForegroundService.MODE_OPEN_MIC
+        val isMutedNow = isOpenMic && VoiceForegroundService.isMuted
         val isPtt = pttActiveByBall || (voiceRunning && voiceMode == VoiceForegroundService.MODE_PTT)
+
+        if (::muteBtn.isInitialized) {
+            muteBtn.visibility = if (isOpenMic) View.VISIBLE else View.GONE
+            muteBtn.text = if (isMutedNow) "取消静音" else "静音"
+            muteBtn.setTextColor(if (isMutedNow) COLOR_WARN else COLOR_TEXT_PRIMARY)
+            (muteBtn.background as? GradientDrawable)?.setColor(if (isMutedNow) SayHandTheme.WARN_BG else COLOR_CHIP_BG)
+        }
 
         if (isPtt) {
             val tipText = "松开执行 · ${"%.1f".format(pttSecs)}s"
@@ -852,6 +866,7 @@ class FloatingBallService : Service() {
             isPtt -> "说"
             isTranscribing -> "转"
             agentRunning -> "${agentSt.step.coerceAtLeast(1)}"
+            isMutedNow -> "静"
             isOpenMic -> "听"
             else -> "SH"
         }

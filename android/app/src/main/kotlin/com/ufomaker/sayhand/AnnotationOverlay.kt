@@ -9,6 +9,7 @@ import android.graphics.PathMeasure
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -56,9 +57,16 @@ class AnnotationOverlay(
             x = 0
             y = 0
             alpha = SayHandTheme.maxTouchThroughAlpha(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         try {
-            // Stay GONE when no annotations exist so zero full-screen overlay blocks normal touch.
+            // Stay GONE when idle and invisible to accessibility trees (adapted from Joyride SkydiveOverlays).
+            view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             view.visibility = View.GONE
             windowManager.addView(view, params)
             attached = true

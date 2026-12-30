@@ -902,6 +902,57 @@ async fn read_responses_body(resp: reqwest::Response) -> Result<String> {
     Ok(text)
 }
 
+fn classify_http_error(status: reqwest::StatusCode, body: &str, api_label: &str) -> String {
+    let code = status.as_u16();
+    let lower = body.to_ascii_lowercase();
+    let is_quota = lower.contains("usage_limit_reached")
+        || lower.contains("rate_limit_exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("billing_hard_limit_reached")
+        || lower.contains("quota exceeded");
+    if code == 402 || (code == 429 && lower.contains("insufficient_quota")) {
+        return format!("额度或余额不足（{api_label} HTTP {code}），请检查账号额度或切换渠道");
+    }
+    if code == 429 || is_quota {
+        return format!("已达使用额度上限或触发限流（{api_label} HTTP {code}），请稍后重试或切换模型渠道");
+    }
+    if code == 401 {
+        return format!("鉴权失败（{api_label} HTTP 401）：API Key 无效或 ChatGPT 登录已过期，请在设置中更新");
+    }
+    if code == 403 {
+        return format!("无权限访问该模型或账号受限（{api_label} HTTP 403），请检查模型权限或切换账号");
+    }
+    if code == 404 {
+        return format!("接口地址或模型不存在（{api_label} HTTP 404），请检查 Base URL 与模型名");
+    }
+    if (500..=599).contains(&code) {
+        return format!("服务端临时异常（{api_label} HTTP {code}），请稍后重试");
+    }
+    if lower.contains("<html") {
+        return format!("{api_label} HTTP {code}：网关返回网页错误页，请检查代理或接口地址");
+    }
+    let snippet: String = body.trim().chars().take(180).collect();
+    if snippet.is_empty() {
+        format!("{api_label} HTTP {code} 请求失败")
+    } else {
+        format!("{api_label} HTTP {code}: {snippet}")
+    }
+}
+
+fn classify_transport_error(err: &reqwest::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if err.is_timeout() || lower.contains("timed out") {
+        "连接模型超时，请检查网络/VPN/网关是否可达".into()
+    } else if err.is_connect() || lower.contains("connection refused") || lower.contains("dns") {
+        format!("连接模型失败（网络或网关不可达）：{raw}")
+    } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
+        format!("TLS/证书握手失败，请检查代理或系统时间：{raw}")
+    } else {
+        format!("网络请求失败：{raw}")
+    }
+}
+
 async fn call_model_step(
     http: &reqwest::Client,
     auth: &Auth,
@@ -962,13 +1013,10 @@ async fn call_model_step(
             }
             let body_text = resp.text().await.unwrap_or_default();
             if auth.plan().is_some() || !matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
-                bail!(
-                    "HTTP {st}: {}",
-                    body_text.chars().take(300).collect::<String>()
-                );
+                bail!("{}", classify_http_error(st, &body_text, "Responses"));
             }
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => bail!("{}", classify_transport_error(&e)),
     }
 
     let chat_url = at(base_url, "chat/completions");
@@ -994,14 +1042,12 @@ async fn call_model_step(
         .header(CONTENT_TYPE, "application/json")
         .body(chat_body.to_string())
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", classify_transport_error(&e)))?;
     let st = r.status();
     let body_text = r.text().await.unwrap_or_default();
     if !st.is_success() {
-        bail!(
-            "Chat Completions HTTP {st}: {}",
-            body_text.chars().take(300).collect::<String>()
-        );
+        bail!("{}", classify_http_error(st, &body_text, "Chat Completions"));
     }
     let (dec, usage) = extract_from_chat_text(&body_text, sent, native)?;
     Ok((dec, "chat_completions".into(), usage))
@@ -1188,6 +1234,28 @@ pub fn plan_step_blocking(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn classifies_http_errors_clearly() {
+        let m401 = classify_http_error(reqwest::StatusCode::UNAUTHORIZED, r#"{"error":"bad key"}"#, "Responses");
+        assert!(m401.contains("鉴权失败"), "{m401}");
+        let m402 = classify_http_error(reqwest::StatusCode::PAYMENT_REQUIRED, "", "Responses");
+        assert!(m402.contains("额度或余额不足"), "{m402}");
+        let m429 = classify_http_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"usage_limit_reached"}}"#,
+            "Responses",
+        );
+        assert!(m429.contains("额度上限") || m429.contains("限流"), "{m429}");
+        let m_quota = classify_http_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            "Chat Completions",
+        );
+        assert!(m_quota.contains("额度或余额不足"), "{m_quota}");
+        let m_html = classify_http_error(reqwest::StatusCode::BAD_REQUEST, "<html>502</html>", "Responses");
+        assert!(m_html.contains("网页错误页"), "{m_html}");
+    }
 
     #[test]
     fn parses_and_maps_coordinates_from_screenshot_to_native() {

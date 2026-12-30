@@ -3,6 +3,7 @@ package com.ufomaker.sayhand
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -158,6 +159,57 @@ object AgentRunner {
         }
         val a11y = SayHandAccessibilityService.instance
         if (a11y == null) {
+            val enabledInSettings = SayHandAccessibilityService.isEnabledInSettings(context)
+            if (enabledInSettings) {
+                // Transient enabled_not_bound window (e.g. right after APK update or HyperOS wake):
+                // wait up to ControlsWait.RECONNECT_MS and resume once connected (adapted from Joyride).
+                val appCtx = context.applicationContext
+                val myWaitRun = runSeq.incrementAndGet()
+                cancelled.set(false)
+                updateStatus(
+                    Status(
+                        state = STATE_RUNNING,
+                        task = cleaned,
+                        step = 0,
+                        maxSteps = maxSteps.coerceIn(1, 30),
+                        lastReason = "等待无障碍服务重新连接…",
+                    ),
+                )
+                workerThread = thread(name = "SayHandControlsWait-$myWaitRun", isDaemon = true) {
+                    val waiter = ControlsWait()
+                    waiter.begin(SystemClock.elapsedRealtime())
+                    while (!cancelled.get() && runSeq.get() == myWaitRun) {
+                        val connected = SayHandAccessibilityService.instance != null
+                        val enabled = SayHandAccessibilityService.isEnabledInSettings(appCtx)
+                        when (waiter.advance(SystemClock.elapsedRealtime(), connected, enabled)) {
+                            ControlsWait.Result.READY -> {
+                                mainHandler.post {
+                                    if (!cancelled.get() && runSeq.get() == myWaitRun) {
+                                        start(appCtx, cleaned, maxSteps)
+                                    }
+                                }
+                                return@thread
+                            }
+                            ControlsWait.Result.ENABLE, ControlsWait.Result.TIMEOUT -> {
+                                val msg = if (!enabled) {
+                                    "无障碍服务未开启，请先开启「SayHand 无障碍操控」"
+                                } else {
+                                    "等待无障碍服务连接超时，请到无障碍设置关闭后重新开启"
+                                }
+                                SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
+                                updateStatus(Status(state = STATE_ERROR, task = cleaned, lastError = msg))
+                                return@thread
+                            }
+                            else -> try {
+                                Thread.sleep(150L)
+                            } catch (_: InterruptedException) {
+                                return@thread
+                            }
+                        }
+                    }
+                }
+                return true
+            }
             val msg = "无障碍服务未连接，请先开启「SayHand 无障碍操控」"
             SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
             updateStatus(
@@ -214,8 +266,7 @@ object AgentRunner {
 
     private fun runLoop(context: Context, myRun: Long, task: String, maxSteps: Int) {
         val history = mutableListOf<String>()
-        val startedMs = System.currentTimeMillis()
-        val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
+        val startedMs = SystemClock.elapsedRealtime()
 
         fun isAlive(): Boolean =
             !cancelled.get() && runSeq.get() == myRun && !Thread.currentThread().isInterrupted
@@ -224,7 +275,7 @@ object AgentRunner {
             if (!isAlive()) {
                 return
             }
-            if (System.currentTimeMillis() - startedMs > MAX_TASK_DURATION_MS) {
+            if (SystemClock.elapsedRealtime() - startedMs > MAX_TASK_DURATION_MS) {
                 val msg = "执行超时（已超过 ${MAX_TASK_DURATION_MS / 1000} 秒）"
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, msg)
                 updateStatus(
@@ -283,6 +334,9 @@ object AgentRunner {
                 )
                 return
             }
+
+            // Refresh display metrics every step so mid-task rotation never produces stale coordinates.
+            val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
 
             // 2. Ask the main model for the next single action via Rust core.
             updateStatus(
@@ -436,11 +490,9 @@ object AgentRunner {
                     val y = dec.optInt("y", 0)
                     val desc = "点击 ($x, $y)"
                     // Execution steps stay out of floating subtitles — only pointer feedback runs.
+                    // Never block gesture delivery waiting for pointer animation (Joyride principle).
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
-                    animatePointerSync { done ->
-                        val p = PointerOverlay.active
-                        if (p == null) done() else p.tapAt(x.toFloat(), y.toFloat(), done)
-                    }
+                    PointerOverlay.active?.tapAt(x.toFloat(), y.toFloat())
                     val ok = execGestureSync { cb -> a11y.tap(x.toFloat(), y.toFloat(), cb) }
                     val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
                         if (reason.isNotBlank()) " · $reason" else ""
@@ -452,10 +504,7 @@ object AgentRunner {
                     val dur = dec.optLong("duration_ms", 600L)
                     val desc = "长按 ($x, $y)"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
-                    animatePointerSync { done ->
-                        val p = PointerOverlay.active
-                        if (p == null) done() else p.longPressAt(x.toFloat(), y.toFloat(), dur, done)
-                    }
+                    PointerOverlay.active?.longPressAt(x.toFloat(), y.toFloat(), dur)
                     val ok = execGestureSync { cb -> a11y.longPress(x.toFloat(), y.toFloat(), dur, cb) }
                     history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
                 }
@@ -467,10 +516,7 @@ object AgentRunner {
                     val dur = dec.optLong("duration_ms", 350L)
                     val desc = "滑动 ($x1,$y1→$x2,$y2)"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
-                    animatePointerSync { done ->
-                        val p = PointerOverlay.active
-                        if (p == null) done() else p.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, done)
-                    }
+                    PointerOverlay.active?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
                     val ok = execGestureSync { cb ->
                         a11y.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, cb)
                     }
@@ -484,12 +530,9 @@ object AgentRunner {
                     val desc = "输入「${txt.take(16)}」"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     if (x != null && y != null) {
-                        animatePointerSync { done ->
-                            val p = PointerOverlay.active
-                            if (p == null) done() else p.tapAt(x, y, done)
-                        }
+                        PointerOverlay.active?.tapAt(x, y)
                     }
-                    val ok = a11y.inputText(txt, x, y)
+                    val ok = execSyncBool { a11y.inputText(txt, x, y) }
                     history.add(
                         "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
                             if (reason.isNotBlank()) " · $reason" else "",
@@ -525,10 +568,7 @@ object AgentRunner {
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
                     val targetX = if (pts.isNotEmpty()) pts.first().first else (x0 + x1) * 0.5f
                     val targetY = if (pts.isNotEmpty()) pts.first().second else (y0 + y1) * 0.5f
-                    animatePointerSync { done ->
-                        val p = PointerOverlay.active
-                        if (p == null) done() else p.moveTo(targetX, targetY, 0L, done)
-                    }
+                    PointerOverlay.active?.moveTo(targetX, targetY, 0L)
                     val overlay = AnnotationOverlay.active
                     if (overlay != null) {
                         overlay.addMark(
@@ -630,13 +670,23 @@ object AgentRunner {
         }
     }
 
-    private fun animatePointerSync(trigger: (() -> Unit) -> Unit) {
-        if (PointerOverlay.active == null) return
+    private fun execSyncBool(block: () -> Boolean): Boolean {
         val latch = CountDownLatch(1)
-        trigger { latch.countDown() }
-        try {
-            latch.await(900L, TimeUnit.MILLISECONDS)
+        val okRef = AtomicBoolean(false)
+        mainHandler.post {
+            okRef.set(
+                try {
+                    block()
+                } catch (_: Throwable) {
+                    false
+                },
+            )
+            latch.countDown()
+        }
+        return try {
+            latch.await(GESTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS) && okRef.get()
         } catch (_: InterruptedException) {
+            false
         }
     }
 

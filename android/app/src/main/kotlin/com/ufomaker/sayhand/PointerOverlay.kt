@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Shader
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -51,9 +52,16 @@ class PointerOverlay(
             x = 0
             y = 0
             alpha = SayHandTheme.maxTouchThroughAlpha(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         try {
-            // Stay GONE when idle so zero full-screen overlay surface covers the screen during normal use.
+            // Stay GONE when idle and invisible to accessibility trees (adapted from Joyride SkydiveOverlays).
+            canvasView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             canvasView.visibility = View.GONE
             windowManager.addView(canvasView, params)
             attached = true
@@ -446,9 +454,13 @@ class PointerOverlay(
 
         private fun drawPointer(canvas: Canvas, x: Float, y: Float, alpha: Float, scale: Float) {
             val a255 = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+            val (sw, sh, _) = SayHandCore.getScreenMetrics(context)
+            // Flip arrow near right/bottom screen edges so the cursor never clips off-screen (Joyride pattern).
+            val flipX = if (x + dp(26f) > sw) -1f else 1f
+            val flipY = if (y + dp(30f) > sh) -1f else 1f
             canvas.save()
             canvas.translate(x, y)
-            canvas.scale(scale, scale)
+            canvas.scale(scale * flipX, scale * flipY)
 
             // Soft luminous halo behind fingertip hotspot so it pops over busy apps
             haloPaint.color = Color.argb((a255 * 0.30f).toInt(), 124, 92, 255)

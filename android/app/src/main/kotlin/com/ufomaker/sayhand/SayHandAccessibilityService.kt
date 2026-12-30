@@ -2,6 +2,8 @@ package com.ufomaker.sayhand
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.InputMethod
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -9,25 +11,32 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import androidx.annotation.RequiresApi
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * SayHand A1 Accessibility Service ("hands"):
- * supports tap, longPress, swipe via `dispatchGesture`, and text input via `ACTION_SET_TEXT`.
+ * SayHand Accessibility Service ("hands"):
+ * - Gestures (`tap`, `longPress`, `swipe`) with locked/non-interactive & screen-bounds guards.
+ * - Text input & editor keys via API 33+ `InputMethod` / `InputConnection.commitText` with
+ *   selection-preserving `ACTION_SET_TEXT` fallback and sensitive-field protection.
+ *   (InputMethod & gesture safety patterns adapted from Joyride, fundotinc/joyride v0.1.30, MIT License.)
  */
 class SayHandAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var activeImePackage: String = ""
+    @Volatile private var activeImeWindowId: Int = -1
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -36,14 +45,37 @@ class SayHandAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // A1 does not stream events continuously; gestures/text input are invoked on demand.
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
+            lastUserTouchMs = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    override fun onCreateInputMethod(): InputMethod = object : InputMethod(this) {
+        override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+            super.onStartInput(attribute, restarting)
+            activeImePackage = attribute.packageName.orEmpty()
+            activeImeWindowId = runCatching {
+                windows?.firstOrNull { it.isFocused && it.displayId == Display.DEFAULT_DISPLAY }?.id ?: -1
+            }.getOrDefault(-1)
+        }
+
+        override fun onFinishInput() {
+            super.onFinishInput()
+            activeImePackage = ""
+            activeImeWindowId = -1
+        }
     }
 
     override fun onInterrupt() {
-        // Nothing queued to cancel yet.
+        activeImePackage = ""
+        activeImeWindowId = -1
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        activeImePackage = ""
+        activeImeWindowId = -1
         if (instance === this) {
             instance = null
             notifyStateChanged()
@@ -52,6 +84,8 @@ class SayHandAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        activeImePackage = ""
+        activeImeWindowId = -1
         if (instance === this) {
             instance = null
             notifyStateChanged()
@@ -59,12 +93,30 @@ class SayHandAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun canDispatchGesturesNow(): Pair<Boolean, String> {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            return false to "屏幕处于锁屏状态，无法派发手势"
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) {
+            return false to "屏幕已熄灭，无法派发手势"
+        }
+        return true to ""
+    }
+
+    private fun screenBoundsRect(): Rect {
+        val (w, h, _) = SayHandCore.getScreenMetrics(this)
+        return Rect(0, 0, w.coerceAtLeast(1), h.coerceAtLeast(1))
+    }
+
     /**
      * Single tap at screen coordinates `(x, y)` using `dispatchGesture`.
      */
     fun tap(x: Float, y: Float, onResult: ((Boolean) -> Unit)? = null): Boolean {
-        val sx = x.coerceAtLeast(0f)
-        val sy = y.coerceAtLeast(0f)
+        val bounds = screenBoundsRect()
+        val sx = x.coerceIn(0f, (bounds.width() - 1).toFloat())
+        val sy = y.coerceIn(0f, (bounds.height() - 1).toFloat())
         val path = Path().apply { moveTo(sx, sy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
         return dispatchSingleStroke(stroke, onResult)
@@ -79,8 +131,9 @@ class SayHandAccessibilityService : AccessibilityService() {
         durationMs: Long = DEFAULT_LONG_PRESS_MS,
         onResult: ((Boolean) -> Unit)? = null,
     ): Boolean {
-        val sx = x.coerceAtLeast(0f)
-        val sy = y.coerceAtLeast(0f)
+        val bounds = screenBoundsRect()
+        val sx = x.coerceIn(0f, (bounds.width() - 1).toFloat())
+        val sy = y.coerceIn(0f, (bounds.height() - 1).toFloat())
         val dur = durationMs.coerceIn(MIN_LONG_PRESS_MS, MAX_GESTURE_MS)
         val path = Path().apply { moveTo(sx, sy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
@@ -98,10 +151,13 @@ class SayHandAccessibilityService : AccessibilityService() {
         durationMs: Long = DEFAULT_SWIPE_MS,
         onResult: ((Boolean) -> Unit)? = null,
     ): Boolean {
-        val sx1 = x1.coerceAtLeast(0f)
-        val sy1 = y1.coerceAtLeast(0f)
-        val sx2 = x2.coerceAtLeast(0f)
-        val sy2 = y2.coerceAtLeast(0f)
+        val bounds = screenBoundsRect()
+        val maxX = (bounds.width() - 1).toFloat()
+        val maxY = (bounds.height() - 1).toFloat()
+        val sx1 = x1.coerceIn(0f, maxX)
+        val sy1 = y1.coerceIn(0f, maxY)
+        val sx2 = x2.coerceIn(0f, maxX)
+        val sy2 = y2.coerceIn(0f, maxY)
         val dur = durationMs.coerceIn(MIN_SWIPE_MS, MAX_GESTURE_MS)
         val path = Path().apply {
             moveTo(sx1, sy1)
@@ -111,97 +167,96 @@ class SayHandAccessibilityService : AccessibilityService() {
         return dispatchSingleStroke(stroke, onResult)
     }
 
-    /**
-     * Set text on the target editable input node via `ACTION_SET_TEXT`.
-     * Resolution order:
-     * 1. Editable node whose screen bounds contain `(x, y)` (when coordinates are given).
-     * 2. Currently focused input node (`FOCUS_INPUT`).
-     * 3. First editable node in `rootInActiveWindow` (or interactive windows).
-     */
-    fun inputText(text: String, x: Float? = null, y: Float? = null): Boolean {
-        val roots = collectRoots()
-        if (roots.isEmpty()) {
-            setError("无障碍输入失败：当前无法读取活跃窗口节点")
-            return false
-        }
-
-        var target: AccessibilityNodeInfo? = null
-        if (x != null && y != null) {
-            val xi = x.toInt()
-            val yi = y.toInt()
-            for (root in roots) {
-                val hit = findEditableAt(root, xi, yi)
-                if (hit != null) {
-                    target = hit
-                    break
+    private fun currentImeBridge(): EditorInputHelper.ImeBridge? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        return runCatching {
+            val ime = inputMethod ?: return null
+            if (!ime.currentInputStarted) return null
+            val info = ime.currentInputEditorInfo ?: return null
+            val conn = ime.currentInputConnection ?: return null
+            object : EditorInputHelper.ImeBridge {
+                override val packageName: String = info.packageName.orEmpty()
+                override val inputType: Int = info.inputType
+                override val imeOptions: Int = info.imeOptions
+                override fun commitText(text: CharSequence): Boolean {
+                    conn.commitText(text, 1, null)
+                    return true
+                }
+                override fun performEditorAction(action: Int): Boolean {
+                    conn.performEditorAction(action)
+                    return true
+                }
+                override fun performContextMenuAction(id: Int): Boolean {
+                    conn.performContextMenuAction(id)
+                    return true
+                }
+                override fun sendKeyEvent(event: android.view.KeyEvent): Boolean {
+                    conn.sendKeyEvent(event)
+                    return true
                 }
             }
-        }
-        if (target == null) {
-            for (root in roots) {
-                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (focused != null && isTextEditable(focused)) {
-                    target = focused
-                    break
-                }
-            }
-        }
-        if (target == null) {
-            for (root in roots) {
-                val first = findFirstEditable(root)
-                if (first != null) {
-                    target = first
-                    break
-                }
-            }
-        }
-
-        val node = target ?: run {
-            setError("无障碍输入失败：未找到可编辑输入框")
-            return false
-        }
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        return try {
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (ok) {
-                lastError = ""
-            } else {
-                setError("无障碍输入失败：目标输入框拒绝 ACTION_SET_TEXT")
-            }
-            ok
-        } catch (t: Throwable) {
-            setError("无障碍输入异常：${t.javaClass.simpleName}: ${t.message}")
-            false
-        }
+        }.getOrNull()
     }
 
     /**
-     * Press a system navigation key (`back`, `home`, `recents`) or IME enter (`enter`).
+     * Input text into the target editor:
+     * - API 33+: prefers `InputMethod.AccessibilityInputConnection.commitText` (works on rich-text
+     *   editors like Samsung Notes, WebView, and Compose fields).
+     * - Fallback: selection-preserving `ACTION_SET_TEXT` with `node.refresh()`, hint-text guard,
+     *   and post-edit verification.
+     * - Always refuses password/sensitive fields and SayHand's own UI windows.
+     */
+    fun inputText(text: String, x: Float? = null, y: Float? = null): Boolean {
+        val (ready, blockReason) = canDispatchGesturesNow()
+        if (!ready) {
+            setError("无障碍输入失败：$blockReason")
+            return false
+        }
+        val roots = collectExternalRoots()
+        val target = resolveInputTarget(roots, x, y)
+        val ime = currentImeBridge()
+        val targetPkg = target?.packageName?.toString().orEmpty()
+            .ifBlank { activeImePackage }
+            .ifBlank { roots.firstOrNull()?.packageName?.toString().orEmpty() }
+
+        val (ok, detail) = EditorInputHelper.commitText(
+            text = text,
+            targetNode = target,
+            targetPackage = targetPkg,
+            ownPackage = packageName,
+            ime = ime,
+        )
+        if (ok) {
+            lastError = ""
+        } else {
+            setError(detail)
+        }
+        return ok
+    }
+
+    /**
+     * Press a system navigation key (`back`, `home`, `recents`) or editor key
+     * (`enter`, `backspace`, `delete`, `ctrl+a`/`select_all`, `tab`).
      */
     fun pressGlobalKey(key: String): Boolean {
-        return when (key.lowercase()) {
-            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+        val k = key.trim().lowercase()
+        return when (k) {
+            "back", "esc", "escape" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
-            "enter" -> {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    setError("当前系统版本不支持无障碍 IME 回车动作")
-                    return false
-                }
-                val roots = collectRoots()
-                val target = roots.firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
-                    ?: roots.firstNotNullOfOrNull { findFirstEditable(it) }
-                if (target == null) {
-                    setError("未找到可发送回车的输入框")
-                    return false
-                }
-                val ok = target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                if (!ok) {
-                    setError("目标输入框不支持 ACTION_IME_ENTER")
-                } else {
+            "enter", "return", "backspace", "delete", "ctrl+a", "select_all", "tab" -> {
+                val roots = collectExternalRoots()
+                val target = resolveInputTarget(roots, null, null)
+                val (ok, detail) = EditorInputHelper.applyEditorKey(
+                    keyName = k,
+                    targetNode = target,
+                    ownPackage = packageName,
+                    ime = currentImeBridge(),
+                )
+                if (ok) {
                     lastError = ""
+                } else {
+                    setError(detail)
                 }
                 ok
             }
@@ -216,7 +271,7 @@ class SayHandAccessibilityService : AccessibilityService() {
      * Capture the current default display via `AccessibilityService.takeScreenshot` (API 30+)
      * and push it into Rust `FrameStore`. No MediaProjection permission dialog is required.
      */
-    fun captureScreenshotToCore(retryOnShortInterval: Boolean = true, onResult: (Boolean, String) -> Unit) {
+    fun captureScreenshotToCore(retriesLeft: Int = 2, onResult: (Boolean, String) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onResult(false, "系统版本低于 Android 11，请先开启「屏幕采集 (MediaProjection)」")
             return
@@ -260,8 +315,8 @@ class SayHandAccessibilityService : AccessibilityService() {
                                 1f
                             }
                             val outBitmap = if (scale < 1f) {
-                                val nw = (origW * scale).roundToInt().coerceAtLeast(1)
-                                val nh = (origH * scale).roundToInt().coerceAtLeast(1)
+                                val nw = ((origW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+                                val nh = ((origH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
                                 Bitmap.createScaledBitmap(softBitmap, nw, nh, true).also {
                                     scaledBitmap = it
                                 }
@@ -303,13 +358,22 @@ class SayHandAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        if (retryOnShortInterval && errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        if (retriesLeft > 0 && errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            val delayMs = if (retriesLeft >= 2) 520L else 760L
                             mainHandler.postDelayed({
-                                captureScreenshotToCore(retryOnShortInterval = false, onResult = onResult)
-                            }, 450L)
+                                captureScreenshotToCore(retriesLeft = retriesLeft - 1, onResult = onResult)
+                            }, delayMs)
                             return
                         }
-                        val msg = "无障碍截图失败 (errorCode=$errorCode)"
+                        val label = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "系统内部错误"
+                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "无障碍权限未生效"
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "截图间隔过短被限流"
+                            ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "无效屏幕 ID"
+                            ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "当前窗口受保护/不可截屏"
+                            else -> "错误码 $errorCode"
+                        }
+                        val msg = "无障碍截图失败（$label，code=$errorCode）"
                         setError(msg)
                         onResult(false, msg)
                     }
@@ -326,6 +390,12 @@ class SayHandAccessibilityService : AccessibilityService() {
         stroke: GestureDescription.StrokeDescription,
         onResult: ((Boolean) -> Unit)?,
     ): Boolean {
+        val (ready, blockReason) = canDispatchGesturesNow()
+        if (!ready) {
+            setError(blockReason)
+            onResult?.invoke(false)
+            return false
+        }
         val gesture = try {
             GestureDescription.Builder()
                 .addStroke(stroke)
@@ -350,6 +420,7 @@ class SayHandAccessibilityService : AccessibilityService() {
             val accepted = dispatchGesture(gesture, callback, mainHandler)
             if (!accepted) {
                 setError("dispatchGesture 返回 false（无障碍服务可能未就绪或手势能力受限）")
+                onResult?.invoke(false)
             }
             accepted
         } catch (t: Throwable) {
@@ -359,19 +430,46 @@ class SayHandAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun collectRoots(): List<AccessibilityNodeInfo> {
+    private fun collectExternalRoots(): List<AccessibilityNodeInfo> {
         val list = mutableListOf<AccessibilityNodeInfo>()
-        rootInActiveWindow?.let { list.add(it) }
+        val ownPkg = packageName
+        rootInActiveWindow?.let { r ->
+            if (r.packageName?.toString() != ownPkg) {
+                list.add(r)
+            }
+        }
         val winList = windows
         if (winList != null) {
             for (w in winList) {
+                if (w.displayId != Display.DEFAULT_DISPLAY) continue
                 val r = w.root ?: continue
+                if (r.packageName?.toString() == ownPkg) continue
                 if (list.none { it == r }) {
                     list.add(r)
                 }
             }
         }
         return list
+    }
+
+    private fun resolveInputTarget(roots: List<AccessibilityNodeInfo>, x: Float?, y: Float?): AccessibilityNodeInfo? {
+        if (x != null && y != null) {
+            val xi = x.toInt()
+            val yi = y.toInt()
+            for (root in roots) {
+                val hit = findEditableAt(root, xi, yi)
+                if (hit != null) return hit
+            }
+        }
+        for (root in roots) {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && isTextEditable(focused)) return focused
+        }
+        for (root in roots) {
+            val first = findFirstEditable(root)
+            if (first != null) return first
+        }
+        return null
     }
 
     private fun isTextEditable(node: AccessibilityNodeInfo): Boolean {
@@ -424,7 +522,7 @@ class SayHandAccessibilityService : AccessibilityService() {
         const val STATUS_ENABLED_NOT_BOUND = "enabled_not_bound"
         const val STATUS_DISABLED = "disabled"
 
-        private const val TAP_DURATION_MS = 50L
+        private const val TAP_DURATION_MS = 45L
         private const val MIN_SWIPE_MS = 50L
         private const val DEFAULT_SWIPE_MS = 300L
         private const val MIN_LONG_PRESS_MS = 400L
@@ -433,6 +531,10 @@ class SayHandAccessibilityService : AccessibilityService() {
 
         @Volatile
         var instance: SayHandAccessibilityService? = null
+            private set
+
+        @Volatile
+        var lastUserTouchMs: Long = 0L
             private set
 
         @Volatile

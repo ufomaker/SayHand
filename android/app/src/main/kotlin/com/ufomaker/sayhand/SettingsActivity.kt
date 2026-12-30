@@ -640,6 +640,39 @@ class SettingsActivity : Activity() {
         audioCard.addView(modeRow)
         audioCard.addView(spacer(10))
 
+        audioCard.addView(fieldLabel("常开语音单次时长上限（防忘关耗额度）"))
+        val limitRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val limitBtns = mutableMapOf<Int, Button>()
+        fun styleLimitBtns(activeMins: Int) {
+            for ((mins, btn) in limitBtns) {
+                val active = mins == activeMins
+                btn.setTextColor(if (active) COLOR_ACCENT else COLOR_TEXT_MUTED)
+                btn.background = GradientDrawable().apply {
+                    setColor(if (active) COLOR_ACCENT_BG else COLOR_CHIP_BG)
+                    setStroke(dp(1), if (active) COLOR_ACCENT else COLOR_BORDER)
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+        }
+        val curLimit = SessionLimit.getMinutes(this)
+        for ((idx, mins) in SessionLimit.CHOICES.withIndex()) {
+            val btn = choiceBtn("${mins} 分钟") {
+                SessionLimit.setMinutes(this, mins)
+                styleLimitBtns(mins)
+                showStatus("常开语音单次上限已设为 ${mins} 分钟", isError = false)
+            }
+            limitBtns[mins] = btn
+            limitRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < SessionLimit.CHOICES.lastIndex) marginEnd = dp(6)
+                },
+            )
+        }
+        styleLimitBtns(curLimit)
+        audioCard.addView(limitRow)
+        audioCard.addView(spacer(10))
+
         twiceSwitch = switchRow(
             audioCard,
             "双发竞速 (twice)",

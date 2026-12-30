@@ -40,6 +40,17 @@ class VoiceForegroundService : Service() {
     private val activeCaptureId = AtomicLong(0L)
     private var activePttServiceToken: Long = 0L
 
+    private val sessionLimitRunnable = Runnable {
+        if (isRunning && currentMode == MODE_OPEN_MIC) {
+            val mins = SessionLimit.getMinutes(applicationContext)
+            val msg = "常开语音已达设定时长上限（${mins} 分钟），已自动结束"
+            Log.i(TAG, msg)
+            SubtitleStore.append(SubtitleStore.Kind.REPLY, msg)
+            stopEverything(preserveError = false)
+            removeForegroundAndStop()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -243,8 +254,12 @@ class VoiceForegroundService : Service() {
             "capture started mode=$mode rate=$actualRate source=$sourceName sessionId=${record.audioSessionId} bufShorts=$readBufSize loopId=$loopId token=$pttToken",
         )
         notifyStateChanged()
-        if (mode == MODE_OPEN_MIC && SayHandCore.isLoaded) {
-            startMiniCpmPump(loopId, loopActive)
+        mainHandler.removeCallbacks(sessionLimitRunnable)
+        if (mode == MODE_OPEN_MIC) {
+            mainHandler.postDelayed(sessionLimitRunnable, SessionLimit.getTimeoutMs(applicationContext))
+            if (SayHandCore.isLoaded) {
+                startMiniCpmPump(loopId, loopActive)
+            }
         }
 
         captureThread = thread(name = "SayHandAudioCapture-$loopId", isDaemon = true) {
@@ -273,21 +288,35 @@ class VoiceForegroundService : Service() {
                     consecutiveZeros = 0
                     readFrames += 1
                     totalSamples += n
-                    val rawPeak = computePeak(buf, n)
-                    if (rawPeak > maxPeakSeen) maxPeakSeen = rawPeak
-                    if (rawPeak == 0f) {
-                        consecutiveAllZeroSamples += 1
-                        if (consecutiveAllZeroSamples >= MAX_CONSECUTIVE_SILENCE_FRAMES && !warnedAllZero) {
-                            warnedAllZero = true
-                            setError("麦克风连续返回静音零值（可能被系统静音/澎湃OS后台录音限制拦截）")
-                            notifyStateChanged()
-                        }
-                    } else {
+                    val micMuted = mode == MODE_OPEN_MIC && isMuted
+                    val rawPeak = if (micMuted) {
+                        buf.fill(0, 0, n)
                         consecutiveAllZeroSamples = 0
                         if (warnedAllZero) {
                             warnedAllZero = false
                             lastError = ""
                             notifyStateChanged()
+                        }
+                        0f
+                    } else {
+                        computePeak(buf, n)
+                    }
+                    if (rawPeak > maxPeakSeen) maxPeakSeen = rawPeak
+                    if (!micMuted) {
+                        if (rawPeak == 0f) {
+                            consecutiveAllZeroSamples += 1
+                            if (consecutiveAllZeroSamples >= MAX_CONSECUTIVE_SILENCE_FRAMES && !warnedAllZero) {
+                                warnedAllZero = true
+                                setError("麦克风连续返回静音零值（可能被系统静音/澎湃OS后台录音限制拦截）")
+                                notifyStateChanged()
+                            }
+                        } else {
+                            consecutiveAllZeroSamples = 0
+                            if (warnedAllZero) {
+                                warnedAllZero = false
+                                lastError = ""
+                                notifyStateChanged()
+                            }
                         }
                     }
                     lastReadFrames = readFrames
@@ -433,6 +462,7 @@ class VoiceForegroundService : Service() {
     }
 
     private fun stopAudioLoop() {
+        mainHandler.removeCallbacks(sessionLimitRunnable)
         activeCaptureId.incrementAndGet()
         loopActiveFlag?.set(false)
         loopActiveFlag = null
@@ -766,6 +796,7 @@ class VoiceForegroundService : Service() {
         }
         isRunning = false
         currentMode = MODE_IDLE
+        isMuted = false
         SayHandCore.syncRuntimeState(this)
         notifyStateChanged()
     }
@@ -870,6 +901,17 @@ class VoiceForegroundService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var isMuted: Boolean = false
+            private set
+
+        fun setMuted(muted: Boolean) {
+            if (isMuted == muted) return
+            isMuted = muted
+            Log.i(TAG, "microphone muted=$muted mode=$currentMode")
+            notifyStateChanged()
+        }
 
         @Volatile
         var currentMode: String = MODE_IDLE
