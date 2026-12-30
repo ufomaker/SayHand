@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.Log
@@ -68,6 +69,7 @@ class SubtitleOverlay(
         if (!active || currentStyle.alwaysVisible) return@Runnable
         dismissedUntilNextEntry = true
         detachWindows()
+        SubtitleStore.clear()
     }
 
     private val storeListener: (List<SubtitleStore.Entry>) -> Unit = { entries ->
@@ -91,7 +93,7 @@ class SubtitleOverlay(
                     attachWindowsIfNeeded()
                     applyStyle(style)
                     render(entries)
-                    scheduleAutoHide()
+                    scheduleAutoHide(entries.lastOrNull())
                 }
             }
         }
@@ -111,7 +113,7 @@ class SubtitleOverlay(
             applyStyle(currentStyle)
             render(snap)
             if (!currentStyle.alwaysVisible && snap.isNotEmpty()) {
-                scheduleAutoHide()
+                scheduleAutoHide(snap.lastOrNull())
             }
         }
     }
@@ -269,13 +271,18 @@ class SubtitleOverlay(
         attachWindowsIfNeeded()
         render(entries)
         if (!currentStyle.alwaysVisible) {
-            scheduleAutoHide()
+            scheduleAutoHide(newest)
         }
     }
 
-    private fun scheduleAutoHide() {
+    private fun scheduleAutoHide(entry: SubtitleStore.Entry?) {
         mainHandler.removeCallbacks(autoHideRunnable)
-        mainHandler.postDelayed(autoHideRunnable, IDLE_HIDE_MS)
+        val delayMs = when {
+            entry == null -> IDLE_HIDE_REPLY_MS
+            entry.isError || entry.kind == SubtitleStore.Kind.ERROR || entry.kind == SubtitleStore.Kind.CONFIRM -> IDLE_HIDE_ALERT_MS
+            else -> IDLE_HIDE_REPLY_MS
+        }
+        mainHandler.postDelayed(autoHideRunnable, delayMs)
     }
 
     private fun applyStyle(style: SubtitleStyle.Config) {
@@ -375,11 +382,12 @@ class SubtitleOverlay(
                             .putInt(KEY_X, handleParams.x)
                             .putInt(KEY_Y, handleParams.y)
                             .apply()
-                        if (!currentStyle.alwaysVisible) scheduleAutoHide()
+                        if (!currentStyle.alwaysVisible) scheduleAutoHide(SubtitleStore.snapshot().lastOrNull())
                     } else if (!currentStyle.alwaysVisible) {
-                        // Quick tap on the minimal handle hides the bar until the next message.
+                        // Quick tap on the minimal handle hides and clears the current message.
                         dismissedUntilNextEntry = true
                         detachWindows()
+                        SubtitleStore.clear()
                     }
                     dragging = false
                     true
@@ -387,7 +395,7 @@ class SubtitleOverlay(
                 MotionEvent.ACTION_CANCEL -> {
                     dragging = false
                     (v.background as? GradientDrawable)?.setColor(currentStyle.handleBgArgb)
-                    if (!currentStyle.alwaysVisible) scheduleAutoHide()
+                    if (!currentStyle.alwaysVisible) scheduleAutoHide(SubtitleStore.snapshot().lastOrNull())
                     true
                 }
                 else -> false
@@ -413,6 +421,8 @@ class SubtitleOverlay(
             isClickable = false
             isFocusable = false
             isLongClickable = false
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(SayHandTheme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, SubtitleStyle.DEFAULT_FONT_SIZE_SP)
             setLineSpacing(dp(3).toFloat(), 1f)
@@ -452,21 +462,23 @@ class SubtitleOverlay(
 
     private fun render(entries: List<SubtitleStore.Entry>) {
         if (!windowsAttached) return
-        val recent = entries.takeLast(MAX_RENDERED_LINES)
-        val key = recent.joinToString("|") { "${it.id}:${it.revision}:${it.kind}:${it.isError}:${it.text}" }
+        val current = entries.lastOrNull()
+        val key = if (current == null) {
+            "empty"
+        } else {
+            "${current.id}:${current.revision}:${current.kind}:${current.isError}:${current.text}"
+        }
         if (key == lastRenderedKey) return
         lastRenderedKey = key
 
         val lightBg = currentStyle.isLightBackground
-        val tagHeard = if (lightBg) Color.parseColor("#1D4ED8") else Color.parseColor("#93C5FD")
         val tagReply = if (lightBg) Color.parseColor("#047857") else Color.parseColor("#6EE7B7")
         val tagConfirm = if (lightBg) Color.parseColor("#B45309") else Color.parseColor("#FDE68A")
-        val tagError = if (lightBg) Color.parseColor("#DC2626") else Color.parseColor("#FDA4AF")
         val bodyError = if (lightBg) Color.parseColor("#991B1B") else Color.parseColor("#FFE4E6")
         val placeholderColor = if (lightBg) Color.parseColor("#64748B") else Color.parseColor("#CBD5E1")
 
-        if (recent.isEmpty()) {
-            val placeholder = SpannableStringBuilder("字幕  对话时自动显示（当前常驻）")
+        if (current == null) {
+            val placeholder = SpannableStringBuilder("字幕  仅显示当前一条（当前常驻）")
             placeholder.setSpan(ForegroundColorSpan(tagReply), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             placeholder.setSpan(StyleSpan(Typeface.BOLD), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             placeholder.setSpan(ForegroundColorSpan(placeholderColor), 2, placeholder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -475,33 +487,27 @@ class SubtitleOverlay(
         }
 
         val sb = SpannableStringBuilder()
-        recent.forEachIndexed { idx, entry ->
-            if (idx > 0) sb.append('\n')
-            val tagStart = sb.length
-            val label = "${entry.kind.tag}："
-            sb.append(label)
-            val tagColor = when {
-                entry.isError || entry.kind == SubtitleStore.Kind.ERROR -> tagError
-                entry.kind == SubtitleStore.Kind.CONFIRM -> tagConfirm
-                entry.kind == SubtitleStore.Kind.HEARD -> tagHeard
-                else -> tagReply
-            }
-            sb.setSpan(ForegroundColorSpan(tagColor), tagStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(StyleSpan(Typeface.BOLD), tagStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-
+        if (current.kind == SubtitleStore.Kind.CONFIRM && !current.isError) {
+            val prefix = "需确认 · "
+            sb.append(prefix)
+            sb.setSpan(ForegroundColorSpan(tagConfirm), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(StyleSpan(Typeface.BOLD), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             val bodyStart = sb.length
-            sb.append(entry.text)
-            val bodyColor = if (entry.isError || entry.kind == SubtitleStore.Kind.ERROR) {
+            sb.append(current.text)
+            sb.setSpan(ForegroundColorSpan(currentStyle.textColor), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else {
+            sb.append(current.text)
+            val bodyColor = if (current.isError || current.kind == SubtitleStore.Kind.ERROR) {
                 bodyError
             } else {
                 currentStyle.textColor
             }
-            sb.setSpan(ForegroundColorSpan(bodyColor), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(bodyColor), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         textView.text = sb
         scrollView.post {
             if (windowsAttached) {
-                scrollView.fullScroll(View.FOCUS_DOWN)
+                scrollView.scrollTo(0, 0)
             }
         }
     }
@@ -538,9 +544,9 @@ class SubtitleOverlay(
         private const val HANDLE_H_DP = 28
         private const val HANDLE_GAP_DP = 5
         private const val MIN_HEIGHT_DP = 32
-        private const val MAX_BODY_HEIGHT_DP = 88
+        private const val MAX_BODY_HEIGHT_DP = 76
         private const val DEFAULT_BOTTOM_OFFSET_DP = 165
-        private const val MAX_RENDERED_LINES = 8
-        private const val IDLE_HIDE_MS = 18_000L
+        private const val IDLE_HIDE_REPLY_MS = 5_000L
+        private const val IDLE_HIDE_ALERT_MS = 8_000L
     }
 }

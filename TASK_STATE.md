@@ -1,6 +1,32 @@
 # TASK_STATE
 
-## 当前状态（macOS `0.2.6` + Android `android-port` `v1.0.21` / `versionCode=28`）
+## 当前状态（Android `android-port` `v1.0.22` / `versionCode=29`）
+- **针对真机录屏反馈完成两项核心修复与提速（"打开浏览器并搜索谷歌"耗时 >1 分钟 + 字幕弹窗堆叠旧历史 `答：`/`错：` 与误触发）**：
+  1. **字幕弹窗精简与自动清空**（`SubtitleStore.kt`、`SubtitleOverlay.kt`、`FloatingBallService.kt`）：
+     - 改为**仅保留当前一条**，新消息直接覆盖旧消息，不再堆叠历史记录；
+     - 去掉每行 `答：` / `错：` 前缀（回复正常色、错误暗红、`需确认 · ` 琥珀色），最多 3 行省略号截断；
+     - 缩短自动隐藏并**永久清空**（回复 5s、错误/确认 8s，轻点手柄收起及新任务开始均调用 `SubtitleStore.clear()`）。
+  2. **语音防误触发**（`src/android/voice.rs`）：
+     - `LIVE_ACTIONABLE_GATE` 从 `0.3` 提高到 `0.6`（对齐桌面端 `act_gate`）；
+     - 新增 `is_trivial_open_mic_noise()` 过滤单字和口头禅（`"问题。"`、`"嗯"`、`"好的"` 等），保留 `"停"` / 确认 / 拒绝及正常指令。
+  3. **全链路提速**（`AppLauncher.kt`、`AgentRunner.kt`、`src/android/agent_loop.rs`、`src/android/account.rs`）：
+     - 新增 `AppLauncher.kt`：纯「打开XXX」走 **0-LLM 本地秒开**；复合指令（如「打开浏览器然后搜索谷歌」）通过新增 `open_app` 工具直达目标应用，避免下滑找图标；
+     - 新增工具可选参数 `finish: true` + `summary`（在确认画面变化或 `open_app` 成功后直接结束，省去末尾 4–6s 的额外 `done` 往返）；
+     - 修复 `AgentRunner.kt` 在 `done` 退出前吞掉排队语音指令（`pendingMeanwhileNote`）的问题，消除两段指令间的 10–24s 死等；
+     - 缓存 `Arc<chatgpt::Plan>`（登录/退出时失效），避免每步重复解密 Keystore、重建 HTTP 客户端与重置 `plain` 标记；
+     - 竖屏快拍上传分辨率压入 `512×1024`（`1080×2400 -> 460×1022`，2 个 OpenAI vision tiles 替代 6 tiles，JPEG 68，Hybrid/精修保持 1080 / JPEG 85）；
+     - `WS_CONNECT_WAIT` 提高到 `1200ms` 避免移动网络首包回退冷 HTTP；收紧 MediaProjection `settle`（`220/120/850ms`）；批处理 `tap -> input_text` 间隔调至 `220ms` 保证聚焦。
+- **验证与打包产物（`dist/`）**：
+  - `./scripts/build-android.sh`（release `libsayhand.so` + release/debug 双 APK）：**BUILD SUCCESSFUL**，自动启用本地预置 Key 注入（`SAYHAND_SEED_RELEASE=1`）。
+  - `cargo test --lib --target aarch64-linux-android --no-run`（含新增单元测试）：**编译通过**。
+  - Android Release：`dist/SayHand-1.0.22-android-arm64-release.apk`（**22M**，SHA-256 `904de54c3761b4a4e2514b4ce269ac834314ed5f1348983acc208b1492bc2e46`，`versionCode=29`）。
+  - Android Debug：`dist/SayHand-1.0.22-android-arm64-debug.apk`（**23M**，SHA-256 `1bcedbf3273518e23f3d8d5c681183907cfe486b92e389f79a7a7e0c8e5e6092`，`versionCode=29`）。
+- **待真机安装**：构建完成时手机 `cd9fbfc4` 已从 USB 断开（`adb devices` 为空），待重新连接后执行 `adb install -r dist/SayHand-1.0.22-android-arm64-release.apk` 并实机复测耗时。
+- **未推送远端**：已仅在 `android-port` 分支本地提交。
+
+---
+
+## 历史状态（macOS `0.2.6` + Android `android-port` `v1.0.21` / `versionCode=28`）
 - **修复 Android Release 未注入预置 Key 问题**：`scripts/build-android.sh` 新增检测本地 `.signing/preset-keys.properties` 后自动开启 `SAYHAND_SEED_RELEASE=1`（仍支持显式 `SAYHAND_SEED_RELEASE=0`），并自动从 `android/app/build.gradle.kts` 读取 `versionName` 输出标准文件名；升版至 `1.0.21 (vc28)`。
 - **已验证预置注入（仅核验存在性与长度，不打印值）**：Release 与 Debug 的 `BuildConfig` 均已完整写入 `DEFAULT_XIAOMA_URL` (24)、`DEFAULT_XIAOMA_KEY` (62)、`DEFAULT_OFFICIAL_OPENAI_KEY` (164)、`DEFAULT_MINICPM_KEY` (51)；`git diff` 密钥扫描无泄漏。
 - **交付产物（`dist/` 与 `~/Downloads/`）**：

@@ -171,6 +171,7 @@ pub fn start_login(fresh: bool) -> Result<String, String> {
         }
 
         if res.is_ok() {
+            crate::android::agent_loop::invalidate_auth_cache();
             let _ = tokio::task::spawn_blocking(crate::android::quota_bridge::sync_local).await;
         }
     });
@@ -226,6 +227,7 @@ pub fn logout() -> Result<LoginStatus, String> {
         g.phase = "idle".into();
         g.last_error.clear();
     }
+    crate::android::agent_loop::invalidate_auth_cache();
     let _ = rt.block_on(async {
         tokio::task::spawn_blocking(crate::android::quota_bridge::sync_local).await
     });

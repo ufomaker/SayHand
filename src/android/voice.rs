@@ -31,9 +31,40 @@ pub const TRANSCRIBE_HARD_TIMEOUT: Duration = Duration::from_secs(28);
 pub const LIVE_DISPATCH_PAUSE: Duration = Duration::from_millis(350);
 /// Drop stale unactionable Live transcript buffers after this much silence.
 const LIVE_BUFFER_STALE: Duration = Duration::from_millis(2500);
-/// Live decision thresholds aligned with desktop defaults (`config.rs`: gate=0.6, act_gate=0.3).
+/// Live decision thresholds aligned with desktop defaults (`config.rs`: gate=0.6, act_gate=0.6).
 const LIVE_ADDRESSED_GATE: f64 = 0.6;
-const LIVE_ACTIONABLE_GATE: f64 = 0.3;
+const LIVE_ACTIONABLE_GATE: f64 = 0.6;
+
+/// Drops stray single-character sounds and common filler words that should never launch an agent task.
+pub(crate) fn is_trivial_open_mic_noise(text: &str) -> bool {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?' | '~' | '…' | '"' | '\'' | '“' | '”' | '‘' | '’' | '（' | '）' | '(' | ')'
+                )
+        })
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return true;
+    }
+    if crate::phrases::is_stop(&cleaned)
+        || crate::phrases::is_confirm(&cleaned)
+        || crate::phrases::is_refusal(&cleaned)
+    {
+        return false;
+    }
+    if cleaned.chars().count() <= 1 {
+        return true;
+    }
+    matches!(
+        cleaned.as_str(),
+        "嗯嗯" | "好的" | "好吧" | "行吧" | "没事" | "问题" | "那个" | "这个" | "然后" | "就是" | "哈哈" | "呵呵" | "呃" | "额" | "ok" | "okay" | "uh" | "um"
+    )
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VoiceStats {
@@ -189,7 +220,11 @@ impl EngineInner {
     /// Commits a finalized open-mic user utterance so Kotlin `AgentRunner` executes it once.
     fn commit_open_mic_command(&mut self, text: &str) -> bool {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_trivial_open_mic_noise(trimmed) {
+            self.stats.live_caption.clear();
+            self.live_utterance_buf.clear();
+            self.live_last_heard_at = None;
+            self.live_actionable_pending = false;
             return false;
         }
         self.stats.last_transcript = trimmed.to_string();
@@ -1064,7 +1099,17 @@ fn spawn_open_mic_listener(
                         }
                     }
                     ListenEv::Handed { .. } => {
-                        let _ = g.flush_live_utterance_if_ready(true);
+                        let ready = !g.live_utterance_buf.trim().is_empty()
+                            && (g.live_actionable_pending
+                                || !is_trivial_open_mic_noise(&g.live_utterance_buf));
+                        if ready {
+                            let _ = g.flush_live_utterance_if_ready(true);
+                        } else {
+                            g.live_utterance_buf.clear();
+                            g.stats.live_caption.clear();
+                            g.live_last_heard_at = None;
+                            g.live_actionable_pending = false;
+                        }
                     }
                     ListenEv::Words { text, .. } => {
                         let _ = g.commit_open_mic_command(&text);
@@ -1741,5 +1786,25 @@ mod tests {
         assert!(!prompts.live(false).trim().is_empty(), "listen prompt must be non-empty");
         assert!(!prompts.live(true).trim().is_empty(), "watch prompt must be non-empty");
         assert_eq!(LIVE_DISPATCH_PAUSE, Duration::from_millis(350));
+        assert_eq!(LIVE_ACTIONABLE_GATE, 0.6);
+    }
+
+    #[test]
+    fn open_mic_filters_trivial_noise_but_keeps_real_commands_and_stops() {
+        let mut inner = EngineInner::new();
+        inner.stats.mode = "open_mic".into();
+        inner.stats.state = "listening".into();
+
+        for noise in ["问题。", "嗯", "好的", "  ok! ", "哈哈"] {
+            assert!(is_trivial_open_mic_noise(noise), "should filter {noise:?}");
+            assert!(!inner.commit_open_mic_command(noise), "must not dispatch {noise:?}");
+        }
+        assert_eq!(inner.stats.last_transcript_seq, 0);
+
+        for real in ["停", "打开浏览器", "搜索谷歌"] {
+            assert!(!is_trivial_open_mic_noise(real), "must keep {real:?}");
+            assert!(inner.commit_open_mic_command(real), "must dispatch {real:?}");
+        }
+        assert_eq!(inner.stats.last_transcript_seq, 3);
     }
 }

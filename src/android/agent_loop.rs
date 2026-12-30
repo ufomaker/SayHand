@@ -46,20 +46,27 @@ const SAME_PLACE: i32 = 12;
 const NOT_THERE_MOST: usize = 2;
 const MAX_UPLOAD_HEIGHT: u32 = 600;
 const HYBRID_UPLOAD_HEIGHT: u32 = 1080;
-const JPEG_QUALITY: u8 = 72;
+const PORTRAIT_FAST_MAX_W: u32 = 512;
+const PORTRAIT_FAST_MAX_H: u32 = 1024;
+const JPEG_QUALITY: u8 = 68;
 /// Aligned with upstream SayHand default `[screen].jpeg_quality` (85) for hybrid GPT escalation.
 pub const UPSTREAM_HD_JPEG_QUALITY: u8 = crate::minicpm_duplex::UPSTREAM_DEFAULT_JPEG_QUALITY;
 /// Upstream `CLEARING_SHARE`: warn the model before context compaction resets the session.
 const CLEARING_SHARE: f64 = 0.85;
 const KEEP_TOKENS_OPENAI: u64 = 32_000;
 const KEEP_TOKENS_DEEPSEEK: u64 = 48_000;
-const WS_CONNECT_WAIT: Duration = Duration::from_millis(600);
+const WS_CONNECT_WAIT: Duration = Duration::from_millis(1200);
 const MAX_UI_TREE_CHARS: usize = 1000;
 const MAX_ACT_STEPS: usize = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AndroidDecision {
+    OpenApp {
+        name: String,
+        #[serde(default)]
+        reason: String,
+    },
     Tap {
         x: i32,
         y: i32,
@@ -201,6 +208,9 @@ pub struct StepResponse {
     pub budget_blocked: bool,
     pub closer_attached: bool,
     pub pressed_ring_attached: bool,
+    /// When true and the step took effect, the task completes without an extra `done` VLM roundtrip.
+    pub finish: bool,
+    pub finish_summary: String,
     /// Whether the request continued an existing WS `previous_response_id` session without re-sending history.
     pub ws_reused: bool,
     /// Whether a complex `think` request bypassed single-lane WS (`38e161b`).
@@ -239,6 +249,8 @@ impl StepResponse {
             budget_blocked: false,
             closer_attached: false,
             pressed_ring_attached: false,
+            finish: false,
+            finish_summary: String::new(),
             ws_reused: false,
             off_lane_think: false,
             precise_moved: None,
@@ -264,6 +276,7 @@ pub struct ScreenDiff {
 /// Persistent session state across steps of a task.
 struct SessionState {
     config_sig: String,
+    cached_plan: Option<Arc<chatgpt::Plan>>,
     line: Option<Line>,
     ws_single_lane: bool,
     /// When true, omit `"service_tier": "fast"` for the current `config_sig`.
@@ -292,6 +305,7 @@ impl Default for SessionState {
     fn default() -> Self {
         Self {
             config_sig: String::new(),
+            cached_plan: None,
             line: None,
             ws_single_lane: false,
             plain_tier: false,
@@ -435,11 +449,31 @@ pub fn step_needs_think(
     step == 1 && task.chars().count() >= 56 && has_complex_plan_keywords(task)
 }
 
-/// Exact upload dimensions matching `Frame::size_in(max_edge)` so Kotlin's `dumpCompactUiTree`
-/// scales node bounds using the identical JPEG aspect/area math as screenshot encoding.
+/// Clears cached ChatGPT OAuth handle and WebSocket connection after login/logout.
+pub fn invalidate_auth_cache() {
+    if let Ok(mut s) = session_slot().lock() {
+        s.cached_plan = None;
+        s.line = None;
+        s.plain_tier = false;
+        s.ws_single_lane = false;
+        s.reset_conversation();
+    }
+}
+
+/// Exact upload dimensions matching screenshot encoding so Kotlin's `dumpCompactUiTree`
+/// scales node bounds using the identical aspect/size math.
+/// Normal portrait mobile screenshots are capped to `512x1024` (fits in 2 OpenAI vision tiles).
 pub fn compute_upload_dimensions(frame_w: u32, frame_h: u32, max_edge: u32) -> (u32, u32) {
     if frame_w == 0 || frame_h == 0 {
         return (0, 0);
+    }
+    if max_edge <= MAX_UPLOAD_HEIGHT && frame_h > frame_w {
+        let k = (PORTRAIT_FAST_MAX_W as f64 / frame_w as f64)
+            .min(PORTRAIT_FAST_MAX_H as f64 / frame_h as f64)
+            .min(1.0);
+        let w = (((frame_w as f64 * k).round() as u32) & !1).max(2);
+        let h = (((frame_h as f64 * k).round() as u32) & !1).max(2);
+        return (w, h);
     }
     let most = max_edge as f64 * max_edge as f64 * 16.0 / 9.0;
     let k = (most / (frame_w as f64 * frame_h as f64)).sqrt().min(1.0);
@@ -775,15 +809,17 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
 如果同时提供了无障碍节点摘要，可用来辅助确认按钮文字与位置；但以截图画面为准。\n\
 \n\
 规则：\n\
-1. 每步调用一个最合适的动作工具；如果画面上接下来 2~5 步清晰可见且不依赖中间新页面（例如：点击搜索框 -> input_text -> press_key(enter)），优先合并成一次 act(steps: [...]) 批量执行以提速；其余情况正常调用单个动作工具。\n\
-2. 忽略画面边缘的 SayHand 小悬浮球/停止条/透明字幕条。\n\
-3. 若文字或小图标太小看不清，优先调用 look_closer(x0, y0, x1, y1) 放大查看，不要盲点。\n\
-4. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，调用 circle 或 annotate 在目标区域画圈/框选/箭头/文字标注。\n\
-5. 如果历史动作标记【未变化】或提供了红圈放大图，说明刚才点击可能偏离或无响应，请换位置、滑动或 press_key(back/home)。\n\
-6. 连续多次同区域点击无变化时，必须换策略（滑动查找、返回上一页或 fail 说明原因）。\n\
-7. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
-8. 涉及支付、转账、永久删除、注销、卸载、发送不可撤回消息时，必须停止并调用 fail 说明需要用户手动确认。\n\
-9. reason/summary/text/target 均用简短中文。",
+1. 若用户需要打开或切换某个应用，优先直接调用 open_app(name) 启动（不要滑桌面找图标或用系统搜索）。\n\
+2. 若当前画面上接下来 2~5 步清晰可见且不依赖中间新页面（尤其是搜索框：点击搜索框 -> input_text -> press_key(enter)），优先合并成一次 act(steps: [...]) 批量执行以提速。\n\
+3. 若本步动作（或本组 act）执行并生效后整个用户任务就已完成（例如打开某个应用、完成一次搜索跳转），直接在本工具参数里带 finish: true 与简短中文 summary，省去额外确认轮次。\n\
+4. 忽略画面边缘的 SayHand 小悬浮球/停止条/透明字幕条。\n\
+5. 若文字或小图标太小看不清，优先调用 look_closer(x0, y0, x1, y1) 放大查看，不要盲点。\n\
+6. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，调用 circle 或 annotate 在目标区域画圈/框选/箭头/文字标注。\n\
+7. 如果历史动作标记【未变化】或提供了红圈放大图，说明刚才点击可能偏离或无响应，请换位置、滑动或 press_key(back/home)。\n\
+8. 连续多次同区域点击无变化时，必须换策略（滑动查找、返回上一页或 fail 说明原因）。\n\
+9. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
+10. 涉及支付、转账、永久删除、注销、卸载、发送不可撤回消息时，必须停止并调用 fail 说明需要用户手动确认。\n\
+11. reason/summary/text/target 均用简短中文。",
         sw = sent.0,
         sh = sent.1,
         sw_m = sent.0.saturating_sub(1),
@@ -797,8 +833,23 @@ fn responses_tools() -> Value {
     json!([
         {
             "type": "function",
+            "name": "open_app",
+            "description": "直接按应用名称启动手机上已安装的 App（如 浏览器、微信、设置、淘宝、美团），比下滑搜索快得多",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "要打开的应用名称（如 浏览器、微信、设置）"},
+                    "reason": {"type": "string", "description": "简短说明为什么打开该应用"},
+                    "finish": {"type": "boolean", "description": "仅当本步执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
+                },
+                "required": ["name", "reason"]
+            }
+        },
+        {
+            "type": "function",
             "name": "act",
-            "description": "批量连续执行 1~5 个清晰可见的原子动作（如：点击搜索框 -> input_text -> press_key(enter)），减少往返耗时。仅限不需要先看新页面即可确定的连续动作。",
+            "description": "批量连续执行 1~5 个清晰可见的原子动作（如：open_app -> wait -> tap 或 点击搜索框 -> input_text -> press_key(enter)），减少往返耗时。仅限不需要先看新页面即可确定的连续动作。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -809,7 +860,8 @@ fn responses_tools() -> Value {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action": {"type": "string", "enum": ["tap", "long_press", "swipe", "input_text", "press_key", "wait"]},
+                                "action": {"type": "string", "enum": ["open_app", "tap", "long_press", "swipe", "input_text", "press_key", "wait"]},
+                                "name": {"type": "string"},
                                 "x": {"type": "number"},
                                 "y": {"type": "number"},
                                 "x1": {"type": "number"},
@@ -826,7 +878,9 @@ fn responses_tools() -> Value {
                             "required": ["action"]
                         }
                     },
-                    "reason": {"type": "string", "description": "简短说明这组动作的目的"}
+                    "reason": {"type": "string", "description": "简短说明这组动作的目的"},
+                    "finish": {"type": "boolean", "description": "仅当本组动作执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
                 },
                 "required": ["steps", "reason"]
             }
@@ -841,7 +895,9 @@ fn responses_tools() -> Value {
                     "x": {"type": "number", "description": "截图 X 坐标"},
                     "y": {"type": "number", "description": "截图 Y 坐标"},
                     "target": {"type": "string", "description": "可选：要点击的具体控件名称，用于点前放大核对"},
-                    "reason": {"type": "string", "description": "简短说明要点的目标"}
+                    "reason": {"type": "string", "description": "简短说明要点的目标"},
+                    "finish": {"type": "boolean", "description": "仅当本步执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
                 },
                 "required": ["x", "y", "reason"]
             }
@@ -889,7 +945,9 @@ fn responses_tools() -> Value {
                     "x2": {"type": "number"},
                     "y2": {"type": "number"},
                     "duration_ms": {"type": "integer", "description": "滑动耗时毫秒，默认 350"},
-                    "reason": {"type": "string"}
+                    "reason": {"type": "string"},
+                    "finish": {"type": "boolean", "description": "仅当本步执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
                 },
                 "required": ["x1", "y1", "x2", "y2", "reason"]
             }
@@ -904,7 +962,9 @@ fn responses_tools() -> Value {
                     "text": {"type": "string", "description": "要输入的文字"},
                     "x": {"type": "number", "description": "可选：输入框 X 坐标"},
                     "y": {"type": "number", "description": "可选：输入框 Y 坐标"},
-                    "reason": {"type": "string"}
+                    "reason": {"type": "string"},
+                    "finish": {"type": "boolean", "description": "仅当本步执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
                 },
                 "required": ["text", "reason"]
             }
@@ -917,7 +977,9 @@ fn responses_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "key": {"type": "string", "enum": ["back", "home", "recents", "enter"]},
-                    "reason": {"type": "string"}
+                    "reason": {"type": "string"},
+                    "finish": {"type": "boolean", "description": "仅当本步执行并生效后整个用户任务就已完成时设为 true，省去额外确认轮次"},
+                    "summary": {"type": "string", "description": "当 finish=true 时的一句话完成总结"}
                 },
                 "required": ["key", "reason"]
             }
@@ -1100,6 +1162,16 @@ pub fn parse_decision(
     };
     let kind = name.trim().to_ascii_lowercase();
     match kind.as_str() {
+        "open_app" | "launch_app" => {
+            let app_name = f_str("name").if_empty_then(|| f_str("app"));
+            if app_name.is_empty() {
+                bail!("open_app 缺少 name");
+            }
+            Ok(AndroidDecision::OpenApp {
+                name: app_name,
+                reason: f_str("reason"),
+            })
+        }
         "tap" | "click" => {
             let (x, y) = (
                 f_num("x").context("tap 缺少 x")?,
@@ -1299,6 +1371,20 @@ fn parse_args_value(raw: &Value) -> Value {
     }
 }
 
+fn extract_finish_flags(args: &Value) -> (bool, String) {
+    let finish = args
+        .get("finish")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let summary = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (finish, summary)
+}
+
 /// Parses either a single tool call or a batched `act(steps: [...])` call.
 /// For single calls, returns `(decision, Vec::new())`.
 /// For `act`, clamps to `MAX_ACT_STEPS` (5), validates each atomic sub-step, and returns
@@ -1309,6 +1395,17 @@ pub fn parse_decision_or_steps(
     sent: (u32, u32),
     native: (u32, u32),
 ) -> Result<(AndroidDecision, Vec<AndroidDecision>)> {
+    let (dec, steps, _, _) = parse_call_with_finish(name, args, sent, native)?;
+    Ok((dec, steps))
+}
+
+fn parse_call_with_finish(
+    name: &str,
+    args: &Value,
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<(AndroidDecision, Vec<AndroidDecision>, bool, String)> {
+    let (finish, finish_summary) = extract_finish_flags(args);
     if name.trim().eq_ignore_ascii_case("act") {
         let arr = args
             .get("steps")
@@ -1333,7 +1430,7 @@ pub fn parse_decision_or_steps(
             let act_lower = act_name.trim().to_ascii_lowercase();
             let allowed = matches!(
                 act_lower.as_str(),
-                "tap" | "click" | "long_press" | "longpress" | "swipe" | "scroll" | "drag"
+                "open_app" | "launch_app" | "tap" | "click" | "long_press" | "longpress" | "swipe" | "scroll" | "drag"
                     | "input_text" | "input" | "type_text" | "type"
                     | "press_key" | "key" | "hotkey" | "wait" | "pause"
             );
@@ -1353,15 +1450,17 @@ pub fn parse_decision_or_steps(
             steps.push(parse_decision(act_name, &sub_args, sent, native)?);
         }
         let first = steps[0].clone();
-        return Ok((first, steps));
+        return Ok((first, steps, finish, finish_summary));
     }
     let dec = parse_decision(name, args, sent, native)?;
-    Ok((dec, Vec::new()))
+    Ok((dec, Vec::new(), finish, finish_summary))
 }
 
 struct ParsedOutcome {
     decision: AndroidDecision,
     steps: Vec<AndroidDecision>,
+    finish: bool,
+    finish_summary: String,
     usage: Value,
     response_id: Option<String>,
     call_id: Option<String>,
@@ -1389,10 +1488,12 @@ fn extract_from_responses_value(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(String::from);
-                let (decision, steps) = parse_decision_or_steps(name, &args, sent, native)?;
+                let (decision, steps, finish, finish_summary) = parse_call_with_finish(name, &args, sent, native)?;
                 return Ok(ParsedOutcome {
                     decision,
                     steps,
+                    finish,
+                    finish_summary,
                     usage,
                     response_id,
                     call_id,
@@ -1408,6 +1509,8 @@ fn extract_from_responses_value(
                         return Ok(ParsedOutcome {
                             decision: dec,
                             steps,
+                            finish: false,
+                            finish_summary: String::new(),
                             usage,
                             response_id,
                             call_id: None,
@@ -1419,10 +1522,12 @@ fn extract_from_responses_value(
     }
     if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-        let (decision, steps) = parse_decision_or_steps(&name, &val, sent, native)?;
+        let (decision, steps, finish, finish_summary) = parse_call_with_finish(&name, &val, sent, native)?;
         return Ok(ParsedOutcome {
             decision,
             steps,
+            finish,
+            finish_summary,
             usage,
             response_id,
             call_id,
@@ -1520,10 +1625,12 @@ fn extract_outcome_from_responses_text(
     }
     if let Some((name, args, call_id)) = fallback_call {
         let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-        let (decision, steps) = parse_decision_or_steps(&name, &val, sent, native)?;
+        let (decision, steps, finish, finish_summary) = parse_call_with_finish(&name, &val, sent, native)?;
         return Ok(ParsedOutcome {
             decision,
             steps,
+            finish,
+            finish_summary,
             usage: json!({}),
             response_id: None,
             call_id,
@@ -1586,7 +1693,17 @@ fn try_parse_json_text_decision(
 
 fn resolve_auth_and_url(cfg: &settings::AndroidSettings) -> Result<(Auth, String, String)> {
     if cfg.auth_mode == "chatgpt" {
-        let plan = chatgpt::Plan::open()?;
+        let cached = session_slot().lock().ok().and_then(|s| s.cached_plan.clone());
+        let plan = match cached {
+            Some(p) => p,
+            None => {
+                let p = chatgpt::Plan::open()?;
+                if let Ok(mut s) = session_slot().lock() {
+                    s.cached_plan = Some(p.clone());
+                }
+                p
+            }
+        };
         return Ok((
             Auth::Plan(plan),
             OPENAI_URL.to_string(),
@@ -1624,7 +1741,7 @@ fn encode_frame_with_quality(
     max_height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
-    let sent = frame.size_in(max_height);
+    let sent = compute_upload_dimensions(frame.w, frame.h, max_height);
     let jpeg = frame.jpeg_in(quality, sent)?;
     let native = if native_override.0 > 0 && native_override.1 > 0 {
         native_override
@@ -2265,6 +2382,8 @@ async fn call_model_http(
         outcome: ParsedOutcome {
             decision: dec,
             steps,
+            finish: false,
+            finish_summary: String::new(),
             usage,
             response_id: None,
             call_id: None,
@@ -3118,6 +3237,8 @@ fn plan_step_blocking_internal(
             model_ms = t_model.elapsed().as_millis() as u64;
             let mut final_dec = call_res.outcome.decision;
             let final_steps = call_res.outcome.steps;
+            let final_finish = call_res.outcome.finish;
+            let final_finish_summary = call_res.outcome.finish_summary;
 
             // 2. Opt-in pre-tap `precise_click` enlarged verification (upstream `dab3b09` + `9abd531`).
             // Covers both `Tap` and `LongPress`, rejects `not_here` instead of silently waiting,
@@ -3202,6 +3323,8 @@ fn plan_step_blocking_internal(
             Ok::<_, anyhow::Error>((
                 final_dec,
                 final_steps,
+                final_finish,
+                final_finish_summary,
                 call_res.api,
                 call_res.transport,
                 call_res.tier,
@@ -3237,7 +3360,7 @@ fn plan_step_blocking_internal(
     let ms = t0.elapsed().as_millis() as u64;
     match res {
         Ok(None) => StepResponse::err("已停止执行".into(), true),
-        Ok(Some((mut decision, mut steps, api, transport, tier, usage, response_id, call_id, conn, lane, winning_hold))) => {
+        Ok(Some((mut decision, mut steps, mut finish, mut finish_summary, api, transport, tier, usage, response_id, call_id, conn, lane, winning_hold))) => {
             // Settle ledger cost.
             let step_tokens = usage["input_tokens"].as_u64()
                 .or_else(|| usage["prompt_tokens"].as_u64())
@@ -3309,10 +3432,16 @@ fn plan_step_blocking_internal(
             };
             if let Some(hit_reason) = sensitive_hit {
                 needs_confirm = true;
+                finish = false;
+                finish_summary.clear();
                 steps.clear();
                 decision = AndroidDecision::Fail {
                     reason: format!("高危操作需您手动确认：{hit_reason}"),
                 };
+            }
+            if refined_miss {
+                finish = false;
+                finish_summary.clear();
             }
             let steps_count = if steps.is_empty() { 1 } else { steps.len() };
 
@@ -3372,6 +3501,8 @@ fn plan_step_blocking_internal(
                 budget_blocked: false,
                 closer_attached,
                 pressed_ring_attached,
+                finish,
+                finish_summary,
                 ws_reused,
                 off_lane_think,
                 precise_moved,
@@ -3423,6 +3554,8 @@ fn plan_step_blocking_internal(
                 budget_blocked: false,
                 closer_attached,
                 pressed_ring_attached,
+                finish: false,
+                finish_summary: String::new(),
                 ws_reused,
                 off_lane_think,
                 precise_moved,
@@ -3923,6 +4056,40 @@ mod tests {
         let (w_norm, h_norm) = compute_upload_dimensions(1080, 2400, upload_max_height(false));
         let (w_hyb, h_hyb) = compute_upload_dimensions(1080, 2400, upload_max_height(true));
         assert!(w_norm < w_hyb && h_norm < h_hyb, "600 upload must be smaller than 1080 hybrid");
+        assert!(w_norm <= 512 && h_norm <= 1024, "portrait fast upload must fit 2 vision tiles: {w_norm}x{h_norm}");
+
+        let (open_dec, open_steps, open_fin, open_sum) = parse_call_with_finish(
+            "open_app",
+            &json!({"name": "浏览器", "reason": "打开浏览器", "finish": true, "summary": "已打开浏览器"}),
+            (460, 1022),
+            (1080, 2400),
+        )
+        .unwrap();
+        assert_eq!(open_dec, AndroidDecision::OpenApp { name: "浏览器".into(), reason: "打开浏览器".into() });
+        assert!(open_steps.is_empty());
+        assert!(open_fin);
+        assert_eq!(open_sum, "已打开浏览器");
+
+        let (act_first, act_steps, act_fin, act_sum) = parse_call_with_finish(
+            "act",
+            &json!({
+                "reason": "搜索谷歌",
+                "finish": true,
+                "summary": "已搜索谷歌",
+                "steps": [
+                    {"action": "open_app", "name": "浏览器"},
+                    {"action": "wait", "ms": 400},
+                    {"action": "tap", "x": 200, "y": 100}
+                ]
+            }),
+            (460, 1022),
+            (1080, 2400),
+        )
+        .unwrap();
+        assert_eq!(act_steps.len(), 3);
+        assert!(matches!(act_first, AndroidDecision::OpenApp { ref name, .. } if name == "浏览器"));
+        assert!(act_fin);
+        assert_eq!(act_sum, "已搜索谷歌");
 
         // Tight think gate checks
         assert!(!step_needs_think("请帮我打开微信然后搜索一下张三的聊天记录发个表情包测试一下", 1, false, false, ""));

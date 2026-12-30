@@ -1,0 +1,217 @@
+package com.ufomaker.sayhand
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.SystemClock
+
+/**
+ * Direct local launcher for installed Android apps (fast 0-LLM path for pure "打开XXX"
+ * utterances and `open_app` tool execution inside compound agent tasks).
+ */
+object AppLauncher {
+    private const val CACHE_TTL_MS = 60_000L
+
+    private data class CachedApp(
+        val label: String,
+        val pkg: String,
+        val labelLower: String,
+    )
+
+    @Volatile
+    private var cachedApps: List<CachedApp> = emptyList()
+
+    @Volatile
+    private var cacheLoadedMs: Long = 0L
+
+    private val ALIAS_PACKAGES: Map<String, List<String>> = mapOf(
+        "微信" to listOf("com.tencent.mm"),
+        "wechat" to listOf("com.tencent.mm"),
+        "qq" to listOf("com.tencent.mobileqq"),
+        "支付宝" to listOf("com.eg.android.AlipayGphone"),
+        "alipay" to listOf("com.eg.android.AlipayGphone"),
+        "淘宝" to listOf("com.taobao.taobao"),
+        "美团" to listOf("com.sankuai.meituan"),
+        "美团外卖" to listOf("com.sankuai.meituan.takeoutnew"),
+        "京东" to listOf("com.jingdong.app.mall"),
+        "拼多多" to listOf("com.xunmeng.pinduoduo"),
+        "抖音" to listOf("com.ss.android.ugc.aweme"),
+        "小红书" to listOf("com.xingin.xhs"),
+        "b站" to listOf("tv.danmaku.bili"),
+        "哔哩哔哩" to listOf("tv.danmaku.bili"),
+        "bilibili" to listOf("tv.danmaku.bili"),
+        "高德" to listOf("com.autonavi.minimap"),
+        "高德地图" to listOf("com.autonavi.minimap"),
+        "百度地图" to listOf("com.baidu.BaiduMap"),
+        "百度" to listOf("com.baidu.searchbox"),
+        "谷歌" to listOf("com.android.chrome"),
+        "chrome" to listOf("com.android.chrome"),
+        "夸克" to listOf("com.quark.browser"),
+        "设置" to listOf("com.android.settings"),
+        "settings" to listOf("com.android.settings"),
+        "相机" to listOf("com.android.camera", "com.miui.camera"),
+        "相册" to listOf("com.miui.gallery", "com.google.android.apps.photos"),
+        "日历" to listOf("com.android.calendar", "com.xiaomi.calendar"),
+        "时钟" to listOf("com.android.deskclock"),
+        "计算器" to listOf("com.miui.calculator", "com.android.calculator2"),
+        "备忘录" to listOf("com.miui.notes"),
+        "笔记" to listOf("com.miui.notes"),
+        "浏览器" to listOf(
+            "com.android.browser",
+            "com.miui.browser",
+            "com.android.chrome",
+            "com.quark.browser",
+            "com.microsoft.emmx",
+            "mark.via",
+            "org.mozilla.firefox",
+        ),
+        "browser" to listOf(
+            "com.android.browser",
+            "com.miui.browser",
+            "com.android.chrome",
+            "com.quark.browser",
+            "com.microsoft.emmx",
+            "mark.via",
+            "org.mozilla.firefox",
+        ),
+    )
+
+    private val COMPOUND_MARKERS = listOf(
+        "然后", "再", "并", "并且", "搜", "查", "找", "看", "点", "发", "买",
+        "里", "中", "的", "，", ",", "、", "：", ":", " ", "\n", "then", "and",
+    )
+
+    private val LEAD_PREFIXES = listOf(
+        "请你帮我", "请帮我", "麻烦帮我", "帮我", "帮忙", "给我", "请", "现在", "马上", "去",
+    )
+
+    private val OPEN_VERBS = listOf("打开一下", "启动一下", "进入一下", "打开", "启动", "开启", "进入", "open ", "launch ")
+
+    private val TRAIL_FILLERS = listOf("吧", "一下", "啊", "呀", "呢", "哦", "。", "！", "!", ".", "?", "？")
+
+    /**
+     * Extracts an app name ONLY when [utterance] is a pure "打开XXX" command with no follow-up action.
+     * Compound utterances like "打开浏览器然后搜索谷歌" return `null` so the full agent loop handles them.
+     */
+    fun extractDirectOpenAppTarget(utterance: String): String? {
+        var s = utterance.trim()
+        if (s.isEmpty()) return null
+        var changed = true
+        while (changed) {
+            changed = false
+            for (tail in TRAIL_FILLERS) {
+                if (s.endsWith(tail)) {
+                    s = s.removeSuffix(tail).trim()
+                    changed = true
+                }
+            }
+        }
+        changed = true
+        while (changed) {
+            changed = false
+            for (pre in LEAD_PREFIXES) {
+                if (s.startsWith(pre)) {
+                    s = s.removePrefix(pre).trim()
+                    changed = true
+                }
+            }
+        }
+        val lower = s.lowercase()
+        val target = OPEN_VERBS.firstNotNullOfOrNull { verb ->
+            if (lower.startsWith(verb)) s.substring(verb.length).trim() else null
+        } ?: return null
+        if (target.isEmpty() || target.length > 16) return null
+        val targetLower = target.lowercase()
+        if (COMPOUND_MARKERS.any { targetLower.contains(it) }) return null
+        return target
+    }
+
+    private fun loadLaunchableApps(context: Context, forceRefresh: Boolean = false): List<CachedApp> {
+        val now = SystemClock.elapsedRealtime()
+        val current = cachedApps
+        if (!forceRefresh && current.isNotEmpty() && now - cacheLoadedMs < CACHE_TTL_MS) {
+            return current
+        }
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+        val list = resolved
+            .mapNotNull { ri ->
+                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == context.packageName) return@mapNotNull null
+                val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault("")
+                if (label.isEmpty()) return@mapNotNull null
+                CachedApp(label = label, pkg = pkg, labelLower = label.lowercase())
+            }
+            .distinctBy { "${it.pkg}|${it.labelLower}" }
+        cachedApps = list
+        cacheLoadedMs = now
+        return list
+    }
+
+    private fun resolveDefaultBrowserPkg(context: Context): String? {
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+        val ri = runCatching { context.packageManager.resolveActivity(probe, 0) }.getOrNull() ?: return null
+        val pkg = ri.activityInfo?.packageName ?: return null
+        if (pkg == "android" || pkg == context.packageName) return null
+        return pkg
+    }
+
+    private fun findBestApp(context: Context, query: String, apps: List<CachedApp>): CachedApp? {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return null
+
+        // 1. Exact label match
+        apps.firstOrNull { it.labelLower == q }?.let { return it }
+
+        // 2. Default system browser when user asks for "浏览器" / "browser"
+        if (q == "浏览器" || q == "browser") {
+            resolveDefaultBrowserPkg(context)?.let { defaultPkg ->
+                apps.firstOrNull { it.pkg == defaultPkg }?.let { return it }
+            }
+        }
+
+        // 3. Built-in alias package match
+        val aliasPkgs = ALIAS_PACKAGES[q]
+        if (aliasPkgs != null) {
+            for (pkg in aliasPkgs) {
+                apps.firstOrNull { it.pkg.equals(pkg, ignoreCase = true) }?.let { return it }
+            }
+        }
+
+        // 4. Label contains query (prefer shortest label)
+        apps.filter { it.labelLower.contains(q) }
+            .minByOrNull { it.label.length }
+            ?.let { return it }
+
+        // 5. Query contains label (skip 1-char labels to avoid false hits)
+        apps.filter { it.label.length >= 2 && q.contains(it.labelLower) }
+            .maxByOrNull { it.label.length }
+            ?.let { return it }
+
+        return null
+    }
+
+    fun launchByName(context: Context, query: String): Pair<Boolean, String> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return false to "应用名称为空"
+        var apps = loadLaunchableApps(context, forceRefresh = false)
+        var target = findBestApp(context, clean, apps)
+        if (target == null) {
+            apps = loadLaunchableApps(context, forceRefresh = true)
+            target = findBestApp(context, clean, apps)
+        }
+        if (target == null) {
+            return false to "未找到应用「$clean」"
+        }
+        val launch = context.packageManager.getLaunchIntentForPackage(target.pkg)
+            ?: return false to "应用「${target.label}」无法启动"
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        return try {
+            context.startActivity(launch)
+            true to target.label
+        } catch (t: Throwable) {
+            false to "启动「${target.label}」失败：${t.javaClass.simpleName}"
+        }
+    }
+}

@@ -418,7 +418,7 @@ class FloatingBallService : Service() {
         panel.addView(statusTranscript)
 
         val tip = TextView(this).apply {
-            text = "字幕仅在对话/回复/报错时显示 · 触摸穿透不挡操作"
+            text = "字幕仅显示当前一条，结束后自动清空 · 触摸穿透不挡操作"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(8), 0, 0)

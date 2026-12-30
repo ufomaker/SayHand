@@ -276,6 +276,29 @@ object AgentRunner {
             updateStatus(Status(state = STATE_ERROR, lastError = "指令为空，无法执行"))
             return false
         }
+        if (hybrid == null) {
+            SubtitleStore.clear()
+            val directApp = AppLauncher.extractDirectOpenAppTarget(cleaned)
+            if (directApp != null) {
+                val (launched, label) = AppLauncher.launchByName(context.applicationContext, directApp)
+                if (launched) {
+                    val summary = "已打开$label"
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
+                    updateStatus(
+                        Status(
+                            state = STATE_DONE,
+                            task = cleaned,
+                            step = 1,
+                            maxSteps = 1,
+                            lastAction = "打开应用",
+                            lastSummary = summary,
+                            lastReason = summary,
+                        ),
+                    )
+                    return true
+                }
+            }
+        }
         if (!SayHandCore.isLoaded) {
             SubtitleStore.append(SubtitleStore.Kind.ERROR, "核心未加载")
             updateStatus(Status(state = STATE_ERROR, task = cleaned, lastError = "Rust 核心未加载"))
@@ -728,11 +751,14 @@ object AgentRunner {
             val sentH = resp.optInt("sent_h", estSentH)
             val kb = resp.optInt("kb", resp.optInt("image_kb", 0))
             val stepsCount = resp.optInt("steps_count", batchSteps.size)
+            val wantFinish = resp.optBoolean("finish", false)
+            val finishSummary = resp.optString("finish_summary", "").trim()
 
             // 3. Execute decision (or `act` batch) via AccessibilityService.
             var checkTapX = -1
             var checkTapY = -1
             var didMutatingGesture = false
+            var didOpenAppOk = false
             var skipToNextLoop = false
             var actionStartElapsedMs = SystemClock.elapsedRealtime()
             prevUnmoved = false
@@ -788,6 +814,7 @@ object AgentRunner {
                                 lastReason = summary,
                             ),
                         )
+                        maybeStartQueuedFollowUp(context, hybrid)
                         return
                     }
                     "fail" -> {
@@ -827,6 +854,32 @@ object AgentRunner {
                         skipToNextLoop = true
                         break
                     }
+                    "open_app" -> {
+                        val appName = subDec.optString("name", "").trim()
+                        val desc = "打开「$appName」"
+                        updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, subReason))
+                        if (!markedActionStart) {
+                            SayHandCore.nativeMarkActionStart()
+                            actionStartElapsedMs = SystemClock.elapsedRealtime()
+                            markedActionStart = true
+                        }
+                        SayHandCore.nativeSnapshotPreActionFrame(-1, -1)
+                        var launchLabel = appName
+                        val ok = execSyncBool {
+                            val (success, info) = AppLauncher.launchByName(context, appName)
+                            launchLabel = info
+                            success
+                        }
+                        if (ok) {
+                            didOpenAppOk = true
+                            didMutatingGesture = true
+                        }
+                        history.add(
+                            "$desc ${if (ok) "成功($launchLabel)" else "失败($launchLabel)"}" +
+                                if (subReason.isNotBlank()) " · $subReason" else "",
+                        )
+                        if (subIdx < batchSteps.lastIndex && !sleepInterruptibly(500L)) return
+                    }
                     "tap" -> {
                         val x = subDec.optInt("x", 0)
                         val y = subDec.optInt("y", 0)
@@ -864,7 +917,11 @@ object AgentRunner {
                         val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
                             if (subReason.isNotBlank()) " · $subReason" else ""
                         history.add(note)
-                        if (subIdx < batchSteps.lastIndex && !sleepInterruptibly(100L)) return
+                        if (subIdx < batchSteps.lastIndex) {
+                            val nextAction = batchSteps[subIdx + 1].optString("action", "")
+                            val gapMs = if (nextAction == "input_text") 220L else 100L
+                            if (!sleepInterruptibly(gapMs)) return
+                        }
                     }
                     "long_press" -> {
                         val x = subDec.optInt("x", 0)
@@ -1092,6 +1149,7 @@ object AgentRunner {
             }
             val execMs = SystemClock.elapsedRealtime() - execStartMs
             var settleMs = 0L
+            var stepEffectiveChange = didOpenAppOk
 
             if (!skipToNextLoop) {
                 // Continuous multi-frame settle (MediaProjection) vs single post-action A11y capture + reuse.
@@ -1099,7 +1157,7 @@ object AgentRunner {
                     val settleStartMs = SystemClock.elapsedRealtime()
                     var anyChanged = false
                     if (isMediaProjectionActive()) {
-                        val moved = SayHandCore.nativeWaitScreenSettle(300L, 150L, 1200L)
+                        val moved = SayHandCore.nativeWaitScreenSettle(220L, 120L, 850L)
                         val diffJson = runCatching {
                             JSONObject(SayHandCore.nativeCheckScreenChanged(checkTapX, checkTapY, 96))
                         }.getOrNull()
@@ -1135,8 +1193,9 @@ object AgentRunner {
                         }
                     }
                     settleMs = SystemClock.elapsedRealtime() - settleStartMs
+                    stepEffectiveChange = anyChanged || didOpenAppOk
 
-                    if (!anyChanged && history.isNotEmpty()) {
+                    if (!anyChanged && !didOpenAppOk && history.isNotEmpty()) {
                         prevUnmoved = true
                         val lastIdx = history.lastIndex
                         if (checkTapX >= 0 && checkTapY >= 0) {
@@ -1167,8 +1226,29 @@ object AgentRunner {
             val totalStepMs = SystemClock.elapsedRealtime() - stepStartMs
             Log.i(
                 TAG,
-                "step=$step total=${totalStepMs}ms [shot=${shotMs}ms($shotMsg) tree=${treeMs}ms encode=${encodeMs}ms ws=${wsWaitMs}ms model=${modelMs}ms exec=${execMs}ms settle=${settleMs}ms] sent=${sentW}x${sentH} kb=$kb tier=$tier transport=$transport steps=$stepsCount",
+                "step=$step total=${totalStepMs}ms [shot=${shotMs}ms($shotMsg) tree=${treeMs}ms encode=${encodeMs}ms ws=${wsWaitMs}ms model=${modelMs}ms exec=${execMs}ms settle=${settleMs}ms] sent=${sentW}x${sentH} kb=$kb tier=$tier transport=$transport steps=$stepsCount finish=$wantFinish",
             )
+            if (wantFinish && !skipToNextLoop && stepEffectiveChange && !userTakeoverPending.get() && !replanPending.get()) {
+                val summary = finishSummary.ifBlank { reason.ifBlank { "已完成" } }
+                PointerOverlay.active?.hideLater()
+                if (summary.isNotBlank()) {
+                    SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
+                }
+                hybrid?.onProgress?.invoke("完成", "$summary（耗时 ${SystemClock.elapsedRealtime() - startedMs}ms）")
+                updateStatus(
+                    Status(
+                        state = STATE_DONE,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastAction = "完成",
+                        lastSummary = summary,
+                        lastReason = summary,
+                    ),
+                )
+                maybeStartQueuedFollowUp(context, hybrid)
+                return
+            }
         }
         } finally {
             SayHandAccessibilityService.onUserTakeover = null
@@ -1188,6 +1268,16 @@ object AgentRunner {
                 lastError = limitMsg,
             ),
         )
+    }
+
+    private fun maybeStartQueuedFollowUp(context: Context, hybrid: HybridConfig?) {
+        val nextTask = pendingMeanwhileNote.trim().also { pendingMeanwhileNote = "" }
+        if (hybrid == null && nextTask.isNotEmpty() && !isCancelPhrase(nextTask)) {
+            Log.i(TAG, "chaining queued follow-up task len=${nextTask.length}")
+            mainHandler.post {
+                start(context, nextTask)
+            }
+        }
     }
 
     private fun isMediaProjectionActive(): Boolean =

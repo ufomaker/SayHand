@@ -5,18 +5,15 @@ import android.os.Looper
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Process-wide ring buffer holding ONLY assistant-to-user dialogue subtitles:
+ * Process-wide holder for ONLY the single current assistant-to-user message:
  * - [Kind.REPLY]: model reply or concise completion summary.
  * - [Kind.CONFIRM]: confirmation prompt when user action is required.
  * - [Kind.ERROR]: real errors/timeouts that need attention.
  *
- * User instructions (voice transcripts / typed commands, [Kind.HEARD]) and low-level
- * execution steps (tap, swipe, input, wait, annotate) intentionally stay out of this
- * store so the screen stays quiet and unobstructed.
+ * Old messages are replaced immediately on each new update and permanently cleared
+ * when expired, dismissed, or when a new task begins.
  */
 object SubtitleStore {
-    private const val MAX_ENTRIES = 24
-
     enum class Kind(val tag: String) {
         HEARD("听"),
         REPLY("答"),
@@ -34,7 +31,7 @@ object SubtitleStore {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
-    private val entries = ArrayDeque<Entry>(MAX_ENTRIES)
+    private val entries = ArrayDeque<Entry>(1)
     private val nextId = AtomicLong(1L)
     private val nextRevision = AtomicLong(1L)
     private val listeners = mutableSetOf<(List<Entry>) -> Unit>()
@@ -72,17 +69,19 @@ object SubtitleStore {
 
     fun clear() {
         val snap = synchronized(lock) {
+            lastLiveCaption = ""
+            lastErrorText = ""
             if (entries.isEmpty()) return
             entries.clear()
-            lastLiveCaption = ""
             entries.toList()
         }
         dispatch(snap)
     }
 
     /**
-     * Appends a new line (or updates the latest line when [replaceLastIfSameKind] is true,
-     * keeping streaming replies compact).
+     * Shows [rawText] as the single current message, replacing any previous entry.
+     * When [replaceLastIfSameKind] is true and the current entry has the same kind,
+     * the entry id is preserved while its revision bumps for streaming updates.
      */
     fun append(kind: Kind, rawText: String, isError: Boolean = (kind == Kind.ERROR), replaceLastIfSameKind: Boolean = false) {
         if (kind == Kind.HEARD) return
@@ -91,28 +90,25 @@ object SubtitleStore {
         val effectiveError = isError || kind == Kind.ERROR
         val snap = synchronized(lock) {
             val last = entries.lastOrNull()
-            if (replaceLastIfSameKind && last != null && last.kind == kind && last.isError == effectiveError) {
-                entries.removeLast()
-                entries.addLast(last.copy(text = text, revision = nextRevision.getAndIncrement()))
-            } else if (last != null && last.kind == kind && last.isError == effectiveError && last.text == text) {
+            if (last != null && last.kind == kind && last.isError == effectiveError && last.text == text) {
                 return
-            } else {
-                if (effectiveError) {
-                    lastErrorText = text
-                }
-                entries.addLast(
-                    Entry(
-                        id = nextId.getAndIncrement(),
-                        kind = kind,
-                        text = text,
-                        isError = effectiveError,
-                        revision = nextRevision.getAndIncrement(),
-                    ),
-                )
-                while (entries.size > MAX_ENTRIES) {
-                    entries.removeFirst()
-                }
             }
+            if (effectiveError) {
+                lastErrorText = text
+            }
+            val next = if (replaceLastIfSameKind && last != null && last.kind == kind && last.isError == effectiveError) {
+                last.copy(text = text, revision = nextRevision.getAndIncrement())
+            } else {
+                Entry(
+                    id = nextId.getAndIncrement(),
+                    kind = kind,
+                    text = text,
+                    isError = effectiveError,
+                    revision = nextRevision.getAndIncrement(),
+                )
+            }
+            entries.clear()
+            entries.addLast(next)
             entries.toList()
         }
         dispatch(snap)
