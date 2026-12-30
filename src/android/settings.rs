@@ -26,6 +26,7 @@ pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
 pub const MINICPM_MODEL: &str = "minicpm-o-5.5";
 pub const MINICPM_OMNI_MODEL: &str = "minicpm-o-5.5-omni";
+pub const MINICPM_HYBRID_MODEL: &str = "minicpm-o-5.5-hybrid";
 
 pub fn is_minicpm_model(model: &str) -> bool {
     crate::minicpm_duplex::is_minicpm_model(model)
@@ -33,6 +34,10 @@ pub fn is_minicpm_model(model: &str) -> bool {
 
 pub fn is_minicpm_omni_model(model: &str) -> bool {
     crate::minicpm_duplex::is_omni_model(model)
+}
+
+pub fn is_minicpm_hybrid_model(model: &str) -> bool {
+    crate::minicpm_duplex::is_hybrid_model(model)
 }
 
 pub const DEFAULT_PROVIDER_URL: &str = ""; // Xiaoma gateway URL is user-configured (not hardcoded in repo)
@@ -1151,6 +1156,7 @@ pub fn redacted_json() -> String {
         "budget_refresh_s": s.budget_refresh_s,
         "show_on_ball": s.show_on_ball,
         "minicpm_omni_enabled": s.minicpm_omni_enabled || is_minicpm_omni_model(&s.live_model),
+        "minicpm_hybrid_enabled": is_minicpm_hybrid_model(&s.live_model),
         "storage": mode,
         "migrated_from_a2": migrated,
         "migration_note": note,

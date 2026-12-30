@@ -127,17 +127,25 @@ pub const OPENAI: &str = "openai";
 pub const GPT_LIVE: &str = "gpt-live-1.2";
 pub const MINICPM_AUDIO: &str = "minicpm-o-5.5";
 pub const MINICPM_OMNI: &str = "minicpm-o-5.5-omni";
+pub const MINICPM_HYBRID: &str = "minicpm-o-5.5-hybrid";
 pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
 pub const MINICPM_KEY_ENV: &str = "MINICPM_API_KEY";
 pub const DEEPSEEK: &str = "deepseek";
 
 pub fn is_minicpm(live_model: &str) -> bool {
     let m = live_model.trim();
-    m.eq_ignore_ascii_case(MINICPM_AUDIO) || m.eq_ignore_ascii_case(MINICPM_OMNI)
+    m.eq_ignore_ascii_case(MINICPM_AUDIO)
+        || m.eq_ignore_ascii_case(MINICPM_OMNI)
+        || m.eq_ignore_ascii_case(MINICPM_HYBRID)
 }
 
 pub fn is_minicpm_omni(live_model: &str) -> bool {
-    live_model.trim().eq_ignore_ascii_case(MINICPM_OMNI)
+    let m = live_model.trim();
+    m.eq_ignore_ascii_case(MINICPM_OMNI) || m.eq_ignore_ascii_case(MINICPM_HYBRID)
+}
+
+pub fn is_minicpm_hybrid(live_model: &str) -> bool {
+    live_model.trim().eq_ignore_ascii_case(MINICPM_HYBRID)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

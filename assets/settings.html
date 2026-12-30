@@ -206,7 +206,7 @@ const WORDS = {
     connect: "连接", connecting: "正在连接…", connected: "已连接", connectTitle: "连接账号", getKey: "获取 API Key", paste: "粘贴", privacy: "隐私", browser: "在浏览器中继续", plango: "使用 ChatGPT 继续", planok: "已连接 ChatGPT 订阅", usage: "管理用量", swap: "更换 API Key", cut: "断开连接", out: "退出登录", balance: "余额",
     model: "模型", speed: "速度", normal: "普通", quick: "快速", pointer: "鼠标速度", slow: "慢", fast: "快", language: "语言", prefs: "偏好", account: "账号", reset: "恢复默认", resetSure: "恢复默认设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
     mic: "麦克风", mics: "系统默认", nomic: "没有麦克风", quiet: "没有声音", way: "说话方式", key: "按住说话", open: "直接说话", hot: "快捷键", press: "按下想用的键", badkey: "这个键不能用", hears: "语音识别", off: "关闭",
-    voiceEngine: "语音引擎", veDefault: "默认", veAudio: "MiniCPM 音频 (0.30/分)", veOmni: "MiniCPM omni看屏 (0.45/分)", veKeyOk: "MiniCPM Key 已就绪", veKeyMiss: "缺少 MINICPM_API_KEY",
+    voiceEngine: "语音引擎", veDefault: "默认", veAudio: "MiniCPM 音频 (0.30/分)", veOmni: "MiniCPM omni (0.45/分)", veHybrid: "omni+GPT混合 (0.45+按需)", veHybridHint: "MiniCPM常开看屏直执，难处/无变化自动升级GPT高清精修", veKeyOk: "MiniCPM Key 已就绪", veKeyMiss: "缺少 MINICPM_API_KEY", veGptMiss: " · 未配GPT后援",
     tryKey: (k) => ["按住 ", k, " 说话"], tryOpen: "直接说话", add: "添加", drop: "删除", clearPrefs: "清空偏好", clearLog: "清空使用记录", sureP: "清空偏好？", sureL: "清空使用记录？", clear: "清空", cleared: "已清空",
     // what can be added with one press: on the button, and as it is written down; … is for the user to fill in
     ideas: [["干活更积极", "干活更积极"], ["少说话", "少说话"], ["多等我确认", "多等我确认，动手前先问我"], ["主要教我怎么做", "主要教我怎么做，不要替我操作"], ["默认用…浏览器", "默认用 … 浏览器"]],
@@ -225,7 +225,7 @@ const WORDS = {
     connect: "Connect", connecting: "Connecting…", connected: "Connected", connectTitle: "Connect an account", getKey: "Get an API key", paste: "Paste", privacy: "Privacy", browser: "Continue in your browser", plango: "Continue with ChatGPT", planok: "ChatGPT plan connected", usage: "Manage usage", swap: "Change API key", cut: "Disconnect", out: "Sign out", balance: "Balance",
     model: "Model", speed: "Speed", normal: "Normal", quick: "Fast", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Preferences", account: "Account", reset: "Restore defaults", resetSure: "Restore defaults?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
     mic: "Microphone", mics: "System default", nomic: "No microphone", quiet: "No sound", way: "How to talk", key: "Hold to talk", open: "Just talk", hot: "Shortcut", press: "Press a key", badkey: "This key can’t be used", hears: "Speech recognition", off: "Off",
-    voiceEngine: "Voice engine", veDefault: "Default", veAudio: "MiniCPM Audio (0.30/m)", veOmni: "MiniCPM Omni (0.45/m)", veKeyOk: "MiniCPM key ready", veKeyMiss: "Missing MINICPM_API_KEY",
+    voiceEngine: "Voice engine", veDefault: "Default", veAudio: "MiniCPM Audio (0.30/m)", veOmni: "MiniCPM Omni (0.45/m)", veHybrid: "Omni+GPT Hybrid (0.45+GPT)", veHybridHint: "MiniCPM foreground + GPT HD backup on demand", veKeyOk: "MiniCPM key ready", veKeyMiss: "Missing MINICPM_API_KEY", veGptMiss: " · GPT backup missing",
     tryKey: (k) => ["Hold ", k, " and talk"], tryOpen: "Just talk", add: "Add", drop: "Delete", clearPrefs: "Clear preferences", clearLog: "Clear history", sureP: "Clear preferences?", sureL: "Clear history?", clear: "Clear", cleared: "Cleared",
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
     quota: "Quota & budget", qTotal: "Total", qUsed: "Used", qRem: "Remaining", qOver: "Over budget", qEst: "Est.", qUnset: "Not set",
@@ -337,14 +337,18 @@ const choice = (r) => el("div", { class: "row" }, el("span", { class: "fill", st
 const ways = () => ({ id: "mode", name: "way", value: state.talk.mode, options: [["key", "key"], ["open", "open"]] });
 const voiceEngineRow = () => {
   const cur = state.talk.engine || "default";
-  const opts = [["default", "veDefault"], ["minicpm-audio", "veAudio"], ["minicpm-omni", "veOmni"]];
-  const hint = cur === "default" ? "" : (state.talk.minicpm_key ? w("veKeyOk") : w("veKeyMiss"));
-  return el("div", { class: "row", style: "flex-wrap:wrap;gap:6px;padding:8px 0" },
+  const opts = [["default", "veDefault"], ["minicpm-audio", "veAudio"], ["minicpm-omni", "veOmni"], ["minicpm-hybrid", "veHybrid"]];
+  const baseHint = cur === "default" ? "" : (state.talk.minicpm_key ? w("veKeyOk") : w("veKeyMiss"));
+  const gptMiss = cur === "minicpm-hybrid" && state.talk.gpt_ready === false;
+  const hint = baseHint + (gptMiss ? w("veGptMiss") : "");
+  const okColor = state.talk.minicpm_key && !gptMiss ? "#1b5e36" : "var(--bad)";
+  return el("div", { class: "row", style: "flex-wrap:wrap;gap:4px;padding:5px 0" },
     el("div", { style: "display:flex;align-items:center;width:100%;gap:8px" },
       el("span", { style: "flex:none" }, w("voiceEngine")),
-      hint && el("span", { style: `margin-left:auto;font-size:11.5px;color:${state.talk.minicpm_key ? "#1b5e36" : "var(--bad)"}` }, hint)),
-    el("div", { class: "qseg", style: "margin-left:0;width:100%;display:grid;grid-template-columns:auto 1fr 1fr" }, opts.map(([v, k]) =>
-      el("button", { id: "ve-" + v, "aria-pressed": String(cur === v), style: "white-space:nowrap;font-size:11.5px;padding:0 6px", onclick: () => { if (cur === v) return; state.talk.engine = v; if (v !== "default") state.talk.mode = "open"; choose("voice_engine", v, k); } }, w(k)))));
+      hint && el("span", { style: `margin-left:auto;font-size:11px;color:${okColor};white-space:nowrap;overflow:hidden;text-overflow:ellipsis` }, hint)),
+    el("div", { class: "qseg", style: "margin-left:0;width:100%;display:grid;grid-template-columns:1fr 1fr;gap:3px" }, opts.map(([v, k]) =>
+      el("button", { id: "ve-" + v, "aria-pressed": String(cur === v), style: "white-space:nowrap;text-align:center;font-size:11.5px;padding:0 6px;height:28px", onclick: () => { if (cur === v) return; state.talk.engine = v; if (v !== "default") state.talk.mode = "open"; choose("voice_engine", v, k); } }, w(k)))),
+    cur === "minicpm-hybrid" && el("div", { style: "width:100%;font-size:10.5px;color:var(--sub);line-height:1.3" }, w("veHybridHint")));
 };
 
 const next = (words, page, more) => go(words, () => (page ? move({ page }) : finish()), { id: "next", ...more });

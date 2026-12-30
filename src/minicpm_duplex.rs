@@ -47,8 +47,13 @@ pub const MINICPM_URL_ENV: &str = "MINICPM_REALTIME_URL";
 pub const MINICPM_ENV_FILENAME: &str = "minicpm.env";
 pub const MINICPM_VOICE_ID: &str = "minicpm-o-5.5";
 pub const MINICPM_OMNI_VOICE_ID: &str = "minicpm-o-5.5-omni";
+pub const MINICPM_HYBRID_VOICE_ID: &str = "minicpm-o-5.5-hybrid";
 pub const MINICPM_AUDIO_CREDITS_PER_MIN: f64 = 0.30;
 pub const MINICPM_OMNI_CREDITS_PER_MIN: f64 = 0.45;
+pub const MINICPM_HYBRID_CREDITS_PER_MIN: f64 = 0.45;
+/// Upstream SayHand default `[screen].jpeg_quality` (`src/config.rs`), used for HD GPT escalation.
+pub const UPSTREAM_DEFAULT_JPEG_QUALITY: u8 = 85;
+pub const HYBRID_LOW_CONFIDENCE_THRESHOLD: f64 = 0.65;
 pub const OMNI_JPEG_QUALITY: u8 = 72;
 
 pub const INPUT_RATE: u32 = 16_000;
@@ -60,11 +65,18 @@ pub const DEFAULT_SYSTEM_PROMPT: &str =
 
 pub fn is_minicpm_model(model: &str) -> bool {
     let m = model.trim();
-    m.eq_ignore_ascii_case(MINICPM_VOICE_ID) || m.eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID)
+    m.eq_ignore_ascii_case(MINICPM_VOICE_ID)
+        || m.eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID)
+        || m.eq_ignore_ascii_case(MINICPM_HYBRID_VOICE_ID)
 }
 
 pub fn is_omni_model(model: &str) -> bool {
-    model.trim().eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID)
+    let m = model.trim();
+    m.eq_ignore_ascii_case(MINICPM_OMNI_VOICE_ID) || m.eq_ignore_ascii_case(MINICPM_HYBRID_VOICE_ID)
+}
+
+pub fn is_hybrid_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case(MINICPM_HYBRID_VOICE_ID)
 }
 
 /// Computes a session-locked even `(w, h)` that keeps clear small UI text while bounding payload:
@@ -133,6 +145,255 @@ pub fn omni_system_prompt(frame_w: u32, frame_h: u32) -> String {
 4. 涉及支付、转账、删除数据或发送不可撤回消息时，先口头向用户确认，不要擅自点击确认。\n\
 5. 用户要求停止或取消时，立即调用 stop。\n\
 6. 用户询问当前时间时调用 get_current_time。回答保持简短直接。"
+    )
+}
+
+/// Reason why the hybrid foreground (MiniCPM omni) escalated to the GPT high-res backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscalationReason {
+    /// Click/action executed by MiniCPM caused no visible screen or region change.
+    NoChange,
+    /// Repeated missed clicks around the same target area.
+    MissedClick,
+    /// Tiny target / dense UI / low coordinate confidence (< 0.65).
+    SmallOrDense,
+    /// Complex multi-step planning that benefits from GPT reasoning.
+    ComplexPlan,
+    /// MiniCPM explicitly invoked `escalate_to_gpt`.
+    SelfRequest,
+}
+
+impl EscalationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoChange => "no_change",
+            Self::MissedClick => "missed_click",
+            Self::SmallOrDense => "small_target",
+            Self::ComplexPlan => "complex_plan",
+            Self::SelfRequest => "self_request",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::NoChange => "画面无变化",
+            Self::MissedClick => "连续点偏",
+            Self::SmallOrDense => "小目标/密集界面",
+            Self::ComplexPlan => "复杂多步规划",
+            Self::SelfRequest => "主动请求后援",
+        }
+    }
+
+    pub fn allows_multi_step(self) -> bool {
+        matches!(self, Self::ComplexPlan | Self::SelfRequest)
+    }
+}
+
+pub fn classify_escalation_reason(raw: &str) -> EscalationReason {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.contains("miss") || s.contains("点偏") || s.contains("偏了") {
+        EscalationReason::MissedClick
+    } else if s.contains("no_change") || s.contains("unchanged") || s.contains("无变化") {
+        EscalationReason::NoChange
+    } else if s.contains("small")
+        || s.contains("dense")
+        || s.contains("tiny")
+        || s.contains("小目标")
+        || s.contains("密集")
+        || s.contains("低置信")
+    {
+        EscalationReason::SmallOrDense
+    } else if s.contains("plan")
+        || s.contains("complex")
+        || s.contains("multi")
+        || s.contains("复杂")
+        || s.contains("多步")
+        || s.contains("规划")
+    {
+        EscalationReason::ComplexPlan
+    } else {
+        EscalationReason::SelfRequest
+    }
+}
+
+/// Checks optional `confidence` (0.0–1.0) emitted by MiniCPM on click/long_press in hybrid mode.
+pub fn extract_confidence(args: &Value) -> Option<f64> {
+    args.get("confidence")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok()))
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+}
+
+/// Trigger #2: returns `SmallOrDense` when coordinate confidence is low or hint explicitly flags small/dense UI.
+pub fn should_escalate_for_confidence(confidence: Option<f64>, reason_hint: &str) -> Option<EscalationReason> {
+    if confidence.is_some_and(|c| c < HYBRID_LOW_CONFIDENCE_THRESHOLD) {
+        return Some(EscalationReason::SmallOrDense);
+    }
+    let h = reason_hint.trim().to_ascii_lowercase();
+    if !h.is_empty()
+        && (h.contains("密集")
+            || h.contains("很小")
+            || h.contains("太小")
+            || h.contains("小按钮")
+            || h.contains("小图标")
+            || h.contains("看不清")
+            || h.contains("uncertain")
+            || h.contains("dense ui")
+            || h.contains("tiny"))
+    {
+        return Some(EscalationReason::SmallOrDense);
+    }
+    None
+}
+
+/// Encodes a screenshot at upstream default HD JPEG quality (`85`, aligned with `[screen].jpeg_quality`).
+pub fn encode_hd_screenshot(frame: &crate::frame::Frame, max_height: u32) -> Result<(Vec<u8>, (u32, u32))> {
+    let sent = if max_height > 0 {
+        frame.size_in(max_height)
+    } else {
+        (frame.w, frame.h)
+    };
+    let jpeg = frame.jpeg_in(UPSTREAM_DEFAULT_JPEG_QUALITY, sent)?;
+    Ok((jpeg, sent))
+}
+
+/// Formats a crisp progress notification sent to MiniCPM via `input.standalone_event` so it
+/// announces GPT backup progress and keeps watching the screen for completion.
+pub fn format_standalone_progress(phase: &str, detail: &str) -> String {
+    let clean = detail.trim();
+    if clean.is_empty() {
+        format!("【GPT后援·{phase}】请继续关注屏幕并简短向用户语音播报。")
+    } else {
+        format!("【GPT后援·{phase}】{clean}。请继续观察屏幕并简短向用户语音汇报。")
+    }
+}
+
+/// Tracks recent MiniCPM actions and enforces escalation cooldowns so GPT quota is spent only when needed.
+#[derive(Clone, Debug)]
+pub struct EscalationTracker {
+    pub consecutive_no_change: u32,
+    pub escalation_count: u64,
+    pub last_reason: Option<EscalationReason>,
+    last_action_norm: Option<(i32, i32)>,
+    last_auto_at: Option<Instant>,
+    last_explicit_at: Option<Instant>,
+    auto_cooldown: Duration,
+    explicit_cooldown: Duration,
+}
+
+impl Default for EscalationTracker {
+    fn default() -> Self {
+        Self {
+            consecutive_no_change: 0,
+            escalation_count: 0,
+            last_reason: None,
+            last_action_norm: None,
+            last_auto_at: None,
+            last_explicit_at: None,
+            auto_cooldown: Duration::from_secs(4),
+            explicit_cooldown: Duration::from_millis(1500),
+        }
+    }
+}
+
+impl EscalationTracker {
+    pub fn with_cooldowns(auto_cooldown: Duration, explicit_cooldown: Duration) -> Self {
+        Self {
+            auto_cooldown,
+            explicit_cooldown,
+            ..Self::default()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_no_change = 0;
+        self.last_action_norm = None;
+        self.last_auto_at = None;
+        self.last_explicit_at = None;
+    }
+
+    /// Trigger #1: call after a MiniCPM `click`/`long_press` settles and frame diff is computed.
+    /// Returns `Some(NoChange | MissedClick)` only when the screen and region did not change and cooldown elapsed.
+    pub fn observe_action_result(
+        &mut self,
+        is_press: bool,
+        norm_xy: Option<(f64, f64)>,
+        screen_changed: bool,
+        region_changed: bool,
+        now: Instant,
+    ) -> Option<EscalationReason> {
+        if !is_press {
+            return None;
+        }
+        if screen_changed || region_changed {
+            self.consecutive_no_change = 0;
+            self.last_action_norm = None;
+            return None;
+        }
+        let near_prev = match (self.last_action_norm, norm_xy) {
+            (Some((px, py)), Some((nx, ny))) => {
+                ((px - nx.round() as i32).abs() <= 45) && ((py - ny.round() as i32).abs() <= 45)
+            }
+            _ => false,
+        };
+        if let Some((nx, ny)) = norm_xy {
+            self.last_action_norm = Some((nx.round() as i32, ny.round() as i32));
+        }
+        self.consecutive_no_change = self.consecutive_no_change.saturating_add(1);
+        if self.last_auto_at.is_some_and(|t| now.saturating_duration_since(t) < self.auto_cooldown) {
+            return None;
+        }
+        let reason = if near_prev || self.consecutive_no_change >= 2 {
+            EscalationReason::MissedClick
+        } else {
+            EscalationReason::NoChange
+        };
+        self.last_auto_at = Some(now);
+        self.last_reason = Some(reason);
+        self.escalation_count = self.escalation_count.saturating_add(1);
+        Some(reason)
+    }
+
+    /// Claims an escalation triggered by low confidence (#2) or explicit `escalate_to_gpt` (#3/#4).
+    pub fn try_claim(&mut self, reason: EscalationReason, now: Instant) -> bool {
+        let min_gap = if matches!(reason, EscalationReason::SelfRequest | EscalationReason::ComplexPlan) {
+            self.explicit_cooldown
+        } else {
+            self.auto_cooldown
+        };
+        let last = if matches!(reason, EscalationReason::SelfRequest | EscalationReason::ComplexPlan) {
+            self.last_explicit_at
+        } else {
+            self.last_auto_at
+        };
+        if last.is_some_and(|t| now.saturating_duration_since(t) < min_gap) {
+            return false;
+        }
+        if matches!(reason, EscalationReason::SelfRequest | EscalationReason::ComplexPlan) {
+            self.last_explicit_at = Some(now);
+        } else {
+            self.last_auto_at = Some(now);
+        }
+        self.last_reason = Some(reason);
+        self.escalation_count = self.escalation_count.saturating_add(1);
+        true
+    }
+}
+
+/// Builds the hybrid-mode system prompt: MiniCPM omni handles realtime listening, screen watching,
+/// speech, and simple direct actions; GPT backup is escalated only when needed to control quota.
+pub fn hybrid_system_prompt(frame_w: u32, frame_h: u32) -> String {
+    format!(
+        "{}\n\n\
+混合协作模式（MiniCPM 前台 + GPT 高清后援）：\n\
+- 简单明确的动作（大按钮点击、滚动/滑动、返回/桌面、open_app、向已聚焦输入框打字）直接自己执行，节省 GPT 额度。\n\
+- 在以下 4 种情况呼叫 `escalate_to_gpt` 升级给 GPT 高清后援（程序会自动发送当前高清截图、裁剪放大并做点前精修）：\n\
+  1. 你刚点击/操作后发现点偏或画面无预期变化（reason=\"missed_click\" 或 \"no_change\"）。\n\
+  2. 目标很小、图标/文字密集、坐标没有把握（reason=\"small_target\" 或 \"dense_ui\"；也可在 click/long_press 里填入较低的 confidence < 0.65，系统会自动转交 GPT 精修）。\n\
+  3. 复杂的多步任务需要整体规划（reason=\"complex_plan\"）。\n\
+  4. 你判断自己需要 GPT 精确坐标或复核（reason=\"self_request\"，可附带疑似坐标 x/y 供裁剪放大）。\n\
+- 收到【GPT后援·…】事件后，简短自然地用中文语音向用户播报进度或结果，并继续观察最新屏幕帧。",
+        omni_system_prompt(frame_w, frame_h)
     )
 }
 
@@ -431,6 +692,95 @@ impl DuplexConfig {
             max_reconnects: DEFAULT_MAX_RECONNECTS,
         }
     }
+
+    /// Builds an `fc_duplex: true`, `mode=omni` hybrid configuration adding `escalate_to_gpt`
+    /// and optional coordinate `confidence` on press tools so MiniCPM collaborates with GPT backup.
+    pub fn hybrid(endpoint: String, frame_w: u32, frame_h: u32, max_slice_nums: Option<u8>) -> Self {
+        let slices = max_slice_nums
+            .unwrap_or_else(|| recommended_max_slice_nums(frame_w, frame_h))
+            .clamp(1, 4);
+        Self {
+            endpoint,
+            model: MODELBEST_MODEL.to_string(),
+            mode: DuplexMode::Omni,
+            fc_duplex: true,
+            ref_audio_lang: Some("zh".to_string()),
+            system_prompt: hybrid_system_prompt(frame_w, frame_h),
+            generate_audio: true,
+            max_slice_nums: Some(slices),
+            tools: hybrid_tools(),
+            local_barge_in: true,
+            max_reconnects: DEFAULT_MAX_RECONNECTS,
+        }
+    }
+}
+
+/// Hybrid-mode tool list: all `omni_tools()` (with optional `confidence` on click/long_press)
+/// plus `escalate_to_gpt` so MiniCPM can actively request GPT HD vision + crops + pre-tap zoom.
+pub fn hybrid_tools() -> Vec<Value> {
+    let mut tools = omni_tools();
+    for tool in &mut tools {
+        let name = tool
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name == "click" || name == "long_press" {
+            if let Some(props) = tool
+                .get_mut("function")
+                .and_then(|f| f.get_mut("parameters"))
+                .and_then(|p| p.get_mut("properties"))
+                .and_then(Value::as_object_mut)
+            {
+                props.insert(
+                    "confidence".into(),
+                    json!({
+                        "type": "number",
+                        "description": "可选：坐标置信度 0.0-1.0；低于 0.65 时自动转交 GPT 高清精修后再点"
+                    }),
+                );
+            }
+        }
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "escalate_to_gpt",
+            "description": "仅在必要时升级呼叫 GPT 高清视觉后援（附带高清截图、裁剪放大与点前精修）：点偏/无变化、小目标/密集界面、复杂多步规划、或主动需要复核。简单操作请直接自己完成以节省额度。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "需要 GPT 协助完成的具体目标或当前子任务"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "enum": ["small_target", "dense_ui", "no_change", "missed_click", "complex_plan", "self_request"],
+                        "description": "升级原因"
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "已尝试的动作、目标特征或界面卡点"
+                    },
+                    "x": {
+                        "type": "number",
+                        "description": "可选：疑似目标归一化横坐标 0-1000（供 GPT 局部裁剪放大）"
+                    },
+                    "y": {
+                        "type": "number",
+                        "description": "可选：疑似目标归一化纵坐标 0-1000（供 GPT 局部裁剪放大）"
+                    },
+                    "plan_only": {
+                        "type": "boolean",
+                        "description": "可选：true 表示只返回坐标/计划，false（默认）表示由后援协助执行并回传进度"
+                    }
+                },
+                "required": ["task", "reason"]
+            }
+        }
+    }));
+    tools
 }
 
 /// Default FC-duplex tool declarations exposed to MiniCPM-o 5.5 in `mode=audio`.
@@ -2179,6 +2529,97 @@ mod tests {
         assert_eq!(sz_2, (640, 360));
     }
 
+    #[test]
+    fn hybrid_tools_triggers_cooldown_and_hd_jpeg() {
+        assert!(is_minicpm_model(MINICPM_HYBRID_VOICE_ID));
+        assert!(is_omni_model(MINICPM_HYBRID_VOICE_ID));
+        assert!(is_hybrid_model(MINICPM_HYBRID_VOICE_ID));
+        assert!(!is_hybrid_model(MINICPM_OMNI_VOICE_ID));
+        assert!(!is_hybrid_model(MINICPM_VOICE_ID));
+        assert_eq!(UPSTREAM_DEFAULT_JPEG_QUALITY, 85);
+
+        let tools = hybrid_tools();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"escalate_to_gpt"));
+        assert!(names.contains(&"click"));
+        let click_props = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "click")
+            .unwrap()["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(click_props.contains_key("confidence"));
+
+        let cfg = DuplexConfig::hybrid(MODELBEST_REALTIME_URL.into(), 1280, 720, None);
+        assert_eq!(cfg.mode, DuplexMode::Omni);
+        assert!(cfg.system_prompt.contains("escalate_to_gpt"));
+        assert!(cfg.system_prompt.contains("GPT后援"));
+
+        assert_eq!(classify_escalation_reason("small_target"), EscalationReason::SmallOrDense);
+        assert_eq!(classify_escalation_reason("dense_ui"), EscalationReason::SmallOrDense);
+        assert_eq!(classify_escalation_reason("missed_click"), EscalationReason::MissedClick);
+        assert_eq!(classify_escalation_reason("no_change"), EscalationReason::NoChange);
+        assert_eq!(classify_escalation_reason("complex_plan"), EscalationReason::ComplexPlan);
+        assert_eq!(classify_escalation_reason("other"), EscalationReason::SelfRequest);
+
+        assert_eq!(should_escalate_for_confidence(Some(0.45), ""), Some(EscalationReason::SmallOrDense));
+        assert_eq!(should_escalate_for_confidence(Some(0.90), "点击按钮"), None);
+        assert_eq!(should_escalate_for_confidence(None, "点击底部确认按钮"), None);
+        assert_eq!(should_escalate_for_confidence(None, "密集界面里的小按钮"), Some(EscalationReason::SmallOrDense));
+
+        let mut tracker = EscalationTracker::with_cooldowns(Duration::from_secs(4), Duration::from_secs(1));
+        let t0 = Instant::now();
+        // Visible change never triggers escalation
+        assert_eq!(tracker.observe_action_result(true, Some((200.0, 300.0)), true, true, t0), None);
+        assert_eq!(tracker.escalation_count, 0);
+        // No change on first press triggers NoChange
+        assert_eq!(
+            tracker.observe_action_result(true, Some((200.0, 300.0)), false, false, t0 + Duration::from_secs(1)),
+            Some(EscalationReason::NoChange)
+        );
+        // Cooldown prevents duplicate escalation right away
+        assert_eq!(
+            tracker.observe_action_result(true, Some((205.0, 305.0)), false, false, t0 + Duration::from_secs(2)),
+            None
+        );
+        // After cooldown, clicking near the same spot triggers MissedClick
+        assert_eq!(
+            tracker.observe_action_result(true, Some((210.0, 300.0)), false, false, t0 + Duration::from_secs(6)),
+            Some(EscalationReason::MissedClick)
+        );
+        assert_eq!(tracker.escalation_count, 2);
+        // Explicit escalation has its own cooldown
+        assert!(tracker.try_claim(EscalationReason::SelfRequest, t0 + Duration::from_secs(6)));
+        assert!(!tracker.try_claim(EscalationReason::SelfRequest, t0 + Duration::from_millis(6500)));
+        assert!(tracker.try_claim(EscalationReason::ComplexPlan, t0 + Duration::from_secs(8)));
+
+        let msg = format_standalone_progress("完成", "已点击保存按钮");
+        let ev = build_standalone_event(Some("evt-1"), &msg);
+        assert_eq!(ev["type"], "input.standalone_event");
+        assert_eq!(ev["event_id"], "evt-1");
+        assert!(ev["content"].as_str().unwrap().contains("已点击保存按钮"));
+
+        // HD JPEG (quality 85) encodes larger / sharper than omni low-res JPEG (quality 72)
+        let mut noisy = vec![0u8; 640 * 360 * 4];
+        for y in 0..360u32 {
+            for x in 0..640u32 {
+                let i = ((y * 640 + x) * 4) as usize;
+                noisy[i] = ((x * 7 + y * 13) % 256) as u8;
+                noisy[i + 1] = ((x * 11 ^ y * 5) % 256) as u8;
+                noisy[i + 2] = ((x + y * 3) % 256) as u8;
+                noisy[i + 3] = 255;
+            }
+        }
+        let frame = crate::frame::Frame::new(640, 360, noisy);
+        let (hd_jpeg, hd_sz) = encode_hd_screenshot(&frame, 1080).unwrap();
+        let omni_jpeg = frame.jpeg_in(OMNI_JPEG_QUALITY, hd_sz).unwrap();
+        assert_eq!(hd_sz, (640, 360));
+        assert!(hd_jpeg.len() > omni_jpeg.len(), "HD q=85 ({}) should exceed omni q=72 ({})", hd_jpeg.len(), omni_jpeg.len());
+    }
+
     #[cfg(not(target_os = "android"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "live paid API test against wss://api.modelbest.cn (budget <= 5 min)"]
@@ -2444,6 +2885,355 @@ mod tests {
         }
         let report_path = format!("{scratch}/omni_bench_result.txt");
         let _ = std::fs::write(&report_path, &report);
+        print!("{report}");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live paid API test: real MiniCPM hybrid + real GPT HD escalation closed loop"]
+    async fn live_hybrid_minicpm_gpt_escalation_smoke() {
+        use std::fmt::Write as _;
+
+        fn read_wav_pcm16(path: &str) -> Vec<i16> {
+            let bytes = std::fs::read(path).expect("read wav");
+            let mut off = 12usize;
+            while off + 8 <= bytes.len() {
+                let id = &bytes[off..off + 4];
+                let sz = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+                off += 8;
+                if id == b"data" {
+                    let end = (off + sz).min(bytes.len());
+                    return bytes[off..end]
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                }
+                off += sz + (sz % 2);
+            }
+            panic!("no data chunk in {path}");
+        }
+
+        fn load_openai_key_silently() -> Key {
+            if let Ok(v) = std::env::var("OPENAI_API_KEY")
+                && !v.trim().is_empty()
+            {
+                return Key::from("OPENAI_API_KEY", v.trim()).expect("valid OPENAI_API_KEY");
+            }
+            let props = std::fs::read_to_string(".signing/preset-keys.properties")
+                .expect("read .signing/preset-keys.properties");
+            for line in props.lines() {
+                if let Some((k, v)) = line.split_once('=')
+                    && k.trim() == "officialOpenAiKey"
+                    && !v.trim().is_empty()
+                {
+                    return Key::from("OPENAI_API_KEY", v.trim()).expect("valid officialOpenAiKey");
+                }
+            }
+            panic!("no OpenAI key available");
+        }
+
+        async fn call_gpt_hd_point(
+            key: &Key,
+            model: &str,
+            hd_jpeg: &[u8],
+            crop_jpeg: &[u8],
+            sent_w: u32,
+            sent_h: u32,
+            crop_size: (u32, u32),
+            crop_area: [u32; 4],
+            task_desc: &str,
+        ) -> (u64, Option<(i32, i32)>, String) {
+            let hd_url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(hd_jpeg));
+            let crop_url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(crop_jpeg));
+            let prompt = format!(
+                "【SayHand 混合模式·GPT高清后援精修测试】\n\
+任务：{task_desc}\n\
+图1为高清全屏截图（{sent_w}x{sent_h}，JPEG质量85）。\n\
+图2为目标附近裁剪放大图（{cw}x{ch}，对应原图区域 [{x0},{y0},{x1},{y1}]）。\n\
+请调用 point 返回目标中心在原图 {sent_w}x{sent_h} 上的精确像素坐标 (x, y)，并简短说明目标颜色/位置。",
+                cw = crop_size.0,
+                ch = crop_size.1,
+                x0 = crop_area[0],
+                y0 = crop_area[1],
+                x1 = crop_area[2],
+                y1 = crop_area[3],
+            );
+            let body = json!({
+                "model": model,
+                "store": false,
+                "reasoning": {"effort": "none"},
+                "tool_choice": "required",
+                "tools": [{
+                    "type": "function",
+                    "name": "point",
+                    "description": "返回目标中心在全屏截图上的精确像素坐标",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "note": {"type": "string"}
+                        },
+                        "required": ["x", "y"]
+                    }
+                }],
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt},
+                        {"type": "input_image", "image_url": hd_url, "detail": "original"},
+                        {"type": "input_image", "image_url": crop_url, "detail": "original"}
+                    ]
+                }]
+            });
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap();
+            let t0 = Instant::now();
+            let resp = client
+                .post("https://api.openai.com/v1/responses")
+                .header("Authorization", key.bearer())
+                .json(&body)
+                .send()
+                .await
+                .expect("GPT request failed");
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let ms = t0.elapsed().as_millis() as u64;
+            if !status.is_success() {
+                return (ms, None, format!("HTTP {status}: {}", key.redact(&text).chars().take(240).collect::<String>()));
+            }
+            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let usage = val.get("usage").cloned().unwrap_or(Value::Null);
+            if let Some(arr) = val.get("output").and_then(Value::as_array) {
+                for item in arr {
+                    if item["type"] == "function_call" && item["name"] == "point" {
+                        let args: Value = item["arguments"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or(Value::Null);
+                        let px = args["x"].as_f64().map(|v| v.round() as i32);
+                        let py = args["y"].as_f64().map(|v| v.round() as i32);
+                        let note = args["note"].as_str().unwrap_or("").to_string();
+                        return (ms, px.zip(py), format!("note={note} usage={usage}"));
+                    }
+                }
+            }
+            (ms, None, format!("no_point_call usage={usage}"))
+        }
+
+        let scratch = std::env::var("HYBRID_BENCH_DIR")
+            .expect("HYBRID_BENCH_DIR required with synthetic frame.png, q_simple.wav, q_hard.wav");
+        let minicpm_key = load_local_key().expect("MINICPM_API_KEY required");
+        let openai_key = load_openai_key_silently();
+        let gpt_model = std::env::var("HYBRID_GPT_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".into());
+
+        // Load synthetic 1280x720 test UI image into BGRA Frame
+        let img = image::open(format!("{scratch}/frame.png"))
+            .expect("open frame.png")
+            .to_rgba8();
+        let (iw, ih) = img.dimensions();
+        let mut bgra = Vec::with_capacity((iw * ih * 4) as usize);
+        for p in img.pixels() {
+            bgra.push(p[2]);
+            bgra.push(p[1]);
+            bgra.push(p[0]);
+            bgra.push(p[3]);
+        }
+        let frame = crate::frame::Frame::new(iw, ih, bgra);
+
+        // Encode omni 1Hz frame (q=72) vs HD escalation frame (q=85) + zoomed crop (q=85)
+        let mut enc = OmniFrameEncoder::default();
+        let (omni_b64, omni_bytes, (fw, fh)) = enc.encode_frame(&frame).unwrap();
+        let slices = recommended_max_slice_nums(fw, fh);
+        let (hd_jpeg, (hd_w, hd_h)) = encode_hd_screenshot(&frame, crate::frame::FULL).unwrap();
+        let whole = crate::crops::Whole {
+            screen: (iw, ih),
+            sent: (hd_w, hd_h),
+            scale: 1.0,
+        };
+        let target_true = (1134i32, 44i32); // tiny green-bordered square inside dense top-right toolbar
+        let crop_view = whole.near((1100, 50));
+        let crop_jpeg = crop_view.jpeg(&frame, UPSTREAM_DEFAULT_JPEG_QUALITY).unwrap();
+
+        let q_simple = read_wav_pcm16(&format!("{scratch}/q_simple.wav"));
+        let q_hard = read_wav_pcm16(&format!("{scratch}/q_hard.wav"));
+
+        let cfg = DuplexConfig::hybrid(MODELBEST_REALTIME_URL.into(), fw, fh, Some(slices));
+        let (a_tx, a_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DuplexCmd>();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let _ = cmd_tx.send(DuplexCmd::VideoFrame(omni_b64));
+
+        let t0 = Instant::now();
+        let connect_ms = Arc::new(Mutex::new(0u64));
+        let connect_c = connect_ms.clone();
+        let first_audio = Arc::new(Mutex::new(None::<u64>));
+        let first_c = first_audio.clone();
+        let rtts = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let rtts_c = rtts.clone();
+        let spoken = Arc::new(Mutex::new(String::new()));
+        let spoken_c = spoken.clone();
+        let tools = Arc::new(Mutex::new(Vec::<(u64, String, Value)>::new()));
+        let tools_c = tools.clone();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_c = logs.clone();
+        let created_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created_c = created_flag.clone();
+        let cmd_c = cmd_tx.clone();
+        let escalated_tx = Arc::new(Mutex::new(None::<oneshot::Sender<(String, Value)>>));
+        let esc_c = escalated_tx.clone();
+        let (esc_done_tx, mut esc_done_rx) = oneshot::channel::<(String, Value)>();
+        *escalated_tx.lock().unwrap() = Some(esc_done_tx);
+
+        let runner = MiniCpmRunner { cfg, key: minicpm_key };
+        let task = tokio::spawn(async move {
+            runner
+                .run(a_rx, INPUT_RATE, cmd_rx, stop_rx, move |ev| match ev {
+                    DuplexEvent::SessionCreated { connect_ms, .. } => {
+                        *connect_c.lock().unwrap() = connect_ms;
+                        created_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    DuplexEvent::UnitCommitted { rtt_ms: Some(ms), .. } => {
+                        rtts_c.lock().unwrap().push(ms);
+                    }
+                    DuplexEvent::SpokenDelta { text, first_audio_ms, .. } => {
+                        if let Some(ms) = first_audio_ms {
+                            let mut g = first_c.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(ms);
+                            }
+                        }
+                        if !text.is_empty() {
+                            spoken_c.lock().unwrap().push_str(&text);
+                        }
+                    }
+                    DuplexEvent::SpokenEnd { turn_done: true, .. } => {
+                        spoken_c.lock().unwrap().push_str(" | ");
+                    }
+                    DuplexEvent::ToolCall(req) => {
+                        let ms = t0.elapsed().as_millis() as u64;
+                        let name = req.name.clone();
+                        let args = req.arguments.clone();
+                        tools_c.lock().unwrap().push((ms, name.clone(), args.clone()));
+                        if name == "escalate_to_gpt" {
+                            let _ = cmd_c.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({"ok": true, "status": "escalated", "message": "已升级呼叫GPT高清后援"}).to_string(),
+                            });
+                            if let Some(tx) = esc_c.lock().unwrap().take() {
+                                let _ = tx.send((name, args));
+                            }
+                        } else if let Some(r) = should_escalate_for_confidence(extract_confidence(&args), args.get("reason").and_then(Value::as_str).unwrap_or("")) {
+                            let _ = cmd_c.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({"ok": true, "status": "escalated", "reason": r.as_str()}).to_string(),
+                            });
+                            if let Some(tx) = esc_c.lock().unwrap().take() {
+                                let _ = tx.send((format!("{name}:low_conf"), args));
+                            }
+                        } else {
+                            let _ = cmd_c.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({"ok": true, "action": name, "simulated": true}).to_string(),
+                            });
+                        }
+                    }
+                    DuplexEvent::Warning(w) => logs_c.lock().unwrap().push(format!("WARN: {w}")),
+                    DuplexEvent::Closed { reason, error } => {
+                        logs_c.lock().unwrap().push(format!("CLOSED: {reason} err={error:?}"));
+                    }
+                    _ => {}
+                })
+                .await;
+        });
+
+        for _ in 0..80 {
+            if created_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(created_flag.load(std::sync::atomic::Ordering::SeqCst), "MiniCPM failed to connect: {:?}", logs.lock().unwrap());
+
+        // Turn 1: simple big blue button — expect direct MiniCPM click without GPT escalation.
+        let _ = a_tx.send(q_simple);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let simple_tools_count = tools.lock().unwrap().len();
+        let simple_escalated = esc_done_rx.try_recv().ok();
+
+        // Turn 2: dense tiny toolbar icon — expect escalate_to_gpt / low_conf or trigger #1 fallback.
+        let _ = a_tx.send(q_hard);
+        let mut trigger_source = "fallback_no_change_simulated".to_string();
+        let mut esc_args = Value::Null;
+        let esc_wait = tokio::time::timeout(Duration::from_secs(10), &mut esc_done_rx).await;
+        if let Ok(Ok((src, args))) = esc_wait {
+            trigger_source = src;
+            esc_args = args;
+        } else if let Some((src, args)) = simple_escalated {
+            trigger_source = src;
+            esc_args = args;
+        }
+
+        // Real GPT HD escalation with JPEG quality 85 + enlarged crop around the dense toolbar!
+        let (gpt_ms, gpt_pt, gpt_meta) = call_gpt_hd_point(
+            &openai_key,
+            &gpt_model,
+            &hd_jpeg,
+            &crop_jpeg,
+            hd_w,
+            hd_h,
+            crop_view.size,
+            crop_view.area,
+            "右上角密集小图标栏里，请精确定位带有紫色菱形(◆)或红色圆点的那个最小方块图标中心坐标",
+        )
+        .await;
+
+        let err_px = gpt_pt.map(|(x, y)| {
+            ((x as f64 - target_true.0 as f64).powi(2) + (y as f64 - target_true.1 as f64).powi(2)).sqrt()
+        });
+
+        // Push standalone_event back into live MiniCPM so it speaks the GPT result!
+        let progress_msg = format_standalone_progress(
+            "完成",
+            &match gpt_pt {
+                Some((x, y)) => format!("GPT高清精修已锁定紫色目标坐标({x}, {y})，耗时{gpt_ms}毫秒"),
+                None => format!("GPT精修未返回坐标（{gpt_ms}毫秒）"),
+            },
+        );
+        let spoken_before_ev_len = spoken.lock().unwrap().len();
+        let _ = cmd_tx.send(DuplexCmd::StandaloneEvent {
+            event_id: Some("gpt-live-smoke-1".into()),
+            content: progress_msg.clone(),
+        });
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let spoken_after_ev: String = spoken.lock().unwrap()[spoken_before_ev_len..].to_string();
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let total_s = t0.elapsed().as_secs_f64();
+
+        let mut report = String::new();
+        let _ = writeln!(report, "=== HYBRID LIVE CLOSED-LOOP RESULT ===");
+        let _ = writeln!(report, "total_duration_s={total_s:.2} est_minicpm_credits={:.3}", total_s / 60.0 * MINICPM_HYBRID_CREDITS_PER_MIN);
+        let _ = writeln!(report, "minicpm_connect_ms={} first_audio_ms={:?} rtts_ms={:?}", *connect_ms.lock().unwrap(), *first_audio.lock().unwrap(), *rtts.lock().unwrap());
+        let _ = writeln!(report, "frame_omni={}x{} slices={slices} q72_bytes={omni_bytes} ({:.1}KB)", fw, fh, omni_bytes as f64 / 1024.0);
+        let _ = writeln!(report, "frame_hd={}x{} q85_bytes={} ({:.1}KB) crop_size={:?} q85_crop_bytes={} ({:.1}KB)", hd_w, hd_h, hd_jpeg.len(), hd_jpeg.len() as f64 / 1024.0, crop_view.size, crop_jpeg.len(), crop_jpeg.len() as f64 / 1024.0);
+        let _ = writeln!(report, "turn1_simple_tool_count={simple_tools_count}");
+        let _ = writeln!(report, "escalation_trigger_source={trigger_source} args={esc_args}");
+        let _ = writeln!(report, "gpt_model={gpt_model} gpt_ms={gpt_ms} gpt_pt={gpt_pt:?} true_pt={target_true:?} err_px={err_px:?}");
+        let _ = writeln!(report, "gpt_meta={gpt_meta}");
+        let _ = writeln!(report, "standalone_event_sent={progress_msg}");
+        let _ = writeln!(report, "spoken_after_standalone_event={spoken_after_ev}");
+        let _ = writeln!(report, "all_spoken={}", *spoken.lock().unwrap());
+        for (ms, name, args) in tools.lock().unwrap().iter() {
+            let _ = writeln!(report, "  tool @{ms}ms: {name} {args}");
+        }
+        for l in logs.lock().unwrap().iter() {
+            let _ = writeln!(report, "  {l}");
+        }
+        let _ = std::fs::write(format!("{scratch}/hybrid_live_result.txt"), &report);
         print!("{report}");
     }
 }

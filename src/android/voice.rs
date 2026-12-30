@@ -64,6 +64,10 @@ pub struct VoiceStats {
     pub minicpm_first_audio_ms: u64,
     pub minicpm_unit_rtt_ms: u64,
     pub minicpm_omni: bool,
+    pub minicpm_hybrid: bool,
+    pub minicpm_escalations: u64,
+    pub minicpm_last_escalation_reason: String,
+    pub minicpm_last_escalation_ms: u64,
     pub minicpm_frame_w: u32,
     pub minicpm_frame_h: u32,
     pub minicpm_last_frame_bytes: usize,
@@ -103,6 +107,10 @@ impl Default for VoiceStats {
             minicpm_first_audio_ms: 0,
             minicpm_unit_rtt_ms: 0,
             minicpm_omni: false,
+            minicpm_hybrid: false,
+            minicpm_escalations: 0,
+            minicpm_last_escalation_reason: String::new(),
+            minicpm_last_escalation_ms: 0,
             minicpm_frame_w: 0,
             minicpm_frame_h: 0,
             minicpm_last_frame_bytes: 0,
@@ -132,6 +140,7 @@ struct EngineInner {
     minicpm_interrupt: bool,
     minicpm_pending_tools: std::collections::VecDeque<crate::minicpm_duplex::ToolCallRequest>,
     minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder,
+    hybrid_tracker: crate::minicpm_duplex::EscalationTracker,
     gate: Gate,
     pending_vad_piece: Option<(u64, Vec<i16>)>,
     live_utterance_buf: String,
@@ -159,6 +168,7 @@ impl EngineInner {
             minicpm_interrupt: false,
             minicpm_pending_tools: std::collections::VecDeque::new(),
             minicpm_encoder: crate::minicpm_duplex::OmniFrameEncoder::default(),
+            hybrid_tracker: crate::minicpm_duplex::EscalationTracker::default(),
             gate: Gate::default(),
             pending_vad_piece: None,
             live_utterance_buf: String::new(),
@@ -395,6 +405,10 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.stats.minicpm_first_audio_ms = 0;
         g.stats.minicpm_unit_rtt_ms = 0;
         g.stats.minicpm_omni = false;
+        g.stats.minicpm_hybrid = false;
+        g.stats.minicpm_escalations = 0;
+        g.stats.minicpm_last_escalation_reason.clear();
+        g.stats.minicpm_last_escalation_ms = 0;
         g.stats.minicpm_frame_w = 0;
         g.stats.minicpm_frame_h = 0;
         g.stats.minicpm_last_frame_bytes = 0;
@@ -404,6 +418,7 @@ pub fn start_session(mode: &str, sample_rate: u32) -> VoiceStats {
         g.minicpm_interrupt = false;
         g.minicpm_pending_tools.clear();
         g.minicpm_encoder = crate::minicpm_duplex::OmniFrameEncoder::default();
+        g.hybrid_tracker.reset();
         g.stats.service_running = true;
 
         if is_open_mic {
@@ -492,7 +507,8 @@ fn spawn_minicpm_listener(
         g.open_mic_stop = Some(stop_tx);
         g.minicpm_cmd_tx = Some(cmd_tx.clone());
     }
-    let omni = settings::is_minicpm_omni_model(&cfg.live_model) || cfg.minicpm_omni_enabled;
+    let hybrid = settings::is_minicpm_hybrid_model(&cfg.live_model);
+    let omni = settings::is_minicpm_omni_model(&cfg.live_model) || cfg.minicpm_omni_enabled || hybrid;
     let endpoint = crate::minicpm_duplex::resolve_endpoint(&cfg.live_url);
     let duplex_cfg = if omni {
         let primary = crate::android::displays::get_primary();
@@ -508,6 +524,7 @@ fn spawn_minicpm_listener(
         {
             g.minicpm_encoder = enc;
             g.stats.minicpm_omni = true;
+            g.stats.minicpm_hybrid = hybrid;
             g.stats.minicpm_frame_w = fw;
             g.stats.minicpm_frame_h = fh;
             g.stats.minicpm_last_activity_unix_ms = SystemTime::now()
@@ -515,7 +532,11 @@ fn spawn_minicpm_listener(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
         }
-        crate::minicpm_duplex::DuplexConfig::omni(endpoint, fw, fh, Some(slices))
+        if hybrid {
+            crate::minicpm_duplex::DuplexConfig::hybrid(endpoint, fw, fh, Some(slices))
+        } else {
+            crate::minicpm_duplex::DuplexConfig::omni(endpoint, fw, fh, Some(slices))
+        }
     } else {
         crate::minicpm_duplex::DuplexConfig {
             endpoint,
@@ -679,6 +700,7 @@ pub fn poll_minicpm_tool_call() -> Option<String> {
     let mut g = engine().lock().ok()?;
     let req = g.minicpm_pending_tools.pop_front()?;
     let is_omni = g.stats.minicpm_omni;
+    let is_hybrid = g.stats.minicpm_hybrid;
     let d = crate::android::displays::get_primary();
     let (sw, sh) = (d.w.max(1), d.h.max(1));
     let mut obj = serde_json::json!({
@@ -686,6 +708,7 @@ pub fn poll_minicpm_tool_call() -> Option<String> {
         "name": req.name,
         "arguments": req.arguments,
         "omni": is_omni,
+        "hybrid": is_hybrid,
         "screen_w": sw,
         "screen_h": sh,
     });
@@ -774,6 +797,92 @@ pub fn submit_minicpm_tool_result(tool_call_id: &str, content: &str) -> bool {
         .is_ok()
     } else {
         false
+    }
+}
+
+/// Pushes a proactive progress event into the active MiniCPM session via `input.standalone_event`.
+pub fn submit_minicpm_standalone_event(event_id: Option<&str>, content: &str) -> bool {
+    let clean = content.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let Ok(g) = engine().lock() else {
+        return false;
+    };
+    if let Some(tx) = &g.minicpm_cmd_tx {
+        tx.send(crate::minicpm_duplex::DuplexCmd::StandaloneEvent {
+            event_id: event_id.map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
+            content: clean.to_string(),
+        })
+        .is_ok()
+    } else {
+        false
+    }
+}
+
+/// Evaluates whether a hybrid MiniCPM action should escalate to GPT backup using shared
+/// Rust trigger rules and cooldowns (`EscalationTracker`).
+/// `phase`: `"pre"` (confidence / hint check) | `"post"` (frame diff check) | `"explicit"` (`escalate_to_gpt`).
+pub fn evaluate_hybrid_trigger_json(
+    phase: &str,
+    confidence: f64,
+    reason_hint: &str,
+    norm_x: f64,
+    norm_y: f64,
+    screen_changed: bool,
+    region_changed: bool,
+) -> String {
+    let Ok(mut g) = engine().lock() else {
+        return serde_json::json!({"escalate": false}).to_string();
+    };
+    if !g.stats.minicpm_hybrid {
+        return serde_json::json!({"escalate": false, "reason": ""}).to_string();
+    }
+    let now = Instant::now();
+    let res = match phase.trim().to_ascii_lowercase().as_str() {
+        "pre" => {
+            let conf = (confidence >= 0.0 && confidence.is_finite()).then_some(confidence);
+            crate::minicpm_duplex::should_escalate_for_confidence(conf, reason_hint)
+                .filter(|&r| g.hybrid_tracker.try_claim(r, now))
+        }
+        "post" => {
+            let xy = (norm_x.is_finite() && norm_y.is_finite() && norm_x >= 0.0 && norm_y >= 0.0)
+                .then_some((norm_x, norm_y));
+            g.hybrid_tracker
+                .observe_action_result(true, xy, screen_changed, region_changed, now)
+        }
+        "explicit" => {
+            let r = crate::minicpm_duplex::classify_escalation_reason(reason_hint);
+            g.hybrid_tracker.try_claim(r, now).then_some(r)
+        }
+        _ => None,
+    };
+    if let Some(reason) = res {
+        g.stats.minicpm_escalations = g.hybrid_tracker.escalation_count;
+        g.stats.minicpm_last_escalation_reason = reason.as_str().to_string();
+        g.touch();
+        serde_json::json!({
+            "escalate": true,
+            "reason": reason.as_str(),
+            "label_zh": reason.label_zh(),
+            "allows_multi_step": reason.allows_multi_step(),
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "escalate": false,
+            "reason": "",
+            "consecutive_no_change": g.hybrid_tracker.consecutive_no_change,
+        })
+        .to_string()
+    }
+}
+
+pub fn record_minicpm_escalation_ms(reason: &str, elapsed_ms: u64) {
+    if let Ok(mut g) = engine().lock() {
+        g.stats.minicpm_last_escalation_reason = reason.to_string();
+        g.stats.minicpm_last_escalation_ms = elapsed_ms;
+        g.touch();
     }
 }
 

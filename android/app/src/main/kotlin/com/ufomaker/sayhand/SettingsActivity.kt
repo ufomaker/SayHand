@@ -549,7 +549,7 @@ class SettingsActivity : Activity() {
         minicpmOmniSwitch.setOnCheckedChangeListener { _, checked ->
             if (selectedVoicePreset == "minicpm" && checked) {
                 selectVoicePreset("minicpm_omni")
-            } else if (selectedVoicePreset == "minicpm_omni" && !checked) {
+            } else if ((selectedVoicePreset == "minicpm_omni" || selectedVoicePreset == "minicpm_hybrid") && !checked) {
                 selectVoicePreset("minicpm")
             }
         }
@@ -1000,7 +1000,10 @@ class SettingsActivity : Activity() {
         twiceSwitch.isChecked = obj.optBoolean("twice", false)
         preciseClickSwitch.isChecked = obj.optBoolean("precise_click", false)
         if (::minicpmOmniSwitch.isInitialized) {
-            minicpmOmniSwitch.isChecked = obj.optBoolean("minicpm_omni_enabled", false) || selectedVoicePreset == "minicpm_omni"
+            minicpmOmniSwitch.isChecked =
+                obj.optBoolean("minicpm_omni_enabled", false) ||
+                selectedVoicePreset == "minicpm_omni" ||
+                selectedVoicePreset == "minicpm_hybrid"
         }
         proxyInput.setText(obj.optString("proxy", ""))
         selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
@@ -1124,6 +1127,18 @@ class SettingsActivity : Activity() {
                 voiceNoticeText.text = "提示：omni 模式直接看屏执行（不经 GPT），费率 0.45 积分/分钟；需开启无障碍权限以截图和点击。"
                 voiceNoticeText.visibility = View.VISIBLE
             }
+            "minicpm_hybrid" -> {
+                liveUrlInput.setText(ModelPresets.MINICPM_URL)
+                liveModelInput.setText(ModelPresets.MINICPM_HYBRID_MODEL)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText("gpt-transcribe")
+                selectedMode = "open_mic"
+                if (::minicpmOmniSwitch.isInitialized && !minicpmOmniSwitch.isChecked) {
+                    minicpmOmniSwitch.isChecked = true
+                }
+                voiceNoticeText.text = "提示：混合模式（0.45 积分/分钟 + GPT 按需）由 MiniCPM omni 常开听/看屏/直执，遇点偏、小目标/密集界面、复杂规划或主动呼叫时才上传高清截图（JPEG=85）+裁剪放大升级给 GPT 精修，并通过 standalone_event 回传播报。"
+                voiceNoticeText.visibility = View.VISIBLE
+            }
             "gpt_live" -> {
                 liveUrlInput.setText(ModelPresets.OPENAI_URL)
                 liveModelInput.setText(voice.defaultLiveModel)
@@ -1213,7 +1228,7 @@ class SettingsActivity : Activity() {
             styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
             val badge = voiceBadgeMap[preset.id] ?: continue
             val (bText, bBg, bFg) = when (preset.id) {
-                "minicpm", "minicpm_omni" -> {
+                "minicpm", "minicpm_omni", "minicpm_hybrid" -> {
                     val dedicated = keySlotMap["minicpm_key"]
                     when {
                         dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
@@ -1423,14 +1438,14 @@ class SettingsActivity : Activity() {
             else -> ModelPresets.modelById(selectedModelPreset).defaultModel
         }
         val resolvedLiveUrl = when (selectedVoicePreset) {
-            "minicpm", "minicpm_omni" -> ModelPresets.MINICPM_URL
+            "minicpm", "minicpm_omni", "minicpm_hybrid" -> ModelPresets.MINICPM_URL
             "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> liveUrlInput.text.toString().trim()
         }
         val resolvedTranscribeUrl = when (selectedVoicePreset) {
-            "minicpm", "minicpm_omni", "gpt_live" -> ModelPresets.OPENAI_URL
+            "minicpm", "minicpm_omni", "minicpm_hybrid", "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> resolvedProviderUrl.ifEmpty { ModelPresets.OPENAI_URL }
             else -> transcribeUrlInput.text.toString().trim()

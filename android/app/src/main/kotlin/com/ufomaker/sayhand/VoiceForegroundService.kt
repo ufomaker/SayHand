@@ -593,10 +593,11 @@ class VoiceForegroundService : Service() {
             val id = obj.optString("tool_call_id", "").trim()
             val name = obj.optString("name", "").trim().lowercase()
             val isOmni = obj.optBoolean("omni", false)
+            val isHybrid = obj.optBoolean("hybrid", false)
             val args = obj.optJSONObject("arguments") ?: org.json.JSONObject()
             if (id.isEmpty()) return
             val result = if (isOmni) {
-                executeOmniDirectTool(name, obj, args)
+                executeOmniDirectTool(name, obj, args, isHybrid)
             } else {
                 when (name) {
                     "run_desktop_task" -> {
@@ -628,13 +629,80 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private var hybridEventSeq: Long = 0L
+
+    private fun pushHybridStandaloneProgress(phase: String, detail: String) {
+        val seq = ++hybridEventSeq
+        val body = if (detail.isBlank()) {
+            "【GPT后援·$phase】请继续关注屏幕并简短向用户语音播报。"
+        } else {
+            "【GPT后援·$phase】${detail.trim()}。请继续观察屏幕并简短向用户语音汇报。"
+        }
+        try {
+            SayHandCore.nativePushMiniCpmStandaloneEvent("gpt-esc-$seq", body)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun launchHybridGptEscalation(
+        task: String,
+        reason: String,
+        contextNote: String,
+        hintPx: Int,
+        hintPy: Int,
+        planOnly: Boolean = false,
+    ): Boolean {
+        return AgentRunner.startHybridEscalation(
+            context = applicationContext,
+            task = task.ifBlank { "精确定位并完成当前操作" },
+            reason = reason,
+            contextNote = contextNote,
+            hintX = hintPx,
+            hintY = hintPy,
+            planOnly = planOnly,
+            onProgress = { phase, detail -> pushHybridStandaloneProgress(phase, detail) },
+        )
+    }
+
     private fun executeOmniDirectTool(
         name: String,
         envelope: org.json.JSONObject,
         args: org.json.JSONObject,
+        isHybrid: Boolean,
     ): org.json.JSONObject {
         val a11y = SayHandAccessibilityService.instance
         return when (name) {
+            "escalate_to_gpt" -> {
+                if (!isHybrid) {
+                    return org.json.JSONObject().put("ok", false).put("error", "当前非混合模式，未启用 GPT 后援")
+                }
+                val task = args.optString("task", "").trim()
+                val rawReason = args.optString("reason", "self_request").trim()
+                val ctxNote = args.optString("context", "").trim()
+                val planOnly = args.optBoolean("plan_only", false)
+                val hintPx = if (envelope.has("px")) envelope.optInt("px", -1) else -1
+                val hintPy = if (envelope.has("py")) envelope.optInt("py", -1) else -1
+                val gate = try {
+                    org.json.JSONObject(
+                        SayHandCore.nativeEvaluateHybridTrigger("explicit", -1.0, rawReason, -1.0, -1.0, false, false),
+                    )
+                } catch (_: Throwable) {
+                    org.json.JSONObject().put("escalate", true).put("reason", rawReason)
+                }
+                if (!gate.optBoolean("escalate", false)) {
+                    return org.json.JSONObject()
+                        .put("ok", false)
+                        .put("skipped", true)
+                        .put("message", "刚刚已呼叫过 GPT 后援，请等待当前结果")
+                }
+                val resolvedReason = gate.optString("reason", rawReason)
+                val started = launchHybridGptEscalation(task, resolvedReason, ctxNote, hintPx, hintPy, planOnly)
+                org.json.JSONObject()
+                    .put("ok", started)
+                    .put("status", if (started) "escalated" else "failed")
+                    .put("reason", resolvedReason)
+                    .put("message", if (started) "已升级呼叫 GPT 高清视觉后援，完成后将同步进度" else "启动 GPT 后援失败")
+            }
             "stop", "stop_current_task" -> {
                 AgentRunner.stop()
                 PointerOverlay.active?.hideLater(250L)
@@ -649,8 +717,84 @@ class VoiceForegroundService : Service() {
                 }
                 val px = envelope.optInt("px", 0).toFloat()
                 val py = envelope.optInt("py", 0).toFloat()
+                val normX = args.optDouble("x", -1.0)
+                val normY = args.optDouble("y", -1.0)
+                val reasonHint = args.optString("reason", "")
+                val conf = if (args.has("confidence")) args.optDouble("confidence", -1.0) else -1.0
+                if (isHybrid) {
+                    // Trigger #2: low coordinate confidence / small or dense UI -> escalate BEFORE pressing.
+                    val preGate = try {
+                        org.json.JSONObject(
+                            SayHandCore.nativeEvaluateHybridTrigger("pre", conf, reasonHint, normX, normY, false, false),
+                        )
+                    } catch (_: Throwable) {
+                        org.json.JSONObject().put("escalate", false)
+                    }
+                    if (preGate.optBoolean("escalate", false)) {
+                        val r = preGate.optString("reason", "small_target")
+                        launchHybridGptEscalation(
+                            task = reasonHint.ifBlank { "精确定位并点击目标" },
+                            reason = r,
+                            contextNote = "MiniCPM 置信度=$conf，候选坐标=(${px.toInt()}, ${py.toInt()})",
+                            hintPx = px.toInt(),
+                            hintPy = py.toInt(),
+                        )
+                        return org.json.JSONObject()
+                            .put("ok", true)
+                            .put("status", "escalated")
+                            .put("reason", r)
+                            .put("message", "坐标置信度低/目标较小，已转交 GPT 高清精修后再点击")
+                    }
+                    try { SayHandCore.nativeSnapshotPreActionFrame(px.toInt(), py.toInt()) } catch (_: Throwable) {}
+                }
                 mainHandler.post { PointerOverlay.active?.tapAt(px, py) {} }
                 val ok = execGestureOnA11y { cb -> a11y.tap(px, py, cb) }
+                if (isHybrid && ok) {
+                    // Trigger #1: verify screen/region changed after click; escalate with red-ring crop if unchanged.
+                    val capPx = px.toInt()
+                    val capPy = py.toInt()
+                    thread(name = "HybridDiffCheck", isDaemon = true) {
+                        try {
+                            Thread.sleep(260L)
+                            val latch = java.util.concurrent.CountDownLatch(1)
+                            var shotOk = false
+                            mainHandler.post {
+                                a11y.captureScreenshotToCore { s, _ ->
+                                    shotOk = s
+                                    latch.countDown()
+                                }
+                            }
+                            latch.await(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            if (shotOk) {
+                                val diff = org.json.JSONObject(SayHandCore.nativeCheckScreenChanged(capPx, capPy, 96))
+                                if (diff.optBoolean("has_before", false)) {
+                                    val postGate = org.json.JSONObject(
+                                        SayHandCore.nativeEvaluateHybridTrigger(
+                                            "post",
+                                            -1.0,
+                                            "",
+                                            normX,
+                                            normY,
+                                            diff.optBoolean("screen_changed", false),
+                                            diff.optBoolean("region_changed", false),
+                                        ),
+                                    )
+                                    if (postGate.optBoolean("escalate", false)) {
+                                        val r = postGate.optString("reason", "no_change")
+                                        launchHybridGptEscalation(
+                                            task = if (reasonHint.isBlank()) "刚才点击后画面无变化，请定位正确目标并点击" else "刚才尝试「$reasonHint」后画面无变化，请复核并精修点击",
+                                            reason = r,
+                                            contextNote = "MiniCPM 原点击屏幕坐标=($capPx, $capPy)，未产生画面变化",
+                                            hintPx = capPx,
+                                            hintPy = capPy,
+                                        )
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
                 org.json.JSONObject()
                     .put("ok", ok)
                     .put("action", "click")
@@ -664,6 +808,31 @@ class VoiceForegroundService : Service() {
                 val px = envelope.optInt("px", 0).toFloat()
                 val py = envelope.optInt("py", 0).toFloat()
                 val dur = args.optLong("duration_ms", 600L).coerceIn(400L, 3000L)
+                val reasonHint = args.optString("reason", "")
+                val conf = if (args.has("confidence")) args.optDouble("confidence", -1.0) else -1.0
+                if (isHybrid) {
+                    val preGate = try {
+                        org.json.JSONObject(
+                            SayHandCore.nativeEvaluateHybridTrigger("pre", conf, reasonHint, args.optDouble("x", -1.0), args.optDouble("y", -1.0), false, false),
+                        )
+                    } catch (_: Throwable) {
+                        org.json.JSONObject().put("escalate", false)
+                    }
+                    if (preGate.optBoolean("escalate", false)) {
+                        val r = preGate.optString("reason", "small_target")
+                        launchHybridGptEscalation(
+                            task = reasonHint.ifBlank { "精确定位并长按目标" },
+                            reason = r,
+                            contextNote = "MiniCPM 长按置信度=$conf，候选坐标=(${px.toInt()}, ${py.toInt()})",
+                            hintPx = px.toInt(),
+                            hintPy = py.toInt(),
+                        )
+                        return org.json.JSONObject()
+                            .put("ok", true)
+                            .put("status", "escalated")
+                            .put("reason", r)
+                    }
+                }
                 mainHandler.post { PointerOverlay.active?.longPressAt(px, py, dur) {} }
                 val ok = execGestureOnA11y { cb -> a11y.longPress(px, py, dur, cb) }
                 org.json.JSONObject()

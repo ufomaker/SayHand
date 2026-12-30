@@ -46,6 +46,8 @@ const SAME_PLACE: i32 = 12;
 const NOT_THERE_MOST: usize = 2;
 const MAX_UPLOAD_HEIGHT: u32 = 960;
 const JPEG_QUALITY: u8 = 72;
+/// Aligned with upstream SayHand default `[screen].jpeg_quality` (85) for hybrid GPT escalation.
+pub const UPSTREAM_HD_JPEG_QUALITY: u8 = crate::minicpm_duplex::UPSTREAM_DEFAULT_JPEG_QUALITY;
 /// Upstream `CLEARING_SHARE`: warn the model before context compaction resets the session.
 const CLEARING_SHARE: f64 = 0.85;
 const KEEP_TOKENS_OPENAI: u64 = 32_000;
@@ -1279,8 +1281,17 @@ fn should_try_ws(base_url: &str, on_plan: bool) -> bool {
 }
 
 fn encode_frame(frame: &Frame, native_override: (u32, u32)) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
-    let sent = frame.size_in(MAX_UPLOAD_HEIGHT);
-    let jpeg = frame.jpeg_in(JPEG_QUALITY, sent)?;
+    encode_frame_with_quality(frame, native_override, MAX_UPLOAD_HEIGHT, JPEG_QUALITY)
+}
+
+fn encode_frame_with_quality(
+    frame: &Frame,
+    native_override: (u32, u32),
+    max_height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
+    let sent = frame.size_in(max_height);
+    let jpeg = frame.jpeg_in(quality, sent)?;
     let native = if native_override.0 > 0 && native_override.1 > 0 {
         native_override
     } else {
@@ -1296,12 +1307,14 @@ struct ExtraImage {
     once: bool,
 }
 
-fn build_extra_views(
+fn build_extra_views_with_quality(
     frame: &Frame,
     sent: (u32, u32),
     scale: f64,
     pending_closer: Option<[i32; 4]>,
     prev_unmoved_tap: Option<(i32, i32)>,
+    crop_near_hint: Option<(i32, i32)>,
+    quality: u8,
 ) -> (Vec<ExtraImage>, bool, bool) {
     let whole = Whole {
         screen: (frame.w, frame.h),
@@ -1314,7 +1327,7 @@ fn build_extra_views(
 
     if let Some(area) = pending_closer {
         let view = whole.closer(area);
-        if let Ok(jpeg) = view.jpeg(frame, JPEG_QUALITY) {
+        if let Ok(jpeg) = view.jpeg(frame, quality) {
             let kb = jpeg.len() / 1024;
             let data_url = format!(
                 "data:image/jpeg;base64,{}",
@@ -1334,7 +1347,7 @@ fn build_extra_views(
         let sx = nx.clamp(0, frame.w.saturating_sub(1) as i32);
         let sy = ny.clamp(0, frame.h.saturating_sub(1) as i32);
         let view = whole.pressed((sx, sy));
-        if let Ok(jpeg) = view.jpeg(frame, JPEG_QUALITY) {
+        if let Ok(jpeg) = view.jpeg(frame, quality) {
             let kb = jpeg.len() / 1024;
             let data_url = format!(
                 "data:image/jpeg;base64,{}",
@@ -1350,6 +1363,29 @@ fn build_extra_views(
                 once: true,
             });
             pressed_attached = true;
+        }
+    }
+
+    if let Some((nx, ny)) = crop_near_hint {
+        let sx = (nx.clamp(0, frame.w.saturating_sub(1) as i32) as f64 / frame.w.max(1) as f64 * sent.0.max(1) as f64).round() as i32;
+        let sy = (ny.clamp(0, frame.h.saturating_sub(1) as i32) as f64 / frame.h.max(1) as f64 * sent.1.max(1) as f64).round() as i32;
+        let view = whole.near((sx, sy));
+        if let Ok(jpeg) = view.jpeg(frame, quality) {
+            let kb = jpeg.len() / 1024;
+            let data_url = format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&jpeg)
+            );
+            extras.push(ExtraImage {
+                data_url,
+                text: format!(
+                    "疑似小目标/密集区域的局部高清放大图（原屏 ({nx}, {ny}) 附近，尺寸 {}x{}），请据此精修精确点击坐标。",
+                    view.size.0, view.size.1
+                ),
+                kb,
+                once: true,
+            });
+            closer_attached = true;
         }
     }
 
@@ -1761,6 +1797,7 @@ async fn refine_tap_before_press(
     tap_native: (i32, i32),
     target: &str,
     hold: Hold,
+    quality: u8,
 ) -> SecondLookOutcome {
     let whole = Whole {
         screen: (frame.w, frame.h),
@@ -1772,7 +1809,7 @@ async fn refine_tap_before_press(
         ((tap_native.1 as f64 * sent.1 as f64) / frame.h.max(1) as f64).round() as i32,
     );
     let near: View = whole.near(tap_sent);
-    let jpeg = match near.jpeg(frame, JPEG_QUALITY) {
+    let jpeg = match near.jpeg(frame, quality) {
         Ok(j) => j,
         Err(_) => return SecondLookOutcome::Unclear,
     };
@@ -1954,6 +1991,97 @@ pub fn plan_step_blocking_ext(
     meanwhile_note: &str,
     prev_unmoved: bool,
 ) -> StepResponse {
+    plan_step_blocking_internal(
+        task,
+        step,
+        max_steps,
+        history_json,
+        screen_w,
+        screen_h,
+        ui_tree_text,
+        meanwhile_note,
+        prev_unmoved,
+        false,
+        false,
+        None,
+        None,
+    )
+}
+
+/// Hybrid escalation entrypoint: encodes current screenshot at upstream default HD quality (`85`,
+/// `crate::frame::FULL`), attaches `pressed` red-ring or `near` zoom crop when hint coordinates are
+/// provided, and enables pre-tap enlarged verification (`dab3b09`) for small/dense/missed clicks.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_hybrid_escalation_blocking(
+    task: &str,
+    step: u32,
+    max_steps: u32,
+    history_json: &str,
+    screen_w: u32,
+    screen_h: u32,
+    ui_tree_text: &str,
+    context_note: &str,
+    reason: &str,
+    hint_x: Option<i32>,
+    hint_y: Option<i32>,
+) -> StepResponse {
+    let esc_reason = crate::minicpm_duplex::classify_escalation_reason(reason);
+    let from_missed = matches!(
+        esc_reason,
+        crate::minicpm_duplex::EscalationReason::NoChange
+            | crate::minicpm_duplex::EscalationReason::MissedClick
+    );
+    let force_precise = matches!(
+        esc_reason,
+        crate::minicpm_duplex::EscalationReason::SmallOrDense
+            | crate::minicpm_duplex::EscalationReason::NoChange
+            | crate::minicpm_duplex::EscalationReason::MissedClick
+    );
+    let hint_xy = hint_x.zip(hint_y);
+    let (prev_unmoved, pressed_override, crop_near_hint) = if from_missed {
+        (true, hint_xy, None)
+    } else {
+        (false, None, hint_xy)
+    };
+    let note = format!(
+        "【混合模式升级·{} ({})】{}",
+        esc_reason.label_zh(),
+        esc_reason.as_str(),
+        context_note.trim()
+    );
+    plan_step_blocking_internal(
+        task,
+        step,
+        max_steps,
+        history_json,
+        screen_w,
+        screen_h,
+        ui_tree_text,
+        &note,
+        prev_unmoved,
+        true,
+        force_precise,
+        pressed_override,
+        crop_near_hint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_step_blocking_internal(
+    task: &str,
+    step: u32,
+    max_steps: u32,
+    history_json: &str,
+    screen_w: u32,
+    screen_h: u32,
+    ui_tree_text: &str,
+    meanwhile_note: &str,
+    prev_unmoved: bool,
+    hd_escalation: bool,
+    force_precise: bool,
+    pressed_override: Option<(i32, i32)>,
+    crop_near_hint: Option<(i32, i32)>,
+) -> StepResponse {
     voice::ensure_tls_provider();
     let task_trimmed = task.trim();
     if task_trimmed.is_empty() {
@@ -2007,7 +2135,17 @@ pub fn plan_step_blocking_ext(
     }
 
     let t0 = Instant::now();
-    let (jpeg, sent, native) = match encode_frame(&frame, native_override) {
+    let upload_height = if hd_escalation {
+        crate::frame::FULL
+    } else {
+        MAX_UPLOAD_HEIGHT
+    };
+    let jpeg_q = if hd_escalation {
+        UPSTREAM_HD_JPEG_QUALITY
+    } else {
+        JPEG_QUALITY
+    };
+    let (jpeg, sent, native) = match encode_frame_with_quality(&frame, native_override, upload_height, jpeg_q) {
         Ok(v) => v,
         Err(e) => return StepResponse::err(format!("截图编码失败: {e:#}"), false),
     };
@@ -2030,7 +2168,7 @@ pub fn plan_step_blocking_ext(
         if warn_now {
             s.cleared_warned = true;
         }
-        let tap = if prev_unmoved { s.last_tap_native } else { None };
+        let tap = pressed_override.or_else(|| if prev_unmoved { s.last_tap_native } else { None });
         (
             s.pending_closer.take(),
             tap,
@@ -2041,7 +2179,15 @@ pub fn plan_step_blocking_ext(
     };
 
     let (extras, closer_attached, pressed_ring_attached) =
-        build_extra_views(&frame, sent, dpi_scale, pending_closer, prev_tap);
+        build_extra_views_with_quality(
+            &frame,
+            sent,
+            dpi_scale,
+            pending_closer,
+            prev_tap,
+            crop_near_hint,
+            jpeg_q,
+        );
     let image_count = 1 + extras.len();
     let image_kb = jpeg.len() / 1024 + extras.iter().map(|e| e.kb).sum::<usize>();
 
@@ -2225,7 +2371,7 @@ pub fn plan_step_blocking_ext(
                 }
                 _ => None,
             };
-            if cfg.precise_click
+            if (cfg.precise_click || force_precise)
                 && let Some((is_long, x, y, dur_ms, label, target_s, reason_s)) = press_target
                 && !label.is_empty()
             {
@@ -2244,6 +2390,7 @@ pub fn plan_step_blocking_ext(
                         (x, y),
                         &label,
                         sl_hold,
+                        jpeg_q,
                     )
                     .await
                     {

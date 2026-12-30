@@ -1,6 +1,6 @@
 //! What the settings window shows and changes: the accounts, which of them is used, and how the user is heard. Everything else is in the
 //! settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, MINICPM_AUDIO, MINICPM_KEY_ENV, MINICPM_OMNI, OPENAI, Provider, STANDARD, Speed, is_minicpm, is_minicpm_omni, with_line};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, MINICPM_AUDIO, MINICPM_HYBRID, MINICPM_KEY_ENV, MINICPM_OMNI, OPENAI, Provider, STANDARD, Speed, is_minicpm, is_minicpm_hybrid, is_minicpm_omni, with_line};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
 use crate::prompts::{Home, read_text, write_text};
@@ -157,7 +157,7 @@ fn talk(always: bool, cfg: &Config) -> Lines {
 }
 
 /// Switches voice engine between default/OpenAI/DeepSeek, MiniCPM-o 5.5 audio (0.30 credits/min),
-/// and MiniCPM-o 5.5 omni direct-control (0.45 credits/min).
+/// MiniCPM-o 5.5 omni direct-control (0.45 credits/min), and MiniCPM omni + GPT hybrid (0.45/min + GPT on demand).
 fn voice_engine(value: &str, cfg: &Config) -> Option<Lines> {
     let section = format!("provider.{}", cfg.provider.name);
     match value {
@@ -167,6 +167,7 @@ fn voice_engine(value: &str, cfg: &Config) -> Option<Lines> {
         }
         "minicpm-audio" => Some(vec![(section, "live", text(MINICPM_AUDIO))]),
         "minicpm-omni" => Some(vec![(section, "live", text(MINICPM_OMNI))]),
+        "minicpm-hybrid" => Some(vec![(section, "live", text(MINICPM_HYBRID))]),
         _ => None,
     }
 }
@@ -262,8 +263,9 @@ impl Accounts {
                 "needs": if needs(&cfg.provider) == Who::Plan && !has.api && !is_minicpm(&now.live) { "api" } else { "" },
                 "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk),
                 "mic": mic, "mics": mics,
-                "engine": if is_minicpm_omni(&now.live) { "minicpm-omni" } else if is_minicpm(&now.live) { "minicpm-audio" } else { "default" },
+                "engine": if is_minicpm_hybrid(&now.live) { "minicpm-hybrid" } else if is_minicpm_omni(&now.live) { "minicpm-omni" } else if is_minicpm(&now.live) { "minicpm-audio" } else { "default" },
                 "minicpm_key": cfg.key(MINICPM_KEY_ENV).is_ok(),
+                "gpt_ready": has.plan || has.api || has.deepseek,
             },
             "prefs": {"lines": memory::lines(&self.preferences()).collect::<Vec<_>>(), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })

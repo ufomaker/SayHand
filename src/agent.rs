@@ -1328,6 +1328,14 @@ impl Agent {
                 let key_clone = key.clone();
                 let store_clone = self.store.clone();
                 let execute = self.opts.execute;
+                let backup = crate::config::is_minicpm_hybrid(&live.model).then(|| {
+                    crate::macos::omni::GptBackup::new(
+                        (*self.vision).clone(),
+                        self.ledger.clone(),
+                        self.log.clone(),
+                        self.cfg.screen.jpeg_quality,
+                    )
+                });
                 tokio::spawn(crate::macos::omni::run_session(
                     live_clone,
                     key_clone,
@@ -1335,6 +1343,7 @@ impl Agent {
                     audio_rx,
                     stop_rx,
                     execute,
+                    backup,
                     move |e| drop(tx.send(Ev::Listen(id, e))),
                 ));
             } else {

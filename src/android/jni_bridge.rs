@@ -637,3 +637,93 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmVi
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePushMiniCpmStandaloneEvent<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    event_id: JString<'caller>,
+    content: JString<'caller>,
+) -> jboolean {
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let eid = event_id.to_string();
+        let body = content.to_string();
+        let eid_opt = (!eid.trim().is_empty()).then_some(eid.as_str());
+        Ok(voice::submit_minicpm_standalone_event(eid_opt, &body))
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeEvaluateHybridTrigger<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    phase: JString<'caller>,
+    confidence: jni::sys::jdouble,
+    reason_hint: JString<'caller>,
+    norm_x: jni::sys::jdouble,
+    norm_y: jni::sys::jdouble,
+    screen_changed: jboolean,
+    region_changed: jboolean,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let p = phase.to_string();
+        let hint = reason_hint.to_string();
+        let s = voice::evaluate_hybrid_trigger_json(
+            &p,
+            confidence,
+            &hint,
+            norm_x,
+            norm_y,
+            screen_changed,
+            region_changed,
+        );
+        JString::from_str(env, s)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanHybridEscalation<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    task: JString<'caller>,
+    step: jint,
+    max_steps: jint,
+    history_json: JString<'caller>,
+    screen_w: jint,
+    screen_h: jint,
+    ui_tree_text: JString<'caller>,
+    context_note: JString<'caller>,
+    reason: JString<'caller>,
+    hint_x: jint,
+    hint_y: jint,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let task_str = task.to_string();
+        let hist_str = history_json.to_string();
+        let tree_str = ui_tree_text.to_string();
+        let note_str = context_note.to_string();
+        let reason_str = reason.to_string();
+        let hx = (hint_x >= 0).then_some(hint_x);
+        let hy = (hint_y >= 0).then_some(hint_y);
+        let resp = agent_loop::plan_hybrid_escalation_blocking(
+            &task_str,
+            step.max(1) as u32,
+            max_steps.max(1) as u32,
+            &hist_str,
+            screen_w.max(0) as u32,
+            screen_h.max(0) as u32,
+            &tree_str,
+            &note_str,
+            &reason_str,
+            hx,
+            hy,
+        );
+        voice::record_minicpm_escalation_ms(&reason_str, resp.ms);
+        let json = serde_json::to_string(&resp)
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}

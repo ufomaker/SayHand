@@ -12,6 +12,7 @@ object ModelPresets {
     const val MINICPM_URL = "wss://api.modelbest.cn/v1/realtime"
     const val MINICPM_MODEL = "minicpm-o-5.5"
     const val MINICPM_OMNI_MODEL = "minicpm-o-5.5-omni"
+    const val MINICPM_HYBRID_MODEL = "minicpm-o-5.5-hybrid"
     const val XIAOMA_DEFAULT_HINT = "http://192.168.x.x:3425/v1"
 
     data class ModelPreset(
@@ -110,6 +111,17 @@ object ModelPresets {
             subtitle = "0.45 积分/分钟 · 直接看屏执行（不经 GPT）· api.modelbest.cn",
         ),
         VoicePreset(
+            id = "minicpm_hybrid",
+            label = "MiniCPM omni + GPT 混合",
+            shortLabel = "omni+GPT混合",
+            defaultLiveUrl = MINICPM_URL,
+            defaultLiveModel = MINICPM_HYBRID_MODEL,
+            defaultTranscribeUrl = OPENAI_URL,
+            defaultTranscribeModel = "gpt-transcribe",
+            defaultVoiceMode = "open_mic",
+            subtitle = "0.45 积分/分钟 + GPT 按需 · 简单直执，难处/无变化升级 GPT 高清精修",
+        ),
+        VoicePreset(
             id = "gpt_live",
             label = "实时语音 GPT",
             shortLabel = "实时 GPT",
@@ -183,6 +195,7 @@ object ModelPresets {
         val lm = liveModel.trim()
         val tm = transcribeModel.trim()
         return when {
+            lm.equals(MINICPM_HYBRID_MODEL, ignoreCase = true) -> "minicpm_hybrid"
             lm.equals(MINICPM_OMNI_MODEL, ignoreCase = true) -> "minicpm_omni"
             lm.equals(MINICPM_MODEL, ignoreCase = true) || liveUrl.contains("modelbest", ignoreCase = true) -> "minicpm"
             sameUrl(liveUrl, DEEPSEEK_URL) || sameUrl(transcribeUrl, DEEPSEEK_URL) -> "deepseek_open"

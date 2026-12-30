@@ -212,10 +212,52 @@ object AgentRunner {
         }
     }
 
+    data class HybridConfig(
+        val reason: String,
+        val contextNote: String = "",
+        val hintX: Int = -1,
+        val hintY: Int = -1,
+        val planOnly: Boolean = false,
+        val onProgress: ((phase: String, detail: String) -> Unit)? = null,
+    )
+
     fun start(
         context: Context,
         task: String,
         maxSteps: Int = DEFAULT_MAX_STEPS,
+    ): Boolean = startInternal(context, task, maxSteps, null)
+
+    /**
+     * Launches a GPT HD escalation (JPEG quality 85 + crops + pre-tap zoom) from hybrid MiniCPM mode,
+     * pushing progress updates back to MiniCPM via `onProgress` (`input.standalone_event`).
+     */
+    fun startHybridEscalation(
+        context: Context,
+        task: String,
+        reason: String,
+        contextNote: String = "",
+        hintX: Int = -1,
+        hintY: Int = -1,
+        planOnly: Boolean = false,
+        maxSteps: Int = if (planOnly) 1 else if (reason == "complex_plan" || reason == "self_request") 4 else 1,
+        onProgress: ((phase: String, detail: String) -> Unit)? = null,
+    ): Boolean {
+        val cfg = HybridConfig(
+            reason = reason,
+            contextNote = contextNote,
+            hintX = hintX,
+            hintY = hintY,
+            planOnly = planOnly,
+            onProgress = onProgress,
+        )
+        return startInternal(context, task, maxSteps.coerceIn(1, 6), cfg)
+    }
+
+    private fun startInternal(
+        context: Context,
+        task: String,
+        maxSteps: Int = DEFAULT_MAX_STEPS,
+        hybrid: HybridConfig? = null,
     ): Boolean {
         val cleaned = task.trim()
         if (cleaned.isEmpty()) {
@@ -255,7 +297,7 @@ object AgentRunner {
                             ControlsWait.Result.READY -> {
                                 mainHandler.post {
                                     if (!cancelled.get() && runSeq.get() == myWaitRun) {
-                                        start(appCtx, cleaned, maxSteps)
+                                        startInternal(appCtx, cleaned, maxSteps, hybrid)
                                     }
                                 }
                                 return@thread
@@ -313,7 +355,7 @@ object AgentRunner {
         )
 
         val th = thread(name = "SayHandAgentLoop-$myRun", isDaemon = true) {
-            runLoop(appCtx, myRun, cleaned, limit)
+            runLoop(appCtx, myRun, cleaned, limit, hybrid)
         }
         workerThread = th
         return true
@@ -340,13 +382,20 @@ object AgentRunner {
         }
     }
 
-    private fun runLoop(context: Context, myRun: Long, task: String, maxSteps: Int) {
+    private fun runLoop(
+        context: Context,
+        myRun: Long,
+        task: String,
+        maxSteps: Int,
+        hybrid: HybridConfig? = null,
+    ) {
         val history = mutableListOf<String>()
         val startedMs = SystemClock.elapsedRealtime()
         var prevUnmoved = false
         var lastTapX = -1
         var lastTapY = -1
         var repeatUnmovedCount = 0
+        hybrid?.onProgress?.invoke("已启动", "原因：${hybrid.reason}，任务：$task")
 
         fun isAlive(): Boolean =
             !cancelled.get() && runSeq.get() == myRun && !Thread.currentThread().isInterrupted
@@ -490,18 +539,38 @@ object AgentRunner {
             val histJson = buildCompressedHistory(history)
             val meanwhileNote = pendingMeanwhileNote.also { pendingMeanwhileNote = "" }
             val rawResp = try {
-                SayHandCore.nativePlanAgentStepExt(
-                    task = task,
-                    step = step,
-                    maxSteps = maxSteps,
-                    historyJson = histJson,
-                    screenW = screenW,
-                    screenH = screenH,
-                    uiTreeText = uiTreeText,
-                    meanwhileNote = meanwhileNote,
-                    prevUnmoved = prevUnmoved,
-                )
+                if (hybrid != null) {
+                    val stepNote = listOf(hybrid.contextNote, meanwhileNote)
+                        .filter { it.isNotBlank() }
+                        .joinToString("；")
+                    SayHandCore.nativePlanHybridEscalation(
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        historyJson = histJson,
+                        screenW = screenW,
+                        screenH = screenH,
+                        uiTreeText = uiTreeText,
+                        contextNote = stepNote,
+                        reason = hybrid.reason,
+                        hintX = if (step == 1) hybrid.hintX else -1,
+                        hintY = if (step == 1) hybrid.hintY else -1,
+                    )
+                } else {
+                    SayHandCore.nativePlanAgentStepExt(
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        historyJson = histJson,
+                        screenW = screenW,
+                        screenH = screenH,
+                        uiTreeText = uiTreeText,
+                        meanwhileNote = meanwhileNote,
+                        prevUnmoved = prevUnmoved,
+                    )
+                }
             } catch (t: Throwable) {
+                hybrid?.onProgress?.invoke("失败", "调用后援核心失败：${t.message}")
                 updateStatus(
                     Status(
                         state = STATE_ERROR,
@@ -596,6 +665,23 @@ object AgentRunner {
             var didMutatingGesture = false
             prevUnmoved = false
 
+            if (hybrid?.planOnly == true) {
+                val summary = "GPT 建议：action=$action ${dec.optString("reason", "")} (${dec.optInt("x", -1)}, ${dec.optInt("y", -1)})"
+                hybrid.onProgress?.invoke("完成", "$summary（耗时 ${resp.optLong("ms")}ms，高清JPEG=85）")
+                updateStatus(
+                    Status(
+                        state = STATE_DONE,
+                        task = task,
+                        step = step,
+                        maxSteps = maxSteps,
+                        lastAction = "计划完成",
+                        lastSummary = summary,
+                        lastReason = summary,
+                    ),
+                )
+                return
+            }
+
             when (action) {
                 "done" -> {
                     val summary = dec.optString("summary", "").ifBlank { "已完成" }
@@ -603,6 +689,7 @@ object AgentRunner {
                     if (summary.isNotBlank()) {
                         SubtitleStore.append(SubtitleStore.Kind.REPLY, summary)
                     }
+                    hybrid?.onProgress?.invoke("完成", "$summary（耗时 ${SystemClock.elapsedRealtime() - startedMs}ms）")
                     updateStatus(
                         Status(
                             state = STATE_DONE,
@@ -619,6 +706,7 @@ object AgentRunner {
                 "fail" -> {
                     val failReason = reason.ifBlank { "模型判断无法继续" }
                     PointerOverlay.active?.hideLater()
+                    hybrid?.onProgress?.invoke("失败", failReason)
                     val needsConfirm = needsConfirmFromCore ||
                         failReason.contains("确认") ||
                         failReason.contains("手动") ||
