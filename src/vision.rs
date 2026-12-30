@@ -596,7 +596,7 @@ impl Vision {
         bail!("连接提前结束")
     }
 
-    /// Where on this enlarged part of the screen the thing really is. None: it says that it is not there, or does not say where.
+    /// Where on this enlarged part of the screen the thing really is. None: it says that it is not there.
     async fn find(&self, picture: &str, (w, h): (u32, u32), what: &str, hold: Hold) -> Result<Option<(f64, f64)>> {
         let p = &self.prompts;
         let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
@@ -605,14 +605,17 @@ impl Vision {
             "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
         let r: Value = self.send(body).await?.json().await?;
         hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
-        let call = r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == "point");
-        let Some(f) = call.and_then(|c| c["arguments"].as_str()).map(|a| fields(a).closed) else { return Ok(None) };
+        let called = |name: &str| r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == name);
+        let Some(call) = called("point") else {
+            return if called("not_here").is_some() { Ok(None) } else { bail!("no clear answer") };
+        };
+        let f = fields(call["arguments"].as_str().unwrap_or("")).closed;
         let on = |k: &str, most: u32| f.get(k).and_then(Value::as_f64).filter(|v| (0.0..=most as f64).contains(v));
-        Ok(on("x", w).zip(on("y", h)))
+        Ok(Some(on("x", w).zip(on("y", h)).context("no clear answer")?))
     }
 
     /// Look at the place where the pointer rests just before pressing, enlarged (`dab3b09`).
-    /// Returns a channel that receives `Seen` once the enlarged check completes.
+    /// Input `at` and output `Seen::At` are both in desktop coordinates.
     pub fn look_before_press(
         &self,
         frame: Arc<Frame>,
@@ -632,14 +635,14 @@ impl Vision {
             return rx;
         }
         let me = self.clone();
-        let from = (frame.x, frame.y);
         let whole = Whole { screen: (frame.w, frame.h), sent: whole_size, scale };
+        let at_sent = frame.from_desktop(at.0 as f32, at.1 as f32, whole_size);
         tokio::spawn(async move {
-            let (seen, mut entry) = me.look(whole, frame, (at.0 - from.0, at.1 - from.1), &what, holds).await;
+            let (seen, mut entry) = me.look(whole, frame.clone(), at_sent, &what, holds).await;
             entry["on"] = log.private(&what);
             log.ev("looked_before_pressing", entry);
             let mapped = match seen {
-                crate::executor::Seen::At(p) => crate::executor::Seen::At((p.0 + from.0, p.1 + from.1)),
+                crate::executor::Seen::At(p) => crate::executor::Seen::At(frame.to_desktop(p.0, p.1, whole_size)),
                 other => other,
             };
             let _ = tx.send(mapped);
@@ -985,6 +988,29 @@ mod tests {
     }
 
     const LABEL: &str = r#"{"id":"t1","x":700,"y":80,"with":"c1","size":"auto","color":"auto","plate":"auto","stay":"keep","text":"点这里"}"#;
+
+    #[test]
+    fn look_before_press_round_trips_desktop_coords_on_scaled_display() {
+        let frame = Frame {
+            w: 2560,
+            h: 1440,
+            bgra: vec![],
+            x: 1470,
+            y: 80,
+            display: 0,
+            at: Instant::now(),
+        };
+        let sent = (1920, 1080);
+        let whole = Whole { screen: (frame.w, frame.h), sent, scale: 2.0 };
+        let desktop = (2750, 800);
+        let at_sent = frame.from_desktop(desktop.0 as f32, desktop.1 as f32, sent);
+        let near = whole.near(at_sent);
+        // Center of the enlarged crop should map right back to the desktop point.
+        let crop_mid = (near.size.0 as f64 / 2.0, near.size.1 as f64 / 2.0);
+        let on_sent = whole.on_whole(&near, crop_mid);
+        let back = frame.to_desktop(on_sent.0, on_sent.1, sent);
+        assert!((back.0 - desktop.0).abs() <= 2 && (back.1 - desktop.1).abs() <= 2, "expected near {desktop:?}, got {back:?}");
+    }
 
     #[test]
     fn second_look_not_here_does_not_short_circuit_or_fake_agreement() {

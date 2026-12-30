@@ -71,6 +71,12 @@ extern "C" fn on_action(ctx: *mut c_void, action_id: i32) {
     }
 }
 
+extern "C" fn release_tray_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe { drop(Box::from_raw(ctx as *mut TrayCtx)) };
+    }
+}
+
 pub fn refresh(h: isize) {
     if h == 0 {
         return;
@@ -86,16 +92,16 @@ pub fn refresh(h: isize) {
 }
 
 pub fn set_pale(pale: bool) {
-    let ptr = *TRAY_PTR.lock().unwrap();
-    if ptr != 0 {
-        unsafe { ui_bridge::sh_tray_set_pale(ptr as *mut c_void, pale) };
+    let g = TRAY_PTR.lock().unwrap_or_else(|e| e.into_inner());
+    if *g != 0 {
+        unsafe { ui_bridge::sh_tray_set_pale(*g as *mut c_void, pale) };
     }
 }
 
 pub fn menu_of_the_ball(_h: isize) {
-    let ptr = *TRAY_PTR.lock().unwrap();
-    if ptr != 0 {
-        unsafe { ui_bridge::sh_tray_popup_ball_menu(ptr as *mut c_void) };
+    let g = TRAY_PTR.lock().unwrap_or_else(|e| e.into_inner());
+    if *g != 0 {
+        unsafe { ui_bridge::sh_tray_popup_ball_menu(*g as *mut c_void) };
     }
 }
 
@@ -105,8 +111,7 @@ pub fn leave(_h: isize) {
 
 pub fn serve(app: Arc<App>) -> Result<()> {
     unsafe { ui_bridge::sh_ui_ensure_app() };
-    let ctx = Box::new(TrayCtx { app: app.clone() });
-    let ctx_ptr = (&*ctx as *const TrayCtx) as *mut c_void;
+    let ctx_ptr = Box::into_raw(Box::new(TrayCtx { app: app.clone() })) as *mut c_void;
     let ptr = unsafe {
         ui_bridge::sh_tray_create(
             ICON_ON.as_ptr(),
@@ -115,22 +120,26 @@ pub fn serve(app: Arc<App>) -> Result<()> {
             ICON_OFF.len(),
             on_query,
             on_action,
+            Some(release_tray_ctx),
             ctx_ptr,
         )
     };
     if ptr.is_null() {
+        unsafe { drop(Box::from_raw(ctx_ptr as *mut TrayCtx)) };
         anyhow::bail!("无法创建 macOS 菜单栏图标");
     }
-    *TRAY_PTR.lock().unwrap() = ptr as usize;
-    *TRAY_APP.lock().unwrap() = Some(Arc::downgrade(&app));
+    *TRAY_PTR.lock().unwrap_or_else(|e| e.into_inner()) = ptr as usize;
+    *TRAY_APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&app));
     set_pale(app.paused());
     app.tray_is(1);
     unsafe { ui_bridge::sh_ui_run_loop() };
     app.tray_is(0);
-    *TRAY_APP.lock().unwrap() = None;
-    *TRAY_PTR.lock().unwrap() = 0;
-    unsafe { ui_bridge::sh_tray_destroy(ptr) };
-    drop(ctx);
+    *TRAY_APP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let old = std::mem::take(&mut *TRAY_PTR.lock().unwrap_or_else(|e| e.into_inner()));
+    if old != 0 {
+        // `sh_tray_destroy` invokes `release_tray_ctx` on main after clearing callbacks.
+        unsafe { ui_bridge::sh_tray_destroy(old as *mut c_void) };
+    }
     Ok(())
 }
 

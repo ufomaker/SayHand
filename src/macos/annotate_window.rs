@@ -220,7 +220,7 @@ unsafe impl Send for Sheet {}
 impl Sheet {
     fn new(title: &str, excluded: bool, above_status: bool) -> Result<Self> {
         let c = CString::new(title).unwrap_or_default();
-        let ptr = unsafe { ui_bridge::sh_layer_window_new(c.as_ptr(), excluded, above_status, None, std::ptr::null_mut()) };
+        let ptr = unsafe { ui_bridge::sh_layer_window_new(c.as_ptr(), excluded, above_status, None, None, std::ptr::null_mut()) };
         if ptr.is_null() {
             anyhow::bail!("无法创建透明叠加窗口：{title}");
         }
@@ -325,21 +325,21 @@ fn pill(bar: &Bar, at: Duration, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>)
     let plate = |r: Rf, color, alpha| Draw::Text { area: r, text: String::new(), font, pad: (0.0, h), center: false, color, plate: Some(color), alpha };
     let text = |x: f32, w: f32, t: &str, color| Draw::Text { area: [x, (h - th) / 2.0, x + w, (h + th) / 2.0], text: t.into(), font, pad: (0.0, 0.0), center: true, color, plate: None, alpha: 1.0 };
     let mut out = vec![
-        plate([0.0, 0.0, w, h], Rgb(150, 150, 156), 0.5),
-        plate([k, k, w - k, h - k], Rgb(40, 42, 48), 1.0),
-        text(left, tw, &bar.text, if bar.stop { Rgb(190, 192, 198) } else { Rgb(255, 255, 255) }),
+        plate([0.0, 0.0, w, h], Rgb(0xE6, 0xE7, 0xEA), 1.0),
+        plate([k, k, w - k, h - k], Rgb(0xFC, 0xFC, 0xFD), 1.0),
+        text(left, tw, &bar.text, if bar.stop { Rgb(0x64, 0x67, 0x71) } else { Rgb(0x22, 0x25, 0x2D) }),
     ];
     if bar.moves {
         for (n, alpha) in glow(at).into_iter().enumerate() {
             let (x, y) = (side + dot + apart * n as f32, h / 2.0);
-            out.push(Draw::Fill { rect: [x - dot, y - dot, x + dot, y + dot], ellipse: true, color: Rgb(255, 255, 255), alpha });
+            out.push(Draw::Fill { rect: [x - dot, y - dot, x + dot, y + dot], ellipse: true, color: Rgb(0x22, 0x25, 0x2D), alpha });
         }
     }
     if bar.stop {
         let (x, y) = (line + 12.0 * k + s, h / 2.0);
-        out.push(Draw::Fill { rect: [line, h * 0.28, line + k.max(1.0), h * 0.72], ellipse: false, color: Rgb(110, 112, 118), alpha: 1.0 });
-        out.push(Draw::Fill { rect: [x - s, y - s, x + s, y + s], ellipse: false, color: Rgb(255, 255, 255), alpha: 1.0 });
-        out.push(text(word, sw, STOP, Rgb(255, 255, 255)));
+        out.push(Draw::Fill { rect: [line, h * 0.28, line + k.max(1.0), h * 0.72], ellipse: false, color: Rgb(0xE6, 0xE7, 0xEA), alpha: 1.0 });
+        out.push(Draw::Fill { rect: [x - s, y - s, x + s, y + s], ellipse: false, color: Rgb(0x22, 0x25, 0x2D), alpha: 1.0 });
+        out.push(text(word, sw, STOP, Rgb(0x22, 0x25, 0x2D)));
     }
     (out, (w, h), bar.stop.then_some([line, 0.0, w, h]))
 }

@@ -5,7 +5,7 @@
 use crate::macos::ui_bridge;
 use anyhow::Result;
 use std::ffi::{CString, c_void};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 extern "C" fn on_click(ctx: *mut c_void, x: i32, y: i32, right: bool) {
     if ctx.is_null() {
@@ -17,9 +17,15 @@ extern "C" fn on_click(ctx: *mut c_void, x: i32, y: i32, right: bool) {
     }
 }
 
+extern "C" fn release_click_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe { drop(Arc::from_raw(ctx as *const Mutex<Option<(i32, i32, bool)>>)) };
+    }
+}
+
 pub struct Glass {
     ptr: *mut c_void,
-    pressed: Box<Mutex<Option<(i32, i32, bool)>>>,
+    pressed: Arc<Mutex<Option<(i32, i32, bool)>>>,
     pub shown: bool,
     pub takes: bool,
 }
@@ -28,7 +34,8 @@ unsafe impl Send for Glass {}
 
 impl Glass {
     pub fn new(title: &str) -> Result<Self> {
-        let pressed = Box::new(Mutex::new(None));
+        let pressed = Arc::new(Mutex::new(None));
+        let ctx_ptr = Arc::into_raw(pressed.clone()) as *mut c_void;
         let ctitle = CString::new(title).unwrap_or_default();
         let ptr = unsafe {
             ui_bridge::sh_layer_window_new(
@@ -36,10 +43,12 @@ impl Glass {
                 true,
                 true,
                 Some(on_click),
-                (&*pressed as *const Mutex<Option<(i32, i32, bool)>>) as *mut c_void,
+                Some(release_click_ctx),
+                ctx_ptr,
             )
         };
         if ptr.is_null() {
+            unsafe { drop(Arc::from_raw(ctx_ptr as *const Mutex<Option<(i32, i32, bool)>>)) };
             anyhow::bail!("无法创建 macOS 悬浮窗：{title}");
         }
         Ok(Self { ptr, pressed, shown: false, takes: false })

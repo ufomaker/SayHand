@@ -41,12 +41,9 @@ pub fn list() -> Vec<Display> {
 }
 
 pub fn display_id_for(target: &Display) -> Option<u32> {
-    let metas = list_meta();
-    metas
-        .iter()
+    list_meta()
+        .into_iter()
         .find(|m| (m.display.x, m.display.y, m.display.w, m.display.h) == (target.x, target.y, target.w, target.h))
-        .or_else(|| metas.iter().find(|m| m.display.primary))
-        .or_else(|| metas.first())
         .map(|m| m.display_id)
 }
 
@@ -88,6 +85,8 @@ mod tests {
             assert!(first.pixel_w >= first.display.w);
             assert!(first.pixel_h >= first.display.h);
             assert_eq!(display_id_for(&first.display), Some(first.display_id));
+            let vanished = Display { x: -99999, y: -99999, w: 123, h: 456, scale: 100, primary: false };
+            assert_eq!(display_id_for(&vanished), None);
         }
     }
 }

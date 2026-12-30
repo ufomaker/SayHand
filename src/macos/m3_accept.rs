@@ -109,6 +109,7 @@ pub fn run() -> Result<()> {
             icon_off.len(),
             dummy_query,
             dummy_action,
+            None,
             std::ptr::null_mut(),
         )
     };
@@ -236,7 +237,7 @@ pub fn run() -> Result<()> {
         px[3] = 255; // A
     }
     let excl_title = CString::new("sayhand m3 excl probe").unwrap();
-    let excl_win = unsafe { ui_bridge::sh_layer_window_new(excl_title.as_ptr(), true, true, None, std::ptr::null_mut()) };
+    let excl_win = unsafe { ui_bridge::sh_layer_window_new(excl_title.as_ptr(), true, true, None, None, std::ptr::null_mut()) };
     assert!(!excl_win.is_null());
     unsafe { ui_bridge::sh_layer_window_show(excl_win, magenta.as_ptr(), mw, mh, mx, my, 1.0) };
 

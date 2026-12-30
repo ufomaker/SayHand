@@ -29,6 +29,7 @@ fn known_at(model: &str, now: DateTime<Utc>) -> Option<[f64; 4]> {
         }
         m if m.contains("terra") => [1.0, 0.05, 1.25, 5.0],
         m if m.contains("luna") => [0.1, 0.01, 0.125, 0.5],
+        m if m.contains("6.2-sol") => [2.0, 0.1, 2.5, 10.0],
         m if m.contains("sol") => [8.0, 0.4, 10.0, 40.0],
         _ => return None,
     })
@@ -85,6 +86,18 @@ struct Inner {
     worth: f64,
 }
 
+impl Inner {
+    /// On another day nothing has been spent yet. Asked before every look at a limit: once it is reached, nothing is booked any more that
+    /// would show that the day is over.
+    fn roll_day(&mut self) {
+        let day = today();
+        if self.day != day {
+            self.day = day;
+            self.today = 0.0;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Ledger {
     inner: Arc<Mutex<Inner>>,
@@ -100,6 +113,31 @@ fn today() -> String {
 
 /// From this size on the days that are over are summed up.
 const LARGE: u64 = 1 << 20;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn try_flock_posix(file: &File, exclusive: bool) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let op = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor for the duration of this call.
+        let rc = unsafe { flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(err.into()),
+        }
+    }
+}
 
 /// Replace the entries of each past day by one line with their sum. The totals the limits rely on stay the same. Left alone while another
 /// process has the ledger open.
@@ -118,7 +156,15 @@ fn sum_up(path: &Path, today: &str) -> Result<()> {
         }
         f
     };
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut file = {
+        let f = OpenOptions::new().read(true).open(path)?;
+        if !try_flock_posix(&f, true)? {
+            anyhow::bail!("ledger is in use by another handle");
+        }
+        f
+    };
+    #[cfg(not(any(windows, unix)))]
     let mut file = OpenOptions::new().read(true).open(path)?;
     file.read_to_string(&mut text)?;
     let (mut days, mut rest) = (std::collections::BTreeMap::<String, (f64, u64)>::new(), String::new());
@@ -161,6 +207,8 @@ impl Ledger {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         #[cfg(target_os = "macos")]
         let _ = crate::macos::crypto_bridge::try_flock(&file, false);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = try_flock_posix(&file, false);
         let inner = Inner { file, total, today: spent_today, day, held: 0.0, run: 0.0, by: HashMap::new(), worth: 0.0 };
         Ok(Self { inner: Arc::new(Mutex::new(inner)), budget, price, plan: false })
     }
@@ -172,11 +220,7 @@ impl Ledger {
 
     pub fn charge(&self, kind: &str, usd: f64, info: Value) {
         let mut i = self.inner.lock().unwrap();
-        let day = today();
-        if i.day != day {
-            i.day = day;
-            i.today = 0.0;
-        }
+        i.roll_day();
         i.total += usd;
         i.today += usd;
         i.run += usd;
@@ -190,6 +234,7 @@ impl Ledger {
     pub fn hold(&self, model: &str, tier: &str, images: usize) -> Option<Hold> {
         let est = if self.plan { 0.0 } else { estimate(model, &self.price, tier, images) };
         let mut i = self.inner.lock().unwrap();
+        i.roll_day();
         let over = |limit: f64, spent: f64| limit > 0.0 && spent + i.held + est > limit;
         if over(self.budget.daily_usd, i.today) || over(self.budget.total_usd, i.total) {
             return None;
@@ -200,7 +245,8 @@ impl Ledger {
     }
 
     pub fn exhausted(&self) -> bool {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
+        i.roll_day();
         let b = &self.budget;
         (b.daily_usd > 0.0 && i.today >= b.daily_usd) || (b.total_usd > 0.0 && i.total >= b.total_usd)
     }
@@ -217,7 +263,8 @@ impl Ledger {
 
     /// (this run, today, whole ledger)
     pub fn spent(&self) -> (f64, f64, f64) {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
+        i.roll_day();
         (i.run, i.today, i.total)
     }
 }
@@ -323,7 +370,27 @@ mod tests {
         assert!((token_cost("gpt-6.1-terra", &Price::default(), "fast", &u) - 2.0 * std).abs() < 1e-12);
         let own = Price { input: 2.0, cached: 1.0, written: 0.0, output: 10.0 };
         assert!((token_cost("somebody-else", &own, "default", &u) - (4000.0 + 1000.0 + 1000.0) / 1e6).abs() < 1e-12);
+        assert_eq!(known("gpt-6.2-sol"), Some([2.0, 0.1, 2.5, 10.0]));
         assert!(known("gpt-6.1-sol").is_some() && known("somebody-else").is_none());
+    }
+
+    #[test]
+    fn the_limit_of_a_day_ends_with_the_day() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-midnight-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
+        l.charge("model", 2.0, json!({}));
+        let yesterday = || l.inner.lock().unwrap().day = "2026-01-01".into();
+        assert!(l.exhausted() && l.hold("gpt-6.1-terra", "fast", 1).is_none());
+        yesterday();
+        assert!(!l.exhausted());
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        drop(l.hold("gpt-6.1-terra", "fast", 1).expect("it is another day"));
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        assert_eq!(l.spent().1, 0.0);
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]

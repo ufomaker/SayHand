@@ -1073,8 +1073,8 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
     let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0 };
     let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
     assert_eq!((x - 400, y - 300), (9, 4));
-    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300), there(900, 300), there(1000, 300)];
-    assert_eq!(did, first, "in the order in which it wrote them; where the second look fails, the place stays");
+    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300), there(1000, 300)];
+    assert_eq!(did, first, "in the order in which it wrote them; what is not there is not pressed; where the second look fails, the place stays");
     let all: Vec<Value> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
     let (looks, asks): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["tools"][0]["name"] == "point");
     assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small, and three times each");

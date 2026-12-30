@@ -49,6 +49,7 @@ impl Default for ShMenuItem {
 }
 
 pub type ShWindowClickCb = extern "C" fn(ctx: *mut c_void, cg_x: i32, cg_y: i32, right_btn: bool);
+pub type ShReleaseCtxCb = extern "C" fn(ctx: *mut c_void);
 pub type ShTypeRoomCb = extern "C" fn(ctx: *mut c_void, long_mode: bool, rows: u32, row_h: i32);
 pub type ShTypeDoneCb = extern "C" fn(ctx: *mut c_void, utf8_or_null: *const c_char);
 pub type ShMenuQueryCb = extern "C" fn(ctx: *mut c_void, is_ball: bool, out: *mut ShMenuItem, cap: usize) -> usize;
@@ -86,6 +87,7 @@ unsafe extern "C" {
         excluded: bool,
         above_status: bool,
         cb: Option<ShWindowClickCb>,
+        release_cb: Option<ShReleaseCtxCb>,
         ctx: *mut c_void,
     ) -> *mut c_void;
     pub fn sh_layer_window_set_clicks(ptr: *mut c_void, take_clicks: bool);
@@ -106,6 +108,7 @@ unsafe extern "C" {
         hint: *const c_char,
         room_cb: ShTypeRoomCb,
         done_cb: ShTypeDoneCb,
+        release_cb: Option<ShReleaseCtxCb>,
         ctx: *mut c_void,
         out_row_h: *mut i32,
     ) -> *mut c_void;
@@ -119,6 +122,7 @@ unsafe extern "C" {
         off_len: usize,
         query_cb: ShMenuQueryCb,
         action_cb: ShMenuActionCb,
+        release_cb: Option<ShReleaseCtxCb>,
         ctx: *mut c_void,
     ) -> *mut c_void;
     pub fn sh_tray_set_pale(ptr: *mut c_void, pale: bool);

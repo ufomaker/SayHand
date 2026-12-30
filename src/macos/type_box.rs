@@ -82,6 +82,12 @@ extern "C" fn on_done(ctx: *mut c_void, utf8_or_null: *const c_char) {
     }
 }
 
+extern "C" fn release_typebox_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe { drop(Arc::from_raw(ctx as *const CallbackCtx)) };
+    }
+}
+
 pub struct TypeBox {
     ptr: *mut c_void,
     ctx: Arc<CallbackCtx>,
@@ -104,13 +110,8 @@ impl Drop for TypeBox {
         if !self.ctx.finished.swap(true, Ordering::SeqCst) {
             OPEN.fetch_sub(1, Ordering::Relaxed);
         }
+        // `sh_typebox_close` clears callbacks on main before calling `release_typebox_ctx`.
         unsafe { ui_bridge::sh_typebox_close(self.ptr) };
-        // Keep `ctx` alive long enough for any queued main-thread callback to finish safely.
-        let keep = self.ctx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            drop(keep);
-        });
     }
 }
 
@@ -120,6 +121,7 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
         on: std::sync::Mutex::new(Box::new(on)),
         finished: AtomicBool::new(false),
     });
+    let ctx_ptr = Arc::into_raw(ctx.clone()) as *mut c_void;
     let mut row_h = 0i32;
     OPEN.fetch_add(1, Ordering::Relaxed);
     let ptr = unsafe {
@@ -133,12 +135,14 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
             hint_c.as_ptr(),
             on_room,
             on_done,
-            Arc::as_ptr(&ctx) as *mut c_void,
+            Some(release_typebox_ctx),
+            ctx_ptr,
             &mut row_h,
         )
     };
     if ptr.is_null() {
         OPEN.fetch_sub(1, Ordering::Relaxed);
+        unsafe { drop(Arc::from_raw(ctx_ptr as *const CallbackCtx)) };
         anyhow::bail!("无法打开 macOS 输入框");
     }
     let room = Room { long: false, rows: 1, row: row_h.max(1) };

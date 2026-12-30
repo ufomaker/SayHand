@@ -51,7 +51,7 @@ fn rig(name: &str) -> Rig {
         let r = |a: &annotate::Rf| crate::frame::Rect { x0: a[0] as i32, y0: a[1] as i32, x1: a[2] as i32 + 1, y1: a[3] as i32 + 1 };
         ours.set_ours(&areas.iter().map(r).collect::<Vec<_>>())
     });
-    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
+    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, lease: Default::default(), next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
     a.greeted -= Duration::from_secs(10);
     let (audio_tx, _) = mpsc::unbounded_channel();
     a.session = Some(Session { id: 1, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
@@ -3388,18 +3388,31 @@ async fn live_decisions_newer_negative_cannot_be_overwritten_by_a_late_positive(
 }
 
 #[tokio::test]
-async fn live_decisions_prefix_does_not_judge_or_authorize_the_newer_words() {
+async fn live_decisions_prefix_starts_the_work_without_judging_the_newer_words() {
     let mut r = rig("live-source-prefix");
     r.a.cfg.model.quick = false;
     live_heard(&mut r, "a", "打开记事本");
     let prefix = r.a.task.heard.len();
     live_heard(&mut r, "b", "，不是让你真的打开");
     live_decided(&mut r, "a", 0.99, 0.98);
-    assert_eq!(r.a.task.judged, prefix);
-    assert_eq!(r.a.task.addressed, 0.0);
-    assert!(r.a.flights.is_empty() && r.presses().is_empty());
+    assert_eq!((r.a.task.judged, r.a.task.addressed), (prefix, 0.99));
+    assert!(r.asked().is_some() && r.presses().is_empty());
+    let id = r.flight();
+    assert_eq!(r.a.flights[&id].known.heard, r.a.task.heard.len(), "the model reads the newer words, too");
     live_decided(&mut r, "b", 0.05, 0.01);
-    assert_eq!(r.a.task.judged, r.a.task.heard.len());
+    assert_eq!((r.a.task.judged, r.a.task.addressed), (r.a.task.heard.len(), 0.05));
+    assert_eq!(looking(&r), 1, "and is not asked again");
+}
+
+/// In real recordings a decision comes about 0.1 s after its words, and the last piece of a sentence does not always get one of its own.
+#[tokio::test]
+async fn live_decisions_request_is_not_lost_when_more_words_come_before_its_decision() {
+    let mut r = rig("live-source-overtaken");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "帮我打开记事本");
+    live_heard(&mut r, "b", "。");
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert_eq!(r.asked(), Some("speech"));
 }
 
 #[tokio::test]

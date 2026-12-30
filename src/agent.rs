@@ -831,6 +831,7 @@ pub struct Agent {
     pub store: Arc<FrameStore>,
     pages: Arc<Pages>,
     pub generation: Arc<AtomicU64>,
+    pub lease: Arc<crate::pointer_lease::Lease>,
     pub jobs: std::sync::mpsc::Sender<Job>,
     pub tx: mpsc::UnboundedSender<Ev>,
     pub opts: Opts,
@@ -954,6 +955,7 @@ pub struct Parts {
     pub store: Arc<FrameStore>,
     pub pages: Arc<Pages>,
     pub generation: Arc<AtomicU64>,
+    pub lease: Arc<crate::pointer_lease::Lease>,
     pub next: Arc<Next>,
     pub tip: Tip,
     pub jobs: std::sync::mpsc::Sender<Job>,
@@ -978,7 +980,7 @@ fn usual_text(screen: (u32, u32), scale: f32, sent: (u32, u32)) -> String {
 impl Agent {
     pub fn new(p: Parts) -> Self {
         let now = Instant::now();
-        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
+        let Parts { cfg, view, log, ledger, vision, store, pages, generation, lease, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
         let practice = !opts.execute && opts.sim.is_none();
         let news = tx.clone();
         let tracker = Tracker::start(store.clone(), ink.watch.clone(), move |n| news.send(Ev::Track(n)).is_ok());
@@ -994,6 +996,7 @@ impl Agent {
             store,
             pages,
             generation,
+            lease,
             jobs,
             tx,
             opts,
@@ -1327,8 +1330,10 @@ impl Agent {
                 let live_clone = live.clone();
                 let key_clone = key.clone();
                 let store_clone = self.store.clone();
+                let lease_clone = self.lease.clone();
                 let execute = self.opts.execute;
-                let backup = crate::config::is_minicpm_hybrid(&live.model).then(|| {
+                let want_backup = crate::config::is_minicpm_hybrid(&live.model) || !crate::config::is_minicpm_omni(&live.model);
+                let backup = want_backup.then(|| {
                     crate::macos::omni::GptBackup::new(
                         (*self.vision).clone(),
                         self.ledger.clone(),
@@ -1340,6 +1345,7 @@ impl Agent {
                     live_clone,
                     key_clone,
                     store_clone,
+                    lease_clone,
                     audio_rx,
                     stop_rx,
                     execute,
@@ -2229,8 +2235,12 @@ impl Agent {
             let mut all: Vec<(&str, &str)> = steps.filter(|s| !s.aside()).map(|s| (s.text.split('(').next().unwrap_or(""), s.result.as_str())).collect();
             all.extend(self.fates.iter().filter(|f| f.1 == *id).map(|f| (f.2.as_str(), f.3.as_str())));
             let asked = h.calls.iter().filter(|c| c.0 == *id && !aside(&c.1)).count();
-            let unread = all.iter().any(|a| a.1.starts_with(UNREAD));
-            let left = if unread { "not carried out: it came after what could not be read" } else { "not carried out: something else came first" };
+            let first = |what: &str| all.iter().any(|a| a.1.starts_with(what));
+            let left = match () {
+                _ if first(UNREAD) => "not carried out: it came after what could not be read",
+                _ if first(NOT_THERE) || first(UNNAMED) => "not carried out: it came after what could not be done",
+                _ => "not carried out: something else came first",
+            };
             let text = match (all.as_slice(), asked) {
                 ([], 0) => if h.void { left } else { "ok" }.into(),
                 ([], _) => if matches!(name.as_str(), "wait" | "done" | "look_closer") { "ok" } else { left }.into(),

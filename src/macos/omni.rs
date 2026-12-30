@@ -1,18 +1,20 @@
 //! macOS MiniCPM-o 5.5 audio & omni direct-control session runner.
 //!
 //! - Reuses shared `crate::minicpm_duplex` protocol, `OmniFrameEncoder`, and `norm_to_screen`.
-//! - Plays 24 kHz mono float32 output via `cpal` with instant `flush()` on barge-in.
+//! - Plays 24 kHz mono float32 output via `cpal` with single-lock chunk draining, sample-rate
+//!   conversion, and instant `flush()` on barge-in.
 //! - In `mode=omni`, captures frames from the existing ScreenCaptureKit `FrameStore` at a
 //!   session-locked fixed resolution (1 Hz when active, 5 s fresh-capture throttle when idle
 //!   while `MiniCpmRunner` keeps resending the cached frame at 1 Hz to avoid `input_mode_error`).
 //! - Executes low-level tools (`click`, `long_press`, `swipe`, `input_text`, `press_key`,
-//!   `open_app`, `get_current_time`, `stop`) directly via `MacInput` without calling GPT vision.
+//!   `open_app`, `get_current_time`, `stop`) directly via `MacInput` on a dedicated sequential
+//!   blocking worker so the WebSocket loop stays responsive.
 
 use crate::action::Action;
 use crate::audio;
 use crate::config::Live;
 use crate::crops::{View, Whole};
-use crate::frame::{FULL, Frame, FrameStore};
+use crate::frame::{Frame, FrameStore, Rect, Settle};
 use crate::input::Button;
 use crate::key::Key;
 use crate::keys;
@@ -20,14 +22,14 @@ use crate::ledger::Ledger;
 use crate::listener::ListenEv;
 use crate::log::Log;
 use crate::macos::input::MacInput;
-use crate::pointer_lease::Lease;
-use crate::vision::{Ask, ModelEv, Vision};
 use crate::minicpm_duplex::{
     self, DuplexCmd, DuplexConfig, DuplexEvent, EscalationReason, EscalationTracker, MiniCpmRunner,
     OmniFrameEncoder, ToolCallRequest, UPSTREAM_DEFAULT_JPEG_QUALITY, classify_escalation_reason,
     execute_builtin_tool, extract_confidence, format_standalone_progress, is_hybrid_model,
     is_omni_model, norm_to_screen, should_escalate_for_confidence,
 };
+use crate::pointer_lease::Lease;
+use crate::vision::{Ask, ModelEv, Vision};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -42,9 +44,16 @@ const IDLE_AFTER_MS: u64 = 15_000;
 const MAX_PLAYBACK_SAMPLES: usize = 24_000 * 12;
 const OMNI_POINTER_LOAN: Duration = Duration::from_secs(5);
 const HYBRID_SETTLE_DELAY: Duration = Duration::from_millis(260);
+const HYBRID_FAILURE_COOLDOWN: Duration = Duration::from_secs(6);
 const HYBRID_MAX_BACKUP_STEPS: u32 = 4;
 
-/// Optional GPT high-resolution visual backup attached only in `minicpm-o-5.5-hybrid` mode.
+const HYBRID_SETTLE: Settle = Settle {
+    first: Duration::from_millis(260),
+    quiet: Duration::from_millis(120),
+    max: Duration::from_millis(700),
+};
+
+/// Optional GPT high-resolution visual backup attached in `minicpm-o-5.5-hybrid` and audio-only modes.
 #[derive(Clone)]
 pub struct GptBackup {
     pub vision: Vision,
@@ -67,6 +76,23 @@ impl GptBackup {
     }
 }
 
+/// RAII single-flight guard ensuring only one GPT escalation executes at a time.
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl InFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 struct EscalationJob {
     task: String,
@@ -76,6 +102,19 @@ struct EscalationJob {
     pre_action_frame: Option<Arc<Frame>>,
     plan_only: bool,
     from_missed_click: bool,
+}
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn failure_cooldown_active(last_failure_at: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    lock_unpoison(last_failure_at)
+        .is_some_and(|t| now.saturating_duration_since(t) < HYBRID_FAILURE_COOLDOWN)
+}
+
+fn record_failure(last_failure_at: &Mutex<Option<Instant>>) {
+    *lock_unpoison(last_failure_at) = Some(Instant::now());
 }
 
 fn send_progress(
@@ -92,34 +131,117 @@ fn send_progress(
     });
 }
 
+fn send_failure_event(
+    cmd_tx: &mpsc::UnboundedSender<DuplexCmd>,
+    event_seq: &AtomicU64,
+    detail: &str,
+) {
+    let seq = event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let content = format!(
+        "【GPT后援·失败】{}。请直接向用户说明情况，不要重复调用 escalate_to_gpt。",
+        detail.trim()
+    );
+    let _ = cmd_tx.send(DuplexCmd::StandaloneEvent {
+        event_id: Some(format!("gpt-esc-{seq}")),
+        content,
+    });
+}
+
+/// Programmatic sensitive-action gate protecting against accidental payment, transfer,
+/// permanent deletion, uninstall, account cancellation, or irreversible sending.
+/// Splits into clauses so compound instructions like `"关闭弹窗并确认支付"` cannot bypass
+/// the gate via an earlier negation/close verb.
+pub fn is_sensitive_action(text: &str) -> Option<&'static str> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    const SENSITIVE_GROUPS: &[(&str, &[&str])] = &[
+        (
+            "支付/转账",
+            &[
+                "支付", "付款", "转账", "汇款", "打款", "下单", "结账", "扣款", "充值",
+                "提现", "确认付款", "立即支付", "pay now", "checkout", "transfer", "purchase", "wire money",
+            ],
+        ),
+        (
+            "注销账号",
+            &[
+                "注销账号", "注销账户", "删除账号", "删除账户", "永久注销", "销户",
+                "delete account", "close account", "deactivate account",
+            ],
+        ),
+        (
+            "删除/卸载",
+            &[
+                "永久删除", "彻底删除", "清空回收站", "格式化", "恢复出厂", "卸载",
+                "wipe", "factory reset", "format disk", "uninstall", "permanent delete", "permanently delete",
+            ],
+        ),
+        (
+            "发送不可撤回消息",
+            &[
+                "发送邮件", "群发", "发布动态", "公开发布", "提交订单", "发送转账",
+                "send email", "broadcast", "submit order", "publish post",
+            ],
+        ),
+    ];
+
+    const NEGATIONS: &[&str] = &["不要", "别", "不用", "无需", "取消", "拒绝", "关闭", "跳过", "阻止", "不", "don't", "do not", "cancel", "avoid", "skip", "close"];
+    const AFFIRMATIVES: &[&str] = &["确认", "立即", "继续", "执行", "同意", "提交", "确定", "confirm", "proceed", "yes"];
+
+    // Normalize conjunctions into clause boundaries so `"关闭弹窗并确认支付"` splits cleanly.
+    let mut normalized = lower;
+    for sep in ["并且", "然后", "以及", "同时", "但是", "并", "再", "但", "而", " and ", " then ", "，", ",", "；", ";", "。", "！", "!", "？", "?", "\n"] {
+        normalized = normalized.replace(sep, "\0");
+    }
+
+    for clause in normalized.split('\0').map(str::trim).filter(|c| !c.is_empty()) {
+        for &(label, keywords) in SENSITIVE_GROUPS {
+            for &kw in keywords {
+                if let Some(pos) = clause.find(kw) {
+                    let prefix = &clause[..pos];
+                    let has_negation = NEGATIONS.iter().any(|neg| {
+                        prefix.rfind(neg).is_some_and(|npos| {
+                            let between = &prefix[npos + neg.len()..];
+                            between.chars().count() <= 6
+                                && !AFFIRMATIVES.iter().any(|aff| between.contains(aff))
+                        })
+                    });
+                    if !has_negation {
+                        return Some(label);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn execute_mac_gpt_action(
     action: &Action,
     frame: &Frame,
     sent: (u32, u32),
-    stop_flag: &AtomicBool,
+    lease: &Lease,
+    stop_gen: &AtomicU64,
+    my_gen: u64,
 ) -> (bool, String) {
-    let to_desktop = |sx: i32, sy: i32| -> (i32, i32) {
-        let fx = (sx as f64 / sent.0.max(1) as f64 * frame.w.max(1) as f64).round() as i32;
-        let fy = (sy as f64 / sent.1.max(1) as f64 * frame.h.max(1) as f64).round() as i32;
-        (
-            frame.x + fx.clamp(0, frame.w.saturating_sub(1) as i32),
-            frame.y + fy.clamp(0, frame.h.saturating_sub(1) as i32),
-        )
-    };
+    let to_desktop = |sx: i32, sy: i32| frame.to_desktop(sx, sy, sent);
     let mut mac = MacInput::default();
-    let lease = Lease::default();
     match action {
         Action::Click { x, y } => {
             let (px, py) = to_desktop(*x, *y);
-            let loan = CursorLoan::begin(&lease, &mut mac);
+            let mut loan = CursorLoan::begin(lease, &mut mac);
             let ok = loan.mac.move_to(px, py)
                 && loan.mac.button(Button::Left, true)
                 && loan.mac.button(Button::Left, false);
+            loan.mark_buttons_released();
             (ok, format!("点击 ({px}, {py})"))
         }
         Action::DoubleClick { x, y } => {
             let (px, py) = to_desktop(*x, *y);
-            let loan = CursorLoan::begin(&lease, &mut mac);
+            let mut loan = CursorLoan::begin(lease, &mut mac);
             let ok = loan.mac.move_to(px, py)
                 && loan.mac.button(Button::Left, true)
                 && loan.mac.button(Button::Left, false)
@@ -127,23 +249,25 @@ fn execute_mac_gpt_action(
                     std::thread::sleep(Duration::from_millis(60));
                     loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false)
                 };
+            loan.mark_buttons_released();
             (ok, format!("双击 ({px}, {py})"))
         }
         Action::RightClick { x, y } => {
             let (px, py) = to_desktop(*x, *y);
-            let loan = CursorLoan::begin(&lease, &mut mac);
+            let mut loan = CursorLoan::begin(lease, &mut mac);
             let ok = loan.mac.move_to(px, py)
                 && loan.mac.button(Button::Right, true)
                 && loan.mac.button(Button::Right, false);
+            loan.mark_buttons_released();
             (ok, format!("右键 ({px}, {py})"))
         }
         Action::Drag { x, y, to } => {
             let (px1, py1) = to_desktop(*x, *y);
             let (px2, py2) = to_desktop(to.0, to.1);
-            let loan = CursorLoan::begin(&lease, &mut mac);
+            let mut loan = CursorLoan::begin(lease, &mut mac);
             let mut ok = loan.mac.move_to(px1, py1) && loan.mac.button(Button::Left, true);
             for i in 1..=10 {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_gen.load(Ordering::SeqCst) != my_gen {
                     ok = false;
                     break;
                 }
@@ -154,11 +278,16 @@ fn execute_mac_gpt_action(
                 std::thread::sleep(Duration::from_millis(25));
             }
             ok &= loan.mac.button(Button::Left, false);
+            loan.mark_buttons_released();
             (ok, format!("拖拽 ({px1},{py1})->({px2},{py2})"))
         }
         Action::Type { text } => {
             let mut ok = true;
             for unit in text.encode_utf16() {
+                if stop_gen.load(Ordering::SeqCst) != my_gen {
+                    ok = false;
+                    break;
+                }
                 ok &= mac.unicode(unit);
             }
             (ok, format!("输入 {} 字", text.chars().count()))
@@ -169,26 +298,31 @@ fn execute_mac_gpt_action(
         }
         Action::Scroll { x, y, down, notches } => {
             let (px, py) = to_desktop(*x, *y);
-            let loan = CursorLoan::begin(&lease, &mut mac);
+            let loan = CursorLoan::begin(lease, &mut mac);
             let delta = if *down { -120 } else { 120 } * (*notches).max(1);
             let ok = loan.mac.move_to(px, py) && loan.mac.wheel(delta);
             (ok, format!("滚动 ({px}, {py})"))
         }
         Action::Reply { text, .. } => (true, text.clone()),
         Action::Done => (true, "已完成".into()),
-        other => (false, format!("暂未在后援直执中执行的动作: {other:?}")),
+        other => (false, format!("暂未在后援直执中执行的动作: {}", other.describe())),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_gpt_escalation(
     backup: GptBackup,
     store: Arc<FrameStore>,
+    lease: Arc<Lease>,
     job: EscalationJob,
     execute: bool,
-    stop_flag: Arc<AtomicBool>,
+    stop_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    last_failure_at: Arc<Mutex<Option<Instant>>>,
     cmd_tx: mpsc::UnboundedSender<DuplexCmd>,
     event_seq: Arc<AtomicU64>,
     cb: Arc<dyn Fn(ListenEv) + Send + Sync>,
+    _in_flight: InFlightGuard,
 ) {
     let t0 = Instant::now();
     let max_steps = if job.plan_only {
@@ -209,16 +343,18 @@ async fn run_gpt_escalation(
     let mut crop_attached = false;
 
     for step in 1..=max_steps {
-        if stop_flag.load(Ordering::Relaxed) {
+        if stop_gen.load(Ordering::SeqCst) != my_gen {
             send_progress(&cmd_tx, &event_seq, "已停止", "用户已取消后援任务");
             return;
         }
         let Some(frame) = store.latest().or_else(|| job.pre_action_frame.clone()) else {
-            send_progress(&cmd_tx, &event_seq, "失败", "未获取到高清截图");
+            record_failure(&last_failure_at);
+            send_failure_event(&cmd_tx, &event_seq, "未获取到高清截图");
             return;
         };
         let sent = backup.vision.size(&frame, false);
-        let scale = (frame.w as f64 / 1280.0).clamp(1.0, 2.5);
+        // macOS Capture & CGEvent operate in logical points (`scale: 100` -> 1.0).
+        let scale = 1.0;
         let whole = Whole {
             screen: (frame.w, frame.h),
             sent,
@@ -232,9 +368,13 @@ async fn run_gpt_escalation(
                 if job.from_missed_click {
                     views.push(whole.pressed((lx, ly)));
                 } else {
-                    let sx = (lx as f64 / frame.w.max(1) as f64 * sent.0.max(1) as f64).round() as i32;
-                    let sy = (ly as f64 / frame.h.max(1) as f64 * sent.1.max(1) as f64).round() as i32;
-                    let mut v = whole.near((sx, sy));
+                    let (sx, sy) = frame.from_desktop(dx as f32, dy as f32, sent);
+                    let mut v = whole.closer([
+                        (sx - 120).max(0),
+                        (sy - 90).max(0),
+                        (sx + 120).min(sent.0 as i32),
+                        (sy + 90).min(sent.1 as i32),
+                    ]);
                     v.text = format!(
                         "疑似目标区域的高清裁剪放大图（对应原屏 ({lx}, {ly}) 附近），请据此精修精确点击坐标。"
                     );
@@ -264,7 +404,8 @@ async fn run_gpt_escalation(
         );
         let images = 1 + views.len();
         let Some(hold) = backup.ledger.hold(&backup.vision.provider.model, "", images) else {
-            send_progress(&cmd_tx, &event_seq, "失败", "已达到预算上限，跳过 GPT 后援");
+            record_failure(&last_failure_at);
+            send_failure_event(&cmd_tx, &event_seq, "已达到预算上限，跳过 GPT 后援");
             cb(ListenEv::Warn("GPT 后援已跳过：达到预算上限".into()));
             return;
         };
@@ -299,8 +440,13 @@ async fn run_gpt_escalation(
             })
             .await;
         if let Some(e) = err_msg {
-            send_progress(&cmd_tx, &event_seq, "失败", &e);
+            record_failure(&last_failure_at);
+            send_failure_event(&cmd_tx, &event_seq, &e);
             cb(ListenEv::Warn(format!("GPT 后援调用失败: {e}")));
+            return;
+        }
+        if stop_gen.load(Ordering::SeqCst) != my_gen {
+            send_progress(&cmd_tx, &event_seq, "已停止", "用户已取消后援任务");
             return;
         }
         let Some((mut action, target_what)) = got_action else {
@@ -315,12 +461,11 @@ async fn run_gpt_escalation(
                 || matches!(job.reason, EscalationReason::SmallOrDense | EscalationReason::MissedClick))
         {
             if let Action::Click { x, y } | Action::DoubleClick { x, y } = action {
-                let dx = frame.x + (x as f64 / sent.0.max(1) as f64 * frame.w.max(1) as f64).round() as i32;
-                let dy = frame.y + (y as f64 / sent.1.max(1) as f64 * frame.h.max(1) as f64).round() as i32;
+                let desktop_pt = frame.to_desktop(x, y, sent);
                 let what = target_what.unwrap_or_else(|| job.task.clone());
                 let rx = backup.vision.look_before_press(
                     frame.clone(),
-                    (dx, dy),
+                    desktop_pt,
                     what,
                     scale,
                     sent,
@@ -330,8 +475,7 @@ async fn run_gpt_escalation(
                 if let Ok(seen) = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_millis(3500))).await
                     && let Ok(crate::executor::Seen::At((rx_x, rx_y))) = seen
                 {
-                    let nx = ((rx_x - frame.x) as f64 / frame.w.max(1) as f64 * sent.0.max(1) as f64).round() as i32;
-                    let ny = ((rx_y - frame.y) as f64 / frame.h.max(1) as f64 * sent.1.max(1) as f64).round() as i32;
+                    let (nx, ny) = frame.from_desktop(rx_x as f32, rx_y as f32, sent);
                     action = match action {
                         Action::DoubleClick { .. } => Action::DoubleClick { x: nx, y: ny },
                         _ => Action::Click { x: nx, y: ny },
@@ -339,6 +483,10 @@ async fn run_gpt_escalation(
                     crop_attached = true;
                 }
             }
+        }
+        if stop_gen.load(Ordering::SeqCst) != my_gen {
+            send_progress(&cmd_tx, &event_seq, "已停止", "用户已取消后援任务");
+            return;
         }
         if matches!(action, Action::Done) {
             last_summary = "GPT 判断任务已完成".into();
@@ -353,10 +501,24 @@ async fn run_gpt_escalation(
             continue;
         }
         if job.plan_only || !execute {
-            last_summary = format!("GPT 建议动作（未实际执行）: {action:?}");
+            last_summary = format!("GPT 建议动作（未实际执行）: {}", action.describe());
             break;
         }
-        let (ok, desc) = execute_mac_gpt_action(&action, &frame, sent, &stop_flag);
+        if let Action::Type { ref text } = action
+            && let Some(cat) = is_sensitive_action(text)
+        {
+            last_summary = format!("涉及敏感操作（{cat}），已暂停等待用户确认");
+            break;
+        }
+        let lease_exec = lease.clone();
+        let stop_exec = stop_gen.clone();
+        let frame_exec = frame.clone();
+        let action_exec = action.clone();
+        let (ok, desc) = tokio::task::spawn_blocking(move || {
+            execute_mac_gpt_action(&action_exec, &frame_exec, sent, &lease_exec, &stop_exec, my_gen)
+        })
+        .await
+        .unwrap_or_else(|e| (false, format!("执行线程异常: {e}")));
         history.push(desc.clone());
         last_summary = if ok { desc.clone() } else { format!("{desc}（失败）") };
         if max_steps > 1 && step < max_steps {
@@ -383,38 +545,40 @@ async fn run_gpt_escalation(
         "完成",
         &format!("{last_summary}（耗时 {elapsed_ms}ms，高清JPEG={}）", backup.jpeg_quality),
     );
-    cb(ListenEv::Warn(format!(
-        "GPT后援完成 [{}] {}ms (crop={}): {}",
-        job.reason.as_str(),
-        elapsed_ms,
-        crop_attached,
-        last_summary
-    )));
-    let _ = FULL;
 }
 
 /// RAII cursor loan using shared `crate::pointer_lease::Lease` so MiniCPM omni clicks/drags
-/// borrow the user's pointer briefly and always restore it home on completion or error.
+/// borrow the user's pointer briefly, always release any held mouse buttons, and restore the
+/// cursor home on completion, cancel, or error.
 struct CursorLoan<'a> {
     lease: &'a Lease,
     mac: &'a mut MacInput,
-    active: bool,
+    buttons_down: bool,
 }
 
 impl<'a> CursorLoan<'a> {
     fn begin(lease: &'a Lease, mac: &'a mut MacInput) -> Self {
         let cur = mac.cursor();
         lease.begin(|| cur, OMNI_POINTER_LOAN);
-        Self { lease, mac, active: true }
+        Self {
+            lease,
+            mac,
+            buttons_down: true,
+        }
+    }
+
+    fn mark_buttons_released(&mut self) {
+        self.buttons_down = false;
     }
 }
 
 impl Drop for CursorLoan<'_> {
     fn drop(&mut self) {
-        if self.active {
-            if let Some((hx, hy)) = self.lease.end() {
-                let _ = self.mac.move_to(hx, hy);
-            }
+        if self.buttons_down {
+            self.mac.release_but(&[], None);
+        }
+        if let Some((hx, hy)) = self.lease.end() {
+            let _ = self.mac.move_to(hx, hy);
         }
     }
 }
@@ -426,41 +590,132 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn resample_linear(samples: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || in_rate == 0 || in_rate == out_rate {
+        return samples.to_vec();
+    }
+    let ratio = in_rate as f64 / out_rate as f64;
+    let out_len = ((samples.len() as f64 / ratio).ceil() as usize).max(1);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos as usize;
+        if idx + 1 < samples.len() {
+            let f = (pos - idx as f64) as f32;
+            out.push(samples[idx] + (samples[idx + 1] - samples[idx]) * f);
+        } else {
+            out.push(samples[samples.len() - 1]);
+        }
+    }
+    out
+}
+
 /// Thread-safe 24 kHz mono float32 playback buffer backed by `cpal` default output device.
 pub struct AudioPlayer {
     queue: Arc<Mutex<VecDeque<f32>>>,
+    flush_gen: Arc<AtomicU64>,
     _stream: Option<cpal::Stream>,
 }
 
 impl AudioPlayer {
-    pub fn open() -> Self {
+    pub fn open() -> (Self, Option<String>) {
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(24_000 * 4)));
-        let stream = build_output_stream(queue.clone()).ok();
-        Self { queue, _stream: stream }
+        let flush_gen = Arc::new(AtomicU64::new(0));
+        match build_output_stream(queue.clone(), flush_gen.clone()) {
+            Ok(stream) => (
+                Self {
+                    queue,
+                    flush_gen,
+                    _stream: Some(stream),
+                },
+                None,
+            ),
+            Err(e) => (
+                Self {
+                    queue,
+                    flush_gen,
+                    _stream: None,
+                },
+                Some(format!("音频输出初始化失败：{e:#}")),
+            ),
+        }
     }
 
-    pub fn enqueue(&self, samples_24k: &[f32]) {
-        if samples_24k.is_empty() {
+    pub fn enqueue(&self, samples: &[f32], sample_rate: u32) {
+        if samples.is_empty() {
             return;
         }
-        if let Ok(mut q) = self.queue.lock() {
-            for &s in samples_24k {
-                if q.len() >= MAX_PLAYBACK_SAMPLES {
-                    q.pop_front();
-                }
-                q.push_back(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+        let converted = if sample_rate > 0 && sample_rate != minicpm_duplex::OUTPUT_RATE {
+            Some(resample_linear(samples, sample_rate, minicpm_duplex::OUTPUT_RATE))
+        } else {
+            None
+        };
+        let src = converted.as_deref().unwrap_or(samples);
+        let mut q = lock_unpoison(&self.queue);
+        for &s in src {
+            if q.len() >= MAX_PLAYBACK_SAMPLES {
+                q.pop_front();
             }
+            q.push_back(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
         }
     }
 
     pub fn flush(&self) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.clear();
+        self.flush_gen.fetch_add(1, Ordering::SeqCst);
+        let mut q = lock_unpoison(&self.queue);
+        q.clear();
+    }
+}
+
+fn fill_mono_chunk(
+    queue: &Mutex<VecDeque<f32>>,
+    flush_gen: &AtomicU64,
+    seen_flush: &mut u64,
+    hw_rate: f64,
+    step: f64,
+    frac: &mut f64,
+    cur: &mut f32,
+    next: &mut f32,
+    scratch: &mut Vec<f32>,
+    frames: usize,
+) {
+    scratch.clear();
+    if scratch.capacity() < frames {
+        scratch.reserve(frames - scratch.capacity());
+    }
+    let cur_flush = flush_gen.load(Ordering::SeqCst);
+    if cur_flush != *seen_flush {
+        *seen_flush = cur_flush;
+        *frac = 0.0;
+        *cur = 0.0;
+        *next = 0.0;
+    }
+
+    // Lock queue ONCE per audio callback buffer rather than per sample.
+    let mut g = lock_unpoison(queue);
+    let same_rate = (hw_rate - minicpm_duplex::OUTPUT_RATE as f64).abs() < 1.0;
+    if same_rate {
+        for _ in 0..frames {
+            scratch.push(g.pop_front().unwrap_or(0.0));
+        }
+    } else {
+        for _ in 0..frames {
+            while *frac >= 1.0 {
+                *cur = *next;
+                *next = g.pop_front().unwrap_or(0.0);
+                *frac -= 1.0;
+            }
+            let sample = *cur + (*next - *cur) * (*frac as f32);
+            *frac += step;
+            scratch.push(sample);
         }
     }
 }
 
-fn build_output_stream(queue: Arc<Mutex<VecDeque<f32>>>) -> anyhow::Result<cpal::Stream> {
+fn build_output_stream(
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    flush_gen: Arc<AtomicU64>,
+) -> anyhow::Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -472,36 +727,28 @@ fn build_output_stream(queue: Arc<Mutex<VecDeque<f32>>>) -> anyhow::Result<cpal:
     let mut frac = 0.0f64;
     let mut cur = 0.0f32;
     let mut next = 0.0f32;
+    let mut seen_flush = flush_gen.load(Ordering::SeqCst);
+    let mut scratch = Vec::<f32>::with_capacity(2048);
     let err_fn = |_err| {};
-
-    let pop_next_mono = move |q: &Arc<Mutex<VecDeque<f32>>>,
-                              frac: &mut f64,
-                              cur: &mut f32,
-                              next: &mut f32|
-     -> f32 {
-        let mut g = match q.lock() {
-            Ok(g) => g,
-            Err(_) => return 0.0,
-        };
-        if (hw_rate - minicpm_duplex::OUTPUT_RATE as f64).abs() < 1.0 {
-            return g.pop_front().unwrap_or(0.0);
-        }
-        while *frac >= 1.0 {
-            *cur = *next;
-            *next = g.pop_front().unwrap_or(0.0);
-            *frac -= 1.0;
-        }
-        let sample = *cur + (*next - *cur) * (*frac as f32);
-        *frac += step;
-        sample
-    };
 
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => device.build_output_stream(
             cfg.into(),
             move |data: &mut [f32], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = pop_next_mono(&queue, &mut frac, &mut cur, &mut next);
+                let frames = data.len() / channels;
+                fill_mono_chunk(
+                    &queue,
+                    &flush_gen,
+                    &mut seen_flush,
+                    hw_rate,
+                    step,
+                    &mut frac,
+                    &mut cur,
+                    &mut next,
+                    &mut scratch,
+                    frames,
+                );
+                for (frame, &s) in data.chunks_mut(channels).zip(scratch.iter()) {
                     frame.fill(s);
                 }
             },
@@ -511,10 +758,22 @@ fn build_output_stream(queue: Arc<Mutex<VecDeque<f32>>>) -> anyhow::Result<cpal:
         cpal::SampleFormat::I16 => device.build_output_stream(
             cfg.into(),
             move |data: &mut [i16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = (pop_next_mono(&queue, &mut frac, &mut cur, &mut next) * 32767.0)
-                        .clamp(-32768.0, 32767.0) as i16;
-                    frame.fill(s);
+                let frames = data.len() / channels;
+                fill_mono_chunk(
+                    &queue,
+                    &flush_gen,
+                    &mut seen_flush,
+                    hw_rate,
+                    step,
+                    &mut frac,
+                    &mut cur,
+                    &mut next,
+                    &mut scratch,
+                    frames,
+                );
+                for (frame, &s) in data.chunks_mut(channels).zip(scratch.iter()) {
+                    let v = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    frame.fill(v);
                 }
             },
             err_fn,
@@ -523,11 +782,22 @@ fn build_output_stream(queue: Arc<Mutex<VecDeque<f32>>>) -> anyhow::Result<cpal:
         cpal::SampleFormat::U16 => device.build_output_stream(
             cfg.into(),
             move |data: &mut [u16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = ((pop_next_mono(&queue, &mut frac, &mut cur, &mut next) * 0.5 + 0.5)
-                        * 65535.0)
-                        .clamp(0.0, 65535.0) as u16;
-                    frame.fill(s);
+                let frames = data.len() / channels;
+                fill_mono_chunk(
+                    &queue,
+                    &flush_gen,
+                    &mut seen_flush,
+                    hw_rate,
+                    step,
+                    &mut frac,
+                    &mut cur,
+                    &mut next,
+                    &mut scratch,
+                    frames,
+                );
+                for (frame, &s) in data.chunks_mut(channels).zip(scratch.iter()) {
+                    let v = ((s * 0.5 + 0.5) * 65535.0).clamp(0.0, 65535.0) as u16;
+                    frame.fill(v);
                 }
             },
             err_fn,
@@ -593,6 +863,7 @@ fn press_mac_key(mac: &mut MacInput, raw: &str) -> Result<String, String> {
 }
 
 /// Executes one MiniCPM omni low-level tool directly on macOS (no GPT vision).
+#[allow(clippy::too_many_arguments)]
 pub fn execute_mac_tool(
     req: &ToolCallRequest,
     origin_x: i32,
@@ -600,7 +871,9 @@ pub fn execute_mac_tool(
     screen_w: u32,
     screen_h: u32,
     execute: bool,
-    stop_flag: &AtomicBool,
+    lease: &Lease,
+    stop_gen: &AtomicU64,
+    my_gen: u64,
 ) -> String {
     if let Some(builtin) = execute_builtin_tool(req) {
         return builtin;
@@ -609,12 +882,15 @@ pub fn execute_mac_tool(
     let args = &req.arguments;
 
     if name == "stop" || name == "stop_current_task" {
-        stop_flag.store(true, Ordering::Relaxed);
+        stop_gen.fetch_add(1, Ordering::SeqCst);
         return json!({ "ok": true, "action": "stop", "message": "已停止当前操作" }).to_string();
     }
 
+    if stop_gen.load(Ordering::SeqCst) != my_gen {
+        return json!({ "ok": false, "skipped": true, "message": "操作已被用户停止" }).to_string();
+    }
+
     let mut mac = MacInput::default();
-    let lease = Lease::default();
     match name.as_str() {
         "click" | "tap" => {
             let (Some(nx), Some(ny)) = (json_num(args, "x"), json_num(args, "y")) else {
@@ -634,11 +910,11 @@ pub fn execute_mac_tool(
                 .to_string();
             }
             let ok = {
-                let loan = CursorLoan::begin(&lease, &mut mac);
+                let mut loan = CursorLoan::begin(lease, &mut mac);
                 if !loan.mac.move_to(px, py) {
                     return json!({ "ok": false, "error": "移动鼠标失败（请检查 macOS 辅助功能权限）", "screen": [px, py] }).to_string();
                 }
-                match button.as_str() {
+                let ok = match button.as_str() {
                     "right" => loan.mac.button(Button::Right, true) && loan.mac.button(Button::Right, false),
                     "double" => {
                         let a = loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false);
@@ -647,7 +923,9 @@ pub fn execute_mac_tool(
                         a && b
                     }
                     _ => loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false),
-                }
+                };
+                loan.mark_buttons_released();
+                ok
             };
             json!({ "ok": ok, "action": "click", "norm": [nx, ny], "screen": [px, py] }).to_string()
         }
@@ -661,11 +939,20 @@ pub fn execute_mac_tool(
                 return json!({ "ok": true, "dry_run": true, "action": "long_press", "screen": [px, py], "duration_ms": dur }).to_string();
             }
             let (ok, up) = {
-                let loan = CursorLoan::begin(&lease, &mut mac);
+                let mut loan = CursorLoan::begin(lease, &mut mac);
                 let ok = loan.mac.move_to(px, py) && loan.mac.button(Button::Left, true);
-                std::thread::sleep(Duration::from_millis(dur));
+                let mut slept = 0u64;
+                while slept < dur {
+                    if stop_gen.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+                    let chunk = (dur - slept).min(25);
+                    std::thread::sleep(Duration::from_millis(chunk));
+                    slept += chunk;
+                }
                 let up = loan.mac.button(Button::Left, false);
-                (ok, up)
+                loan.mark_buttons_released();
+                (ok && stop_gen.load(Ordering::SeqCst) == my_gen, up)
             };
             json!({ "ok": ok && up, "action": "long_press", "screen": [px, py], "duration_ms": dur }).to_string()
         }
@@ -687,10 +974,10 @@ pub fn execute_mac_tool(
             let steps = 10i32;
             let step_ms = (dur / steps as u64).max(12);
             let ok = {
-                let loan = CursorLoan::begin(&lease, &mut mac);
+                let mut loan = CursorLoan::begin(lease, &mut mac);
                 let mut ok = loan.mac.move_to(px1, py1) && loan.mac.button(Button::Left, true);
                 for i in 1..=steps {
-                    if stop_flag.load(Ordering::Relaxed) {
+                    if stop_gen.load(Ordering::SeqCst) != my_gen {
                         ok = false;
                         break;
                     }
@@ -701,6 +988,7 @@ pub fn execute_mac_tool(
                     std::thread::sleep(Duration::from_millis(step_ms));
                 }
                 ok &= loan.mac.button(Button::Left, false);
+                loan.mark_buttons_released();
                 ok
             };
             json!({ "ok": ok, "action": "swipe", "from": [px1, py1], "to": [px2, py2] }).to_string()
@@ -715,15 +1003,20 @@ pub fn execute_mac_tool(
             }
             if let (Some(nx), Some(ny)) = (json_num(args, "x"), json_num(args, "y")) {
                 let (px, py) = norm_to_screen(nx, ny, origin_x, origin_y, screen_w, screen_h);
-                let loan = CursorLoan::begin(&lease, &mut mac);
+                let mut loan = CursorLoan::begin(lease, &mut mac);
                 let _ = loan.mac.move_to(px, py);
                 let _ = loan.mac.button(Button::Left, true);
                 let _ = loan.mac.button(Button::Left, false);
+                loan.mark_buttons_released();
                 drop(loan);
                 std::thread::sleep(Duration::from_millis(80));
             }
             let mut ok = true;
             for unit in text.encode_utf16() {
+                if stop_gen.load(Ordering::SeqCst) != my_gen {
+                    ok = false;
+                    break;
+                }
                 ok &= mac.unicode(unit);
             }
             json!({ "ok": ok, "action": "input_text", "len": text.chars().count() }).to_string()
@@ -757,10 +1050,12 @@ pub fn execute_mac_tool(
 }
 
 /// Runs a full-duplex MiniCPM-o 5.5 audio, omni, or GPT-hybrid session wired into SayHand's `ListenEv` callback.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     live: Live,
     key: Key,
     store: Arc<FrameStore>,
+    lease: Arc<Lease>,
     audio_rx: mpsc::UnboundedReceiver<Vec<i16>>,
     stop_rx: oneshot::Receiver<()>,
     execute: bool,
@@ -771,7 +1066,10 @@ pub async fn run_session(
     let hybrid = is_hybrid_model(&live.model) && backup.is_some();
     let endpoint = minicpm_duplex::resolve_endpoint(&live.url);
     let last_activity = Arc::new(AtomicU64::new(now_unix_ms()));
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_gen = Arc::new(AtomicU64::new(0));
+    let gpt_in_flight = Arc::new(AtomicBool::new(false));
+    let last_failure_at = Arc::new(Mutex::new(None::<Instant>));
+    let delta_emitted_this_turn = Arc::new(AtomicBool::new(false));
     let screen_meta = Arc::new(Mutex::new((0i32, 0i32, 1280u32, 720u32)));
     let esc_tracker = Arc::new(Mutex::new(EscalationTracker::default()));
     let event_seq = Arc::new(AtomicU64::new(0));
@@ -780,13 +1078,13 @@ pub async fn run_session(
         let mut enc_init = OmniFrameEncoder::default();
         let (init_w, init_h) = match store.latest() {
             Some(f) => {
-                *screen_meta.lock().unwrap() = (f.x, f.y, f.w, f.h);
+                *lock_unpoison(&screen_meta) = (f.x, f.y, f.w, f.h);
                 (f.w, f.h)
             }
             None => {
                 let all = crate::displays::list();
                 if let Some(d) = all.first() {
-                    *screen_meta.lock().unwrap() = (d.x, d.y, d.w, d.h);
+                    *lock_unpoison(&screen_meta) = (d.x, d.y, d.w, d.h);
                     (d.w, d.h)
                 } else {
                     (1280, 720)
@@ -818,8 +1116,10 @@ pub async fn run_session(
         tokio::spawn(async move {
             let mut enc = OmniFrameEncoder::default();
             // Pre-lock to match DuplexConfig::omni
-            let (_, _, mw, mh) = *f_meta.lock().unwrap();
+            let (_, _, mw, mh) = *lock_unpoison(&f_meta);
             let _ = enc.lock_for_source(mw, mh);
+            let mut enc_slot = Some(enc);
+            let mut has_encoded = false;
             let mut last_encode = Instant::now() - ACTIVE_FRAME_INTERVAL;
             while !f_stop.load(Ordering::Relaxed) {
                 let idle_ms = now_unix_ms().saturating_sub(f_act.load(Ordering::Relaxed));
@@ -828,12 +1128,26 @@ pub async fn run_session(
                 } else {
                     ACTIVE_FRAME_INTERVAL
                 };
-                if last_encode.elapsed() >= interval || enc.last_frame().is_none() {
+                if last_encode.elapsed() >= interval || !has_encoded {
                     if let Some(frame) = frame_store.latest() {
-                        *f_meta.lock().unwrap() = (frame.x, frame.y, frame.w, frame.h);
-                        if let Ok((b64, _bytes, _sz)) = enc.encode_frame(&frame) {
-                            let _ = frame_tx.send(DuplexCmd::VideoFrame(b64));
-                            last_encode = Instant::now();
+                        *lock_unpoison(&f_meta) = (frame.x, frame.y, frame.w, frame.h);
+                        if let Some(mut e) = enc_slot.take() {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let encoded = e.encode_frame(&frame);
+                                (e, encoded)
+                            })
+                            .await;
+                            match res {
+                                Ok((e, encoded)) => {
+                                    enc_slot = Some(e);
+                                    if let Ok((b64, _bytes, _sz)) = encoded {
+                                        let _ = frame_tx.send(DuplexCmd::VideoFrame(b64));
+                                        last_encode = Instant::now();
+                                        has_encoded = true;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
@@ -842,49 +1156,148 @@ pub async fn run_session(
         });
     }
 
-    let player = Arc::new(AudioPlayer::open());
-    let player_ev = player.clone();
-    let act_ev = last_activity.clone();
-    let meta_ev = screen_meta.clone();
-    let stop_ev = stop_flag.clone();
+    let (player, player_err) = AudioPlayer::open();
+    let player = Arc::new(player);
     let cb = Arc::new(on_event);
-    let cb_ev = cb.clone();
-    let f_stop_ev = frame_stop.clone();
+    if let Some(err) = player_err {
+        cb(ListenEv::Warn(err));
+    }
 
-    let runner = MiniCpmRunner { cfg: duplex_cfg, key };
-    runner
-        .run(audio_rx, audio::RATE, cmd_rx, stop_rx, move |ev| match ev {
-            DuplexEvent::SessionCreated { connect_ms, .. } => {
-                act_ev.store(now_unix_ms(), Ordering::Relaxed);
-                cb_ev(ListenEv::Up { ms: connect_ms, sees: omni });
-            }
-            DuplexEvent::SpokenDelta { text, audio_pcm_f32, .. } => {
-                act_ev.store(now_unix_ms(), Ordering::Relaxed);
-                if let Some(pcm) = audio_pcm_f32 {
-                    player_ev.enqueue(&pcm);
+    // Dedicated sequential tool execution worker so `execute_mac_tool` never blocks the WS loop.
+    let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<(ToolCallRequest, u64)>();
+    {
+        let store_w = store.clone();
+        let lease_w = lease.clone();
+        let meta_w = screen_meta.clone();
+        let stop_w = stop_gen.clone();
+        let in_flight_w = gpt_in_flight.clone();
+        let fail_at_w = last_failure_at.clone();
+        let tracker_w = esc_tracker.clone();
+        let cmd_w = cmd_tx.clone();
+        let seq_w = event_seq.clone();
+        let cb_w = cb.clone();
+        let backup_w = backup.clone();
+        tokio::spawn(async move {
+            while let Some((req, my_gen)) = tool_rx.recv().await {
+                if stop_w.load(Ordering::SeqCst) != my_gen {
+                    let _ = cmd_w.send(DuplexCmd::ToolResult {
+                        tool_call_id: req.tool_call_id,
+                        content: json!({ "ok": false, "skipped": true, "message": "操作已被用户停止" }).to_string(),
+                    });
+                    continue;
                 }
-                if !text.is_empty() {
-                    cb_ev(ListenEv::Said(text));
+                // Refresh screen_meta from latest frame before computing click coords.
+                if let Some(f) = store_w.latest() {
+                    *lock_unpoison(&meta_w) = (f.x, f.y, f.w, f.h);
                 }
-            }
-            DuplexEvent::SpokenEnd { full_text, turn_done, .. } => {
-                if turn_done {
-                    act_ev.store(now_unix_ms(), Ordering::Relaxed);
-                    if let Some(t) = full_text.filter(|s| !s.trim().is_empty()) {
-                        cb_ev(ListenEv::Said(t));
-                    }
-                }
-            }
-            DuplexEvent::Interrupt => {
-                act_ev.store(now_unix_ms(), Ordering::Relaxed);
-                player_ev.flush();
-            }
-            DuplexEvent::ToolCall(req) => {
-                act_ev.store(now_unix_ms(), Ordering::Relaxed);
-                let (ox, oy, sw, sh) = *meta_ev.lock().unwrap();
+                let (ox, oy, sw, sh) = *lock_unpoison(&meta_w);
                 let tname = req.name.trim().to_ascii_lowercase();
+                let reason_hint = json_str(&req.arguments, "reason");
+                let task_hint = json_str(&req.arguments, "task");
+                let text_hint = req.arguments.get("text").and_then(Value::as_str).unwrap_or("");
+                let combined = format!("{reason_hint} {task_hint} {text_hint}");
+
+                // Audio-only mode: route `run_desktop_task` to GPT backup.
+                if !omni && tname == "run_desktop_task" {
+                    if let Some(bk) = backup_w.clone() {
+                        if let Some(cat) = is_sensitive_action(&combined) {
+                            let _ = cmd_w.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({
+                                    "ok": false,
+                                    "needs_confirm": true,
+                                    "category": cat,
+                                    "message": format!("涉及敏感操作（{cat}），请先口头向用户确认后再执行")
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
+                        if failure_cooldown_active(&fail_at_w, Instant::now()) {
+                            let _ = cmd_w.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "message": "GPT 后援失败冷却中，请稍后再试"
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
+                        let Some(guard) = InFlightGuard::try_acquire(&in_flight_w) else {
+                            let _ = cmd_w.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "message": "GPT 后援正在操作中，请等待完成"
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        };
+                        let _ = cmd_w.send(DuplexCmd::ToolResult {
+                            tool_call_id: req.tool_call_id,
+                            content: json!({ "ok": true, "status": "dispatched" }).to_string(),
+                        });
+                        let job = EscalationJob {
+                            task: if task_hint.is_empty() {
+                                "执行用户请求的桌面任务".into()
+                            } else {
+                                task_hint
+                            },
+                            reason: EscalationReason::ComplexPlan,
+                            context: String::new(),
+                            hint_px: None,
+                            pre_action_frame: store_w.latest(),
+                            plan_only: false,
+                            from_missed_click: false,
+                        };
+                        tokio::spawn(run_gpt_escalation(
+                            bk,
+                            store_w.clone(),
+                            lease_w.clone(),
+                            job,
+                            execute,
+                            stop_w.clone(),
+                            my_gen,
+                            fail_at_w.clone(),
+                            cmd_w.clone(),
+                            seq_w.clone(),
+                            cb_w.clone(),
+                            guard,
+                        ));
+                    } else {
+                        let _ = cmd_w.send(DuplexCmd::ToolResult {
+                            tool_call_id: req.tool_call_id,
+                            content: json!({ "ok": false, "error": "未配置 GPT 后援，无法执行桌面任务" }).to_string(),
+                        });
+                    }
+                    continue;
+                }
+
+                // Programmatic sensitive-action gate.
+                if matches!(
+                    tname.as_str(),
+                    "click" | "tap" | "long_press" | "input_text" | "type_text" | "escalate_to_gpt"
+                ) && let Some(cat) = is_sensitive_action(&combined)
+                {
+                    let _ = cmd_w.send(DuplexCmd::ToolResult {
+                        tool_call_id: req.tool_call_id,
+                        content: json!({
+                            "ok": false,
+                            "needs_confirm": true,
+                            "category": cat,
+                            "message": format!("涉及敏感操作（{cat}），已拦截执行，请先口头向用户确认")
+                        })
+                        .to_string(),
+                    });
+                    continue;
+                }
+
+                // Explicit hybrid escalation (`escalate_to_gpt`).
                 if hybrid && tname == "escalate_to_gpt" {
-                    let task = json_str(&req.arguments, "task");
                     let reason_raw = json_str(&req.arguments, "reason");
                     let context = json_str(&req.arguments, "context");
                     let plan_only = req.arguments.get("plan_only").and_then(Value::as_bool).unwrap_or(false);
@@ -892,18 +1305,31 @@ pub async fn run_session(
                     let hint_px = json_num(&req.arguments, "x")
                         .zip(json_num(&req.arguments, "y"))
                         .map(|(nx, ny)| norm_to_screen(nx, ny, ox, oy, sw, sh));
-                    let claimed = esc_tracker
-                        .lock()
-                        .map(|mut t| t.try_claim(reason, Instant::now()))
-                        .unwrap_or(true);
+                    let now = Instant::now();
+                    if failure_cooldown_active(&fail_at_w, now) {
+                        let _ = cmd_w.send(DuplexCmd::ToolResult {
+                            tool_call_id: req.tool_call_id,
+                            content: json!({ "ok": false, "skipped": true, "message": "GPT 后援刚调用失败，冷却中请稍后再试" }).to_string(),
+                        });
+                        continue;
+                    }
+                    let Some(guard) = InFlightGuard::try_acquire(&in_flight_w) else {
+                        let _ = cmd_w.send(DuplexCmd::ToolResult {
+                            tool_call_id: req.tool_call_id,
+                            content: json!({ "ok": false, "skipped": true, "message": "GPT 后援正在操作中，请等待完成" }).to_string(),
+                        });
+                        continue;
+                    };
+                    let claimed = lock_unpoison(&tracker_w).try_claim(reason, now);
                     if !claimed {
-                        let _ = cmd_tx.send(DuplexCmd::ToolResult {
+                        drop(guard);
+                        let _ = cmd_w.send(DuplexCmd::ToolResult {
                             tool_call_id: req.tool_call_id,
                             content: json!({ "ok": false, "skipped": true, "message": "刚刚已呼叫过 GPT 后援，请等待当前结果" }).to_string(),
                         });
-                        return;
+                        continue;
                     }
-                    let _ = cmd_tx.send(DuplexCmd::ToolResult {
+                    let _ = cmd_w.send(DuplexCmd::ToolResult {
                         tool_call_id: req.tool_call_id,
                         content: json!({
                             "ok": true,
@@ -913,43 +1339,71 @@ pub async fn run_session(
                         })
                         .to_string(),
                     });
-                    if let Some(bk) = backup.clone() {
+                    if let Some(bk) = backup_w.clone() {
                         let job = EscalationJob {
-                            task: if task.is_empty() { "协助精准定位并完成当前操作".into() } else { task },
+                            task: if task_hint.is_empty() { "协助精准定位并完成当前操作".into() } else { task_hint },
                             reason,
                             context,
                             hint_px,
-                            pre_action_frame: store.latest(),
+                            pre_action_frame: store_w.latest(),
                             plan_only,
                             from_missed_click: matches!(reason, EscalationReason::NoChange | EscalationReason::MissedClick),
                         };
                         tokio::spawn(run_gpt_escalation(
                             bk,
-                            store.clone(),
+                            store_w.clone(),
+                            lease_w.clone(),
                             job,
                             execute,
-                            stop_ev.clone(),
-                            cmd_tx.clone(),
-                            event_seq.clone(),
-                            cb_ev.clone(),
+                            stop_w.clone(),
+                            my_gen,
+                            fail_at_w.clone(),
+                            cmd_w.clone(),
+                            seq_w.clone(),
+                            cb_w.clone(),
+                            guard,
                         ));
                     }
-                    return;
+                    continue;
                 }
+
+                let is_gui_action = matches!(
+                    tname.as_str(),
+                    "click" | "tap" | "long_press" | "swipe" | "drag" | "input_text" | "type_text" | "press_key"
+                );
+                if is_gui_action && in_flight_w.load(Ordering::SeqCst) {
+                    let _ = cmd_w.send(DuplexCmd::ToolResult {
+                        tool_call_id: req.tool_call_id,
+                        content: json!({
+                            "ok": false,
+                            "skipped": true,
+                            "message": "GPT 后援正在操作中，请等待完成"
+                        })
+                        .to_string(),
+                    });
+                    continue;
+                }
+
                 let is_press = matches!(tname.as_str(), "click" | "tap" | "long_press");
                 let norm_xy = json_num(&req.arguments, "x").zip(json_num(&req.arguments, "y"));
-                let reason_hint = json_str(&req.arguments, "reason");
+
                 // Trigger #2: low coordinate confidence / small or dense UI -> escalate BEFORE pressing.
+                // Never fall through to a blind click if escalation cannot be claimed.
                 if hybrid && is_press {
                     let conf = extract_confidence(&req.arguments);
                     if let Some(reason) = should_escalate_for_confidence(conf, &reason_hint) {
-                        let claimed = esc_tracker
-                            .lock()
-                            .map(|mut t| t.try_claim(reason, Instant::now()))
-                            .unwrap_or(false);
-                        if claimed && let Some(bk) = backup.clone() {
+                        let now = Instant::now();
+                        let guard = (!failure_cooldown_active(&fail_at_w, now))
+                            .then(|| InFlightGuard::try_acquire(&in_flight_w))
+                            .flatten();
+                        let claimed = guard
+                            .is_some()
+                            && lock_unpoison(&tracker_w).try_claim(reason, now);
+                        if claimed
+                            && let (Some(g), Some(bk)) = (guard, backup_w.clone())
+                        {
                             let hint_px = norm_xy.map(|(nx, ny)| norm_to_screen(nx, ny, ox, oy, sw, sh));
-                            let _ = cmd_tx.send(DuplexCmd::ToolResult {
+                            let _ = cmd_w.send(DuplexCmd::ToolResult {
                                 tool_call_id: req.tool_call_id,
                                 content: json!({
                                     "ok": true,
@@ -964,70 +1418,111 @@ pub async fn run_session(
                                 reason,
                                 context: format!("MiniCPM 置信度={conf:?}，候选归一化坐标={norm_xy:?}"),
                                 hint_px,
-                                pre_action_frame: store.latest(),
+                                pre_action_frame: store_w.latest(),
                                 plan_only: false,
                                 from_missed_click: false,
                             };
                             tokio::spawn(run_gpt_escalation(
                                 bk,
-                                store.clone(),
+                                store_w.clone(),
+                                lease_w.clone(),
                                 job,
                                 execute,
-                                stop_ev.clone(),
-                                cmd_tx.clone(),
-                                event_seq.clone(),
-                                cb_ev.clone(),
+                                stop_w.clone(),
+                                my_gen,
+                                fail_at_w.clone(),
+                                cmd_w.clone(),
+                                seq_w.clone(),
+                                cb_w.clone(),
+                                g,
                             ));
-                            return;
+                        } else {
+                            let _ = cmd_w.send(DuplexCmd::ToolResult {
+                                tool_call_id: req.tool_call_id,
+                                content: json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "message": "目标置信度过低且后援冷却中，已跳过点击以防误触"
+                                })
+                                .to_string(),
+                            });
                         }
+                        continue;
                     }
                 }
-                let before_frame = (hybrid && is_press && execute).then(|| store.latest()).flatten();
-                let content = execute_mac_tool(&req, ox, oy, sw, sh, execute, &stop_ev);
-                let _ = cmd_tx.send(DuplexCmd::ToolResult {
+
+                let before_frame = (hybrid && is_press && execute).then(|| store_w.latest()).flatten();
+                let action_started = Instant::now();
+                let req_exec = req.clone();
+                let lease_exec = lease_w.clone();
+                let stop_exec = stop_w.clone();
+                let content = tokio::task::spawn_blocking(move || {
+                    execute_mac_tool(&req_exec, ox, oy, sw, sh, execute, &lease_exec, &stop_exec, my_gen)
+                })
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": format!("工具执行线程异常: {e}") }).to_string());
+                let _ = cmd_w.send(DuplexCmd::ToolResult {
                     tool_call_id: req.tool_call_id,
                     content,
                 });
-                // Trigger #1: after a real press, check frame diff; if unchanged, escalate with red-ring crop.
-                if let (Some(before), Some(bk)) = (before_frame, backup.clone())
+
+                // Trigger #1: after a real press, settle and check frame diff; if unchanged, escalate.
+                if let (Some(before), Some(bk)) = (before_frame, backup_w.clone())
                     && hybrid
                 {
-                    let store_chk = store.clone();
-                    let tracker_chk = esc_tracker.clone();
-                    let cmd_chk = cmd_tx.clone();
-                    let seq_chk = event_seq.clone();
-                    let cb_chk = cb_ev.clone();
-                    let stop_chk = stop_ev.clone();
+                    let store_chk = store_w.clone();
+                    let lease_chk = lease_w.clone();
+                    let tracker_chk = tracker_w.clone();
+                    let cmd_chk = cmd_w.clone();
+                    let seq_chk = seq_w.clone();
+                    let cb_chk = cb_w.clone();
+                    let stop_chk = stop_w.clone();
+                    let in_flight_chk = in_flight_w.clone();
+                    let fail_at_chk = fail_at_w.clone();
                     let target_px = norm_xy.map(|(nx, ny)| norm_to_screen(nx, ny, ox, oy, sw, sh));
                     tokio::spawn(async move {
-                        tokio::time::sleep(HYBRID_SETTLE_DELAY).await;
+                        let store_settle = store_chk.clone();
+                        let stop_settle = stop_chk.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store_settle.settle(
+                                action_started,
+                                HYBRID_SETTLE,
+                                || stop_settle.load(Ordering::SeqCst) != my_gen,
+                            )
+                        })
+                        .await;
+                        if stop_chk.load(Ordering::SeqCst) != my_gen || in_flight_chk.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let Some(after) = store_chk.latest() else { return };
+                        if after.at <= before.at {
+                            return;
+                        }
                         let screen_changed = store_chk.differs(&before, &after, Instant::now());
                         let region_changed = match target_px {
-                            Some((dx, dy)) => {
-                                let lx = (dx - before.x).clamp(0, before.w.saturating_sub(1) as i32);
-                                let ly = (dy - before.y).clamp(0, before.h.saturating_sub(1) as i32);
-                                store_chk.region_changed(
-                                    &before,
-                                    &after,
-                                    crate::frame::Rect::around(lx, ly, 96, 96),
-                                )
-                            }
+                            // `region_changed` expects desktop coordinates directly.
+                            Some((dx, dy)) => store_chk.region_changed(
+                                &before,
+                                &after,
+                                Rect::around(dx, dy, 96, 96),
+                            ),
                             None => screen_changed,
                         };
-                        let maybe_reason = tracker_chk
-                            .lock()
-                            .ok()
-                            .and_then(|mut t| {
-                                t.observe_action_result(
-                                    true,
-                                    norm_xy,
-                                    screen_changed,
-                                    region_changed,
-                                    Instant::now(),
-                                )
-                            });
+                        let now = Instant::now();
+                        let maybe_reason = lock_unpoison(&tracker_chk).observe_action_result(
+                            true,
+                            norm_xy,
+                            screen_changed,
+                            region_changed,
+                            now,
+                        );
                         if let Some(reason) = maybe_reason {
+                            if failure_cooldown_active(&fail_at_chk, now) {
+                                return;
+                            }
+                            let Some(guard) = InFlightGuard::try_acquire(&in_flight_chk) else {
+                                return;
+                            };
                             let job = EscalationJob {
                                 task: if reason_hint.is_empty() {
                                     "刚才点击后画面无变化，请定位正确目标并点击".into()
@@ -1041,10 +1536,92 @@ pub async fn run_session(
                                 plan_only: false,
                                 from_missed_click: true,
                             };
-                            run_gpt_escalation(bk, store_chk, job, execute, stop_chk, cmd_chk, seq_chk, cb_chk).await;
+                            run_gpt_escalation(
+                                bk,
+                                store_chk,
+                                lease_chk,
+                                job,
+                                execute,
+                                stop_chk,
+                                my_gen,
+                                fail_at_chk,
+                                cmd_chk,
+                                seq_chk,
+                                cb_chk,
+                                guard,
+                            )
+                            .await;
                         }
                     });
                 }
+            }
+        });
+    }
+
+    let player_ev = player.clone();
+    let act_ev = last_activity.clone();
+    let stop_ev = stop_gen.clone();
+    let delta_ev = delta_emitted_this_turn.clone();
+    let cb_ev = cb.clone();
+    let f_stop_ev = frame_stop.clone();
+    let cmd_ev = cmd_tx.clone();
+
+    let runner = MiniCpmRunner { cfg: duplex_cfg, key };
+    runner
+        .run(audio_rx, audio::RATE, cmd_rx, stop_rx, move |ev| match ev {
+            DuplexEvent::SessionCreated { connect_ms, .. } => {
+                act_ev.store(now_unix_ms(), Ordering::Relaxed);
+                delta_ev.store(false, Ordering::SeqCst);
+                cb_ev(ListenEv::Up { ms: connect_ms, sees: omni });
+            }
+            DuplexEvent::SpokenDelta {
+                text,
+                audio_pcm_f32,
+                sample_rate,
+                ..
+            } => {
+                act_ev.store(now_unix_ms(), Ordering::Relaxed);
+                if let Some(pcm) = audio_pcm_f32 {
+                    player_ev.enqueue(&pcm, sample_rate);
+                }
+                if !text.is_empty() {
+                    delta_ev.store(true, Ordering::SeqCst);
+                    cb_ev(ListenEv::Said(text));
+                }
+            }
+            DuplexEvent::SpokenEnd {
+                full_text,
+                turn_done,
+                ..
+            } => {
+                if turn_done {
+                    act_ev.store(now_unix_ms(), Ordering::Relaxed);
+                    let already_emitted = delta_ev.swap(false, Ordering::SeqCst);
+                    if !already_emitted
+                        && let Some(t) = full_text.filter(|s| !s.trim().is_empty())
+                    {
+                        cb_ev(ListenEv::Said(t));
+                    }
+                }
+            }
+            DuplexEvent::Interrupt => {
+                act_ev.store(now_unix_ms(), Ordering::Relaxed);
+                delta_ev.store(false, Ordering::SeqCst);
+                player_ev.flush();
+            }
+            DuplexEvent::ToolCall(req) => {
+                act_ev.store(now_unix_ms(), Ordering::Relaxed);
+                let tname = req.name.trim().to_ascii_lowercase();
+                if tname == "stop" || tname == "stop_current_task" {
+                    stop_ev.fetch_add(1, Ordering::SeqCst);
+                    let _ = cmd_ev.send(DuplexCmd::ToolResult {
+                        tool_call_id: req.tool_call_id,
+                        content: json!({ "ok": true, "action": "stop", "message": "已停止当前操作" }).to_string(),
+                    });
+                    return;
+                }
+                let my_gen = stop_ev.load(Ordering::SeqCst);
+                let _ = tool_tx.send((req, my_gen));
             }
             DuplexEvent::ToolCallParseError { message, .. } => {
                 cb_ev(ListenEv::Warn(format!("MiniCPM 工具参数解析失败: {message}")));
@@ -1065,4 +1642,45 @@ pub async fn run_session(
         .await;
     frame_stop.store(true, Ordering::Relaxed);
     let _ = player;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_gate_blocks_compound_bypass_and_allows_negations() {
+        assert!(is_sensitive_action("确认支付").is_some());
+        assert!(is_sensitive_action("关闭弹窗并确认支付").is_some());
+        assert!(is_sensitive_action("点击确认按钮然后转账").is_some());
+        assert!(is_sensitive_action("永久删除这个文件").is_some());
+        assert!(is_sensitive_action("注销账户").is_some());
+        assert!(is_sensitive_action("卸载应用").is_some());
+        assert!(is_sensitive_action("发送邮件给所有人").is_some());
+
+        assert!(is_sensitive_action("不要支付").is_none());
+        assert!(is_sensitive_action("取消转账").is_none());
+        assert!(is_sensitive_action("关闭支付弹窗").is_none());
+        assert!(is_sensitive_action("点击确认按钮").is_none());
+        assert!(is_sensitive_action("打开微信").is_none());
+    }
+
+    #[test]
+    fn resampler_handles_matching_and_different_rates() {
+        let s = vec![0.0f32, 0.5, 1.0, 0.5];
+        assert_eq!(resample_linear(&s, 24_000, 24_000), s);
+        let up = resample_linear(&vec![0.5f32; 160], 16_000, 24_000);
+        assert_eq!(up.len(), 240);
+        assert!(up.iter().all(|v| (*v - 0.5).abs() < 1e-4));
+    }
+
+    #[test]
+    fn inflight_guard_enforces_single_flight() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let g1 = InFlightGuard::try_acquire(&flag);
+        assert!(g1.is_some());
+        assert!(InFlightGuard::try_acquire(&flag).is_none());
+        drop(g1);
+        assert!(InFlightGuard::try_acquire(&flag).is_some());
+    }
 }

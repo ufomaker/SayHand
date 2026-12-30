@@ -11,11 +11,13 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -127,7 +129,22 @@ impl Store {
         let dir = self.0.parent().context("没有文件夹")?;
         std::fs::create_dir_all(dir)?;
         let part = self.0.with_extension("part");
-        std::fs::write(&part, wincrypt::seal(&serde_json::to_vec(s)?)?)?;
+        let sealed = wincrypt::seal(&serde_json::to_vec(s)?)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        {
+            use std::io::Write;
+            let mut f = opts.open(&part).with_context(|| format!("无法写入 {}", part.display()))?;
+            f.write_all(&sealed).with_context(|| format!("无法写入 {}", part.display()))?;
+            let _ = f.sync_all();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&part, &self.0).with_context(|| format!("无法写入 {}", self.0.display()))
     }
 
@@ -157,7 +174,7 @@ impl Store {
         let path = self.0.with_extension("lock");
         #[cfg(windows)]
         {
-            for _ in 0..400 {
+            for _ in 0..650 {
                 if let Ok(f) = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
                     return Ok(f);
                 }
@@ -165,19 +182,48 @@ impl Store {
             }
             bail!("登录信息被另一个进程占用")
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         {
-            let f = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
-            for _ in 0..400 {
-                if crate::macos::crypto_bridge::try_flock(&f, true)? {
+            let f = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path)?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            for _ in 0..650 {
+                if try_flock_posix(&f, true)? {
                     return Ok(f);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             bail!("登录信息被另一个进程占用")
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, unix)))]
         Ok(OpenOptions::new().write(true).create(true).truncate(false).open(&path)?)
+    }
+}
+
+#[cfg(unix)]
+fn try_flock_posix(file: &File, exclusive: bool) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let op = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor for the duration of this call.
+        let rc = unsafe { flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(err.into()),
+        }
     }
 }
 
@@ -413,8 +459,15 @@ impl Plan {
     }
 
     pub fn redact(&self, s: &str) -> String {
-        let s = s.replace(&*format!("Bearer {}", self.saved.lock().unwrap().access), "[token]");
-        regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap().replace_all(&s, "[token]").into_owned()
+        static JWT_RE: OnceLock<regex::Regex> = OnceLock::new();
+        let access = self.saved.lock().unwrap().access.clone();
+        let s = if !access.is_empty() {
+            let bearer = format!("Bearer {access}");
+            s.replace(&bearer, "[token]").replace(&access, "[token]")
+        } else {
+            s.to_string()
+        };
+        JWT_RE.get_or_init(|| regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap()).replace_all(&s, "[token]").into_owned()
     }
 }
 

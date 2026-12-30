@@ -128,15 +128,23 @@ pub(crate) fn http_client() -> Result<Client, String> {
 }
 
 fn start_unix_for_since(since: &str, now_utc: chrono::DateTime<Utc>) -> i64 {
+    let local_midnight_ts = |date: NaiveDate| -> i64 {
+        let dt = date.and_hms_opt(0, 0, 0).unwrap();
+        chrono::Local
+            .from_local_datetime(&dt)
+            .earliest()
+            .or_else(|| chrono::Local.from_local_datetime(&dt).latest())
+            .map(|d| d.timestamp())
+            .unwrap_or_else(|| Utc.from_utc_datetime(&dt).timestamp())
+    };
     let trimmed = since.trim();
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        && let Some(dt) = date.and_hms_opt(0, 0, 0)
-    {
-        return Utc.from_utc_datetime(&dt).timestamp();
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return local_midnight_ts(date);
     }
-    let first = NaiveDate::from_ymd_opt(now_utc.year(), now_utc.month(), 1)
-        .unwrap_or_else(|| now_utc.date_naive());
-    Utc.from_utc_datetime(&first.and_hms_opt(0, 0, 0).unwrap()).timestamp()
+    let now_local = now_utc.with_timezone(&chrono::Local);
+    let first = NaiveDate::from_ymd_opt(now_local.year(), now_local.month(), 1)
+        .unwrap_or_else(|| now_local.date_naive());
+    local_midnight_ts(first)
 }
 
 fn parse_amount_value(v: &Value) -> f64 {
@@ -227,9 +235,12 @@ pub async fn fetch_openai_costs(
             page = Some(next.to_string());
             continue;
         }
-        break;
+        return Ok(total);
     }
-    Ok(total)
+    Err(FetchErr::Transient(t(
+        format!("OpenAI Costs 分页超过上限（{MAX_COST_PAGES} 页），为避免低估已用金额请将起始日期设为更近的日期"),
+        format!("OpenAI Costs pagination exceeded {MAX_COST_PAGES} pages; set a more recent start date to avoid undercounting"),
+    )))
 }
 
 pub fn parse_deepseek_balance(v: &Value) -> Option<DeepSeekBalance> {

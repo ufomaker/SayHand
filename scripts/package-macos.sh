@@ -55,6 +55,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES"
 cp "$ROOT/target/$PROFILE/sayhand" "$MACOS_DIR/sayhand"
 chmod 755 "$MACOS_DIR/sayhand"
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS/Info.plist"
 iconutil -c icns "$ICONSET" -o "$RESOURCES/AppIcon.icns"
 
 echo "[4/6] Signing SayHand.app (identity: ${SIGN_IDENTITY:--})..."

@@ -471,8 +471,11 @@ impl OmniFrameEncoder {
 
 const UNIT_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_RECONNECTS: u32 = 5;
+const MAX_ACCUM_SAMPLES: usize = UNIT_SAMPLES * 2;
+const BARGE_IN_MIN_MS: u32 = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuplexMode {
@@ -1101,9 +1104,24 @@ impl AudioUnitAccumulator {
         }
     }
 
+    fn cap_ready(&mut self) {
+        if self.ready.len() > MAX_ACCUM_SAMPLES {
+            let overflow = self.ready.len() - MAX_ACCUM_SAMPLES;
+            self.ready.drain(..overflow);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.ready.clear();
+        self.hist.clear();
+        self.hist.resize(RESAMPLE_HALF, 0.0);
+        self.pos = RESAMPLE_HALF as f64;
+    }
+
     pub fn push_i16(&mut self, samples: &[i16]) {
         if self.in_rate == INPUT_RATE {
             self.ready.extend(samples.iter().map(|&s| s as f32 / 32768.0));
+            self.cap_ready();
             return;
         }
         self.hist.extend(samples.iter().map(|&s| s as f32 / 32768.0));
@@ -1124,6 +1142,7 @@ impl AudioUnitAccumulator {
         let drop_n = (self.pos as usize + 1).saturating_sub(RESAMPLE_HALF).min(self.hist.len());
         self.hist.drain(..drop_n);
         self.pos -= drop_n as f64;
+        self.cap_ready();
     }
 
     pub fn push_f32(&mut self, samples: &[f32]) {
@@ -1191,46 +1210,63 @@ impl ToolCallTracker {
         true
     }
 
-    /// Marks that we are about to send `input.tool_result`; returns false if already sent.
+    /// Marks that we are about to send `input.tool_result`; returns false if unseen or already sent.
     pub fn mark_replied(&mut self, tool_call_id: &str) -> bool {
         let id = tool_call_id.trim();
-        if id.is_empty() {
+        if id.is_empty() || !self.seen.contains(id) {
             return false;
         }
         self.replied.insert(id.to_string())
     }
 }
 
-/// Lightweight energy-based barge-in detector: when user speech persists for >= `min_frames`
+/// Lightweight energy-based barge-in detector: when user speech persists for >= `min_samples`
 /// while assistant audio is playing, trigger local playback flush so the user can interrupt cleanly.
 pub struct BargeInDetector {
     threshold: f32,
-    min_frames: u32,
-    loud_streak: u32,
+    min_samples: usize,
+    loud_samples: usize,
     cooldown_until: Option<Instant>,
+    pub interrupted_until_turn_end: bool,
 }
 
 impl Default for BargeInDetector {
     fn default() -> Self {
-        Self {
-            threshold: 0.09,
-            min_frames: 4, // ~160 ms of 40 ms chunks
-            loud_streak: 0,
-            cooldown_until: None,
-        }
+        Self::new(INPUT_RATE)
     }
 }
 
 impl BargeInDetector {
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1) as usize;
+        Self {
+            threshold: 0.09,
+            min_samples: (rate * BARGE_IN_MIN_MS as usize) / 1000, // 160 ms (2560 @ 16 kHz)
+            loud_samples: 0,
+            cooldown_until: None,
+            interrupted_until_turn_end: false,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let rate = sample_rate.max(1) as usize;
+        self.min_samples = ((rate * BARGE_IN_MIN_MS as usize) / 1000).max(1);
+    }
+
     pub fn reset(&mut self) {
-        self.loud_streak = 0;
+        self.loud_samples = 0;
         self.cooldown_until = None;
+        self.interrupted_until_turn_end = false;
+    }
+
+    pub fn clear_interrupted(&mut self) {
+        self.interrupted_until_turn_end = false;
     }
 
     /// Returns true once when sustained user speech is detected while assistant is speaking.
     pub fn observe(&mut self, samples: &[i16], assistant_speaking: bool, now: Instant) -> bool {
         if !assistant_speaking {
-            self.loud_streak = 0;
+            self.loud_samples = 0;
             return false;
         }
         if self.cooldown_until.is_some_and(|t| now < t) {
@@ -1249,14 +1285,15 @@ impl BargeInDetector {
             / samples.len() as f32)
             .sqrt();
         if rms >= self.threshold {
-            self.loud_streak += 1;
-            if self.loud_streak >= self.min_frames {
-                self.loud_streak = 0;
+            self.loud_samples = self.loud_samples.saturating_add(samples.len());
+            if self.loud_samples >= self.min_samples {
+                self.loud_samples = 0;
                 self.cooldown_until = Some(now + Duration::from_millis(800));
+                self.interrupted_until_turn_end = true;
                 return true;
             }
         } else {
-            self.loud_streak = 0;
+            self.loud_samples = 0;
         }
         false
     }
@@ -1564,14 +1601,9 @@ pub fn parse_server_event(
             } else {
                 format!("MiniCPM 错误 ({code}): {msg}")
             };
-            // Non-retryable protocol/auth errors map straight to fatal; transient codes stay retryable.
-            let close_reason = match code {
-                "input_mode_error" | "tool_result_error" | "invalid_api_key" | "unauthorized"
-                | "forbidden" | "insufficient_balance" | "quota_exceeded" => "input_mode_error",
-                other => other,
-            };
+            // Preserve the original server error code; `classify_close_reason` marks non-retryable codes.
             out.push(DuplexEvent::Closed {
-                reason: close_reason.to_string(),
+                reason: code.to_string(),
                 error: Some(formatted),
             });
         }
@@ -1621,6 +1653,11 @@ pub fn classify_close_reason(reason: &str) -> (String, bool) {
         "timeout" => ("达到最长会话时长 (timeout)，准备重连".into(), true),
         "input_mode_error" => ("输入格式与 mode 不匹配 (input_mode_error)".into(), false),
         "tool_result_error" => ("工具结果编号未知或重复回传 (tool_result_error)".into(), false),
+        "invalid_api_key" => ("MiniCPM API Key 无效 (invalid_api_key)".into(), false),
+        "unauthorized" => ("MiniCPM 鉴权失败 (unauthorized)".into(), false),
+        "forbidden" => ("MiniCPM 无权限访问该模型 (forbidden)".into(), false),
+        "insufficient_balance" => ("MiniCPM 余额不足 (insufficient_balance)".into(), false),
+        "quota_exceeded" => ("MiniCPM 额度已耗尽 (quota_exceeded)".into(), false),
         "model_protocol_error" => ("模型输出协议异常 (model_protocol_error)".into(), true),
         "backend_error" => ("服务端故障 (backend_error)".into(), true),
         "worker_removed" => ("会话实例已下线 (worker_removed)，准备重连".into(), true),
@@ -1698,6 +1735,17 @@ pub struct MiniCpmRunner {
     pub key: Key,
 }
 
+async fn ws_send_timeout(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    msg: Message,
+) -> Result<(), String> {
+    match tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("WebSocket 发送超时（{}s）", WS_SEND_TIMEOUT.as_secs())),
+    }
+}
+
 impl MiniCpmRunner {
     /// Runs the full-duplex WebSocket loop with automatic reconnect until `stop` fires or a
     /// non-retryable error (401/402/403/input_mode_error/tool_result_error) occurs.
@@ -1711,7 +1759,7 @@ impl MiniCpmRunner {
     ) {
         let mut attempt: u32 = 0;
         let mut acc = AudioUnitAccumulator::new(in_rate);
-        let mut barge_in = BargeInDetector::default();
+        let mut barge_in = BargeInDetector::new(in_rate);
         let mut last_jpeg: Option<String> = None;
 
         loop {
@@ -1846,7 +1894,7 @@ impl MiniCpmRunner {
         };
 
         let init_msg = build_session_init(&self.cfg);
-        if let Err(e) = ws.send(Message::text(init_msg.to_string())).await {
+        if let Err(e) = ws_send_timeout(&mut ws, Message::text(init_msg.to_string())).await {
             return SessionOutcome::Retryable {
                 reason: "init_send_failed".into(),
                 message: self.key.redact(&format!("发送 session.init 失败: {e}")),
@@ -1857,6 +1905,8 @@ impl MiniCpmRunner {
 
         let mut tracker = ToolCallTracker::default();
         let mut created = false;
+        let mut audio_open = true;
+        let mut cmd_open = true;
         let mut unit_index: u64 = 0;
         let mut last_send_at: Option<Instant> = None;
         let mut assistant_speaking = false;
@@ -1872,8 +1922,8 @@ impl MiniCpmRunner {
         loop {
             tokio::select! {
                 _ = &mut *stop_rx => {
-                    let _ = ws.send(Message::text(build_session_close().to_string())).await;
-                    let _ = ws.close(None).await;
+                    let _ = ws_send_timeout(&mut ws, Message::text(build_session_close().to_string())).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
                     return SessionOutcome::ClientStopped;
                 }
                 _ = &mut init_deadline, if !created => {
@@ -1884,19 +1934,27 @@ impl MiniCpmRunner {
                         had_created: false,
                     };
                 }
-                Some(chunk) = audio_rx.recv() => {
+                maybe_chunk = audio_rx.recv(), if audio_open => {
+                    let Some(chunk) = maybe_chunk else {
+                        audio_open = false;
+                        continue;
+                    };
                     if self.cfg.local_barge_in && created && barge_in.observe(&chunk, assistant_speaking, Instant::now()) {
                         assistant_speaking = false;
                         on_event(DuplexEvent::Interrupt);
                     }
                     acc.push_i16(&chunk);
                 }
-                Some(cmd) = cmd_rx.recv() => {
+                maybe_cmd = cmd_rx.recv(), if cmd_open => {
+                    let Some(cmd) = maybe_cmd else {
+                        cmd_open = false;
+                        continue;
+                    };
                     match cmd {
                         DuplexCmd::ToolResult { tool_call_id, content } => {
                             if created && tracker.mark_replied(&tool_call_id) {
                                 let msg = build_tool_result(&tool_call_id, &content);
-                                if let Err(e) = ws.send(Message::text(msg.to_string())).await {
+                                if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
                                     return SessionOutcome::Retryable {
                                         reason: "send_tool_result_failed".into(),
                                         message: self.key.redact(&format!("回传工具结果失败: {e}")),
@@ -1909,7 +1967,7 @@ impl MiniCpmRunner {
                         DuplexCmd::StandaloneEvent { event_id, content } => {
                             if created {
                                 let msg = build_standalone_event(event_id.as_deref(), &content);
-                                if let Err(e) = ws.send(Message::text(msg.to_string())).await {
+                                if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
                                     return SessionOutcome::Retryable {
                                         reason: "send_event_failed".into(),
                                         message: self.key.redact(&format!("发送外部事件失败: {e}")),
@@ -1955,7 +2013,7 @@ impl MiniCpmRunner {
                     let input_id = format!("unit_{unit_index:06}");
                     match build_input_append(&self.cfg, &input_id, &pcm, jpeg) {
                         Ok(msg) => {
-                            if let Err(e) = ws.send(Message::text(msg.to_string())).await {
+                            if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
                                 return SessionOutcome::Retryable {
                                     reason: "send_unit_failed".into(),
                                     message: self.key.redact(&format!("发送音频单元失败: {e}")),
@@ -1982,7 +2040,7 @@ impl MiniCpmRunner {
                     let raw = match incoming {
                         Some(Ok(Message::Text(txt))) => txt.to_string(),
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws.send(Message::Pong(p)).await;
+                            let _ = ws_send_timeout(&mut ws, Message::Pong(p)).await;
                             continue;
                         }
                         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => continue,
@@ -2028,12 +2086,33 @@ impl MiniCpmRunner {
                         }
                     };
 
+                    let mut deferred_events: Vec<(Option<String>, String)> = Vec::new();
                     for mut ev in parse_server_event(&parsed, self.cfg.fc_duplex, &mut tracker) {
+                        let mut suppress = false;
                         match &mut ev {
                             DuplexEvent::SessionCreated { connect_ms, .. } => {
                                 created = true;
                                 *connect_ms = t_connect.elapsed().as_millis() as u64;
                                 unit_tick.reset();
+                                // Drop stale handshake/reconnect PCM and cross-reconnect ToolResults.
+                                acc.clear();
+                                barge_in.reset();
+                                while audio_rx.try_recv().is_ok() {}
+                                while let Ok(stale_cmd) = cmd_rx.try_recv() {
+                                    match stale_cmd {
+                                        DuplexCmd::ToolResult { .. } => {}
+                                        DuplexCmd::VideoFrame(frame) => {
+                                            let clean = frame.trim();
+                                            if !clean.is_empty() && !clean.starts_with("data:") {
+                                                *last_jpeg = Some(clean.to_string());
+                                                warned_no_frame = false;
+                                            }
+                                        }
+                                        DuplexCmd::StandaloneEvent { event_id, content } => {
+                                            deferred_events.push((event_id, content));
+                                        }
+                                    }
+                                }
                             }
                             DuplexEvent::UnitCommitted { rtt_ms, .. } => {
                                 *rtt_ms = last_send_at.map(|t| t.elapsed().as_millis() as u64);
@@ -2043,7 +2122,9 @@ impl MiniCpmRunner {
                                 first_audio_ms,
                                 ..
                             } => {
-                                if audio_pcm_f32.is_some() {
+                                if barge_in.interrupted_until_turn_end {
+                                    suppress = true;
+                                } else if audio_pcm_f32.is_some() {
                                     assistant_speaking = true;
                                     if !first_audio_sent {
                                         first_audio_sent = true;
@@ -2052,6 +2133,7 @@ impl MiniCpmRunner {
                                 }
                             }
                             DuplexEvent::SpokenEnd { turn_done, .. } => {
+                                barge_in.clear_interrupted();
                                 if *turn_done {
                                     assistant_speaking = false;
                                 }
@@ -2077,7 +2159,20 @@ impl MiniCpmRunner {
                             }
                             _ => {}
                         }
-                        on_event(ev);
+                        if !suppress {
+                            on_event(ev);
+                        }
+                    }
+                    for (event_id, content) in deferred_events {
+                        let msg = build_standalone_event(event_id.as_deref(), &content);
+                        if let Err(e) = ws_send_timeout(&mut ws, Message::text(msg.to_string())).await {
+                            return SessionOutcome::Retryable {
+                                reason: "send_event_failed".into(),
+                                message: self.key.redact(&format!("发送外部事件失败: {e}")),
+                                delay_override: None,
+                                had_created: created,
+                            };
+                        }
                     }
                 }
             }
@@ -2280,17 +2375,87 @@ mod tests {
     }
 
     #[test]
+    fn tool_tracker_rejects_unseen_and_cross_reconnect_ids() {
+        let mut tracker = ToolCallTracker::default();
+        assert!(!tracker.mark_replied("never_seen"));
+        assert!(!tracker.mark_replied(""));
+
+        assert!(tracker.should_handle("tc_old", false));
+        tracker.reset(); // simulate session.created reconnect
+        assert!(!tracker.mark_replied("tc_old"), "stale cross-reconnect ID must be rejected");
+
+        assert!(tracker.should_handle("tc_new", false));
+        assert!(tracker.mark_replied("tc_new"));
+        assert!(!tracker.mark_replied("tc_new"), "duplicate reply must be rejected");
+    }
+
+    #[test]
+    fn accumulator_bounds_backlog_and_clears_cleanly() {
+        let mut acc = AudioUnitAccumulator::new(INPUT_RATE);
+        acc.push_i16(&vec![1000i16; UNIT_SAMPLES * 4]);
+        assert!(acc.buffered_samples() <= UNIT_SAMPLES * 2);
+        assert_eq!(acc.buffered_samples(), UNIT_SAMPLES * 2);
+        // Verify oldest samples were dropped (tail preserved)
+        let mut acc_seq = AudioUnitAccumulator::new(INPUT_RATE);
+        let ramp: Vec<i16> = (0..UNIT_SAMPLES * 3).map(|i| (i / UNIT_SAMPLES) as i16 * 100).collect();
+        acc_seq.push_i16(&ramp);
+        assert_eq!(acc_seq.buffered_samples(), UNIT_SAMPLES * 2);
+        let u1 = acc_seq.pop_unit().unwrap();
+        assert!(u1[0] > 0.0, "oldest block should have been dropped");
+        acc_seq.clear();
+        assert_eq!(acc_seq.buffered_samples(), 0);
+    }
+
+    #[test]
+    fn non_retryable_errors_preserve_original_code() {
+        let mut tracker = ToolCallTracker::default();
+        for code in [
+            "invalid_api_key",
+            "unauthorized",
+            "forbidden",
+            "insufficient_balance",
+            "quota_exceeded",
+            "tool_result_error",
+            "input_mode_error",
+        ] {
+            let evs = parse_server_event(
+                &json!({"type": "error", "error": {"code": code, "message": "boom"}}),
+                true,
+                &mut tracker,
+            );
+            assert_eq!(evs.len(), 1);
+            match &evs[0] {
+                DuplexEvent::Closed { reason, error } => {
+                    assert_eq!(reason, code, "must preserve original code");
+                    assert!(error.as_deref().unwrap_or("").contains(code));
+                    assert!(!classify_close_reason(reason).1, "{code} must be non-retryable");
+                }
+                other => panic!("unexpected event for {code}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn barge_in_triggers_only_during_assistant_speech() {
-        let mut det = BargeInDetector::default();
-        let loud = vec![10_000i16; 960];
+        let mut det = BargeInDetector::new(INPUT_RATE);
+        let loud = vec![10_000i16; 640]; // 40ms @ 16kHz -> 4 chunks = 2560 samples = 160ms
         let now = Instant::now();
         assert!(!det.observe(&loud, false, now));
         assert!(!det.observe(&loud, true, now));
         assert!(!det.observe(&loud, true, now));
         assert!(!det.observe(&loud, true, now));
         assert!(det.observe(&loud, true, now));
+        assert!(det.interrupted_until_turn_end);
         // Cooldown prevents spamming interrupts
         assert!(!det.observe(&loud, true, now + Duration::from_millis(100)));
+        det.clear_interrupted();
+        assert!(!det.interrupted_until_turn_end);
+
+        // Scales with sample rate (e.g. 24kHz -> 3840 samples = 160ms)
+        let mut det24 = BargeInDetector::new(24_000);
+        let chunk24 = vec![10_000i16; 1920]; // 80ms @ 24kHz
+        assert!(!det24.observe(&chunk24, true, now));
+        assert!(det24.observe(&chunk24, true, now));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

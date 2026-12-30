@@ -5,6 +5,51 @@
 use crate::macos::crypto_bridge;
 use anyhow::{Result, bail};
 use std::ffi::CString;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const KEYCHAIN_BACKOFF: Duration = Duration::from_secs(15);
+static LAST_KEYCHAIN_ERR: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+
+/// Clears the negative-cache backoff so the next Keychain operation retries immediately.
+#[allow(dead_code)]
+pub fn reset_keychain_backoff() {
+    *LAST_KEYCHAIN_ERR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn format_keychain_error(op: &str, st: i32) -> String {
+    match st {
+        -25308 => format!(
+            "{op}失败（OSStatus -25308 errSecInteractionNotAllowed）：钥匙串当前已锁定或无交互权限，请先解锁登录钥匙串后重试 / Login Keychain is locked or non-interactive"
+        ),
+        -128 => format!(
+            "{op}失败（OSStatus -128 errSecUserCanceled）：用户取消了钥匙串授权，请在弹窗中点击「始终允许」后重试 / Keychain authorization canceled by user"
+        ),
+        -25293 => format!(
+            "{op}失败（OSStatus -25293 errSecAuthFailed）：钥匙串认证失败，请检查登录钥匙串权限或密码 / Keychain authentication failed"
+        ),
+        other => format!("{op}失败（OSStatus {other}）"),
+    }
+}
+
+fn check_backoff(op: &str) -> Result<()> {
+    let guard = LAST_KEYCHAIN_ERR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((st, at)) = *guard
+        && at.elapsed() < KEYCHAIN_BACKOFF
+    {
+        bail!("{}", format_keychain_error(op, st));
+    }
+    Ok(())
+}
+
+fn note_keychain_result(st: i32) {
+    let mut guard = LAST_KEYCHAIN_ERR.lock().unwrap_or_else(|e| e.into_inner());
+    if st == 0 {
+        *guard = None;
+    } else if matches!(st, -25308 | -128 | -25293) {
+        *guard = Some((st, Instant::now()));
+    }
+}
 
 fn keychain_service() -> (CString, bool) {
     #[cfg(test)]
@@ -57,11 +102,13 @@ pub fn rs256(modulus: &[u8], exponent: &[u8], data: &[u8], sig: &[u8]) -> bool {
 
 /// Encrypt with a 256-bit master key stored in macOS Keychain (AES-256-CBC + HMAC-SHA256).
 pub fn seal(plain: &[u8]) -> Result<Vec<u8>> {
+    check_backoff("加密")?;
     let (svc, ephemeral) = keychain_service();
     let (mut ptr, mut len) = (std::ptr::null_mut(), 0usize);
     let st = unsafe { crypto_bridge::sh_keychain_seal(svc.as_ptr(), ephemeral, plain.as_ptr(), plain.len(), &mut ptr, &mut len) };
+    note_keychain_result(st);
     if st != 0 || ptr.is_null() {
-        bail!("加密失败（OSStatus {st}）");
+        bail!("{}", format_keychain_error("加密", st));
     }
     let out = unsafe {
         let v = std::slice::from_raw_parts(ptr, len).to_vec();
@@ -73,11 +120,13 @@ pub fn seal(plain: &[u8]) -> Result<Vec<u8>> {
 
 /// Decrypt a blob produced by `seal`, verifying its HMAC-SHA256 tag in constant time.
 pub fn unseal(sealed: &[u8]) -> Result<Vec<u8>> {
+    check_backoff("解密")?;
     let (svc, ephemeral) = keychain_service();
     let (mut ptr, mut len) = (std::ptr::null_mut(), 0usize);
     let st = unsafe { crypto_bridge::sh_keychain_unseal(svc.as_ptr(), ephemeral, sealed.as_ptr(), sealed.len(), &mut ptr, &mut len) };
+    note_keychain_result(st);
     if st != 0 || ptr.is_null() {
-        bail!("解密失败（OSStatus {st}）");
+        bail!("{}", format_keychain_error("解密", st));
     }
     let out = unsafe {
         let v = std::slice::from_raw_parts(ptr, len).to_vec();

@@ -160,6 +160,10 @@ pub fn start(store: Arc<FrameStore>, fps: u32, view: Arc<View>) -> Capture {
             let stream = match ScStream::open(store.clone(), target, want, fps) {
                 Ok(st) => st,
                 Err(e) => {
+                    // Display may have vanished or changed geometry; refresh immediately before retrying.
+                    if renew() {
+                        continue 'open;
+                    }
                     if !std::mem::replace(&mut told, true) {
                         crate::say!("截屏不可用：{e}");
                     }

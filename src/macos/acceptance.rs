@@ -685,6 +685,7 @@ fn m2_live_voice_acceptance() {
             ledger,
             vision,
             store: store_d.clone(),
+            lease: Default::default(),
             pages,
             generation,
             next,

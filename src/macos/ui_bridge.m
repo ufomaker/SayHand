@@ -69,6 +69,70 @@ static void sh_copy_nsstring(NSString *s, char *buf, size_t cap) {
 }
 
 // ---------------------------------------------------------------------------
+// Screen Cache (main-thread updated, safe to read from any thread)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    NSRect frame;
+    int32_t top_inset;
+} ShCachedScreen;
+
+static os_unfair_lock g_screen_lock = OS_UNFAIR_LOCK_INIT;
+static ShCachedScreen g_cached_screens[16];
+static size_t g_cached_screen_count = 0;
+static int32_t g_cached_main_inset = 0;
+static bool g_screen_observer_installed = false;
+
+static int32_t sh_compute_screen_top_inset(NSScreen *s) {
+    if (!s) return 0;
+    CGFloat menuBar = (s.frame.origin.y + s.frame.size.height) - (s.visibleFrame.origin.y + s.visibleFrame.size.height);
+    if (menuBar < 0) menuBar = 0;
+    CGFloat safeTop = 0;
+    if (@available(macOS 12.0, *)) {
+        safeTop = s.safeAreaInsets.top;
+        if (safeTop < 0) safeTop = 0;
+    }
+    CGFloat best = MAX(menuBar, safeTop);
+    return best > 0 ? (int32_t)llround(best) : 0;
+}
+
+static void sh_refresh_screen_cache_on_main(void) {
+    if (![NSThread isMainThread]) return;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    ShCachedScreen buf[16];
+    size_t n = 0;
+    for (NSScreen *s in screens) {
+        if (n >= 16) break;
+        buf[n].frame = s.frame;
+        buf[n].top_inset = sh_compute_screen_top_inset(s);
+        n++;
+    }
+    NSScreen *main = [NSScreen mainScreen];
+    int32_t mainInset = sh_compute_screen_top_inset(main);
+
+    os_unfair_lock_lock(&g_screen_lock);
+    g_cached_screen_count = n;
+    for (size_t i = 0; i < n; i++) {
+        g_cached_screens[i] = buf[i];
+    }
+    g_cached_main_inset = mainInset;
+    os_unfair_lock_unlock(&g_screen_lock);
+}
+
+static void sh_install_screen_observer_on_main(void) {
+    if (![NSThread isMainThread] || g_screen_observer_installed) return;
+    g_screen_observer_installed = true;
+    sh_refresh_screen_cache_on_main();
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+                                                      (void)note;
+                                                      sh_refresh_screen_cache_on_main();
+                                                  }];
+}
+
+// ---------------------------------------------------------------------------
 // Application Lifecycle, Clipboard, Alerts, Screen Insets
 // ---------------------------------------------------------------------------
 
@@ -102,6 +166,7 @@ void sh_ui_ensure_app(void) {
                 app.mainMenu = mainMenu;
             }
             [app finishLaunching];
+            sh_install_screen_observer_on_main();
         });
     };
     if ([NSThread isMainThread]) {
@@ -155,21 +220,27 @@ void sh_ui_pump_once(void) {
 }
 
 int32_t sh_display_top_inset(int32_t cg_x, int32_t cg_y) {
-    @autoreleasepool {
-        NSPoint p = NSMakePoint((CGFloat)cg_x, sh_primary_height() - (CGFloat)cg_y);
-        for (NSScreen *s in [NSScreen screens]) {
-            if (NSPointInRect(p, s.frame)) {
-                CGFloat top = (s.frame.origin.y + s.frame.size.height) - (s.visibleFrame.origin.y + s.visibleFrame.size.height);
-                return top > 0 ? (int32_t)llround(top) : 0;
-            }
+    if ([NSThread isMainThread]) {
+        sh_install_screen_observer_on_main();
+        os_unfair_lock_lock(&g_screen_lock);
+        bool empty = (g_cached_screen_count == 0);
+        os_unfair_lock_unlock(&g_screen_lock);
+        if (empty) {
+            sh_refresh_screen_cache_on_main();
         }
-        NSScreen *main = [NSScreen mainScreen];
-        if (main) {
-            CGFloat top = (main.frame.origin.y + main.frame.size.height) - (main.visibleFrame.origin.y + main.visibleFrame.size.height);
-            return top > 0 ? (int32_t)llround(top) : 0;
-        }
-        return 0;
     }
+    NSPoint p = NSMakePoint((CGFloat)cg_x, sh_primary_height() - (CGFloat)cg_y);
+    os_unfair_lock_lock(&g_screen_lock);
+    for (size_t i = 0; i < g_cached_screen_count; i++) {
+        if (NSPointInRect(p, g_cached_screens[i].frame)) {
+            int32_t inset = g_cached_screens[i].top_inset;
+            os_unfair_lock_unlock(&g_screen_lock);
+            return inset;
+        }
+    }
+    int32_t fallback = g_cached_main_inset;
+    os_unfair_lock_unlock(&g_screen_lock);
+    return fallback;
 }
 
 void sh_ui_alert(const char *msg) {
@@ -177,17 +248,16 @@ void sh_ui_alert(const char *msg) {
         return;
     }
     NSString *s = [NSString stringWithUTF8String:msg] ?: @"";
-    if (![NSThread isMainThread]) {
-        fprintf(stderr, "SayHand: %s\n", msg);
-        return;
-    }
-    @autoreleasepool {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"SayHand";
-        alert.informativeText = s;
-        [alert addButtonWithTitle:@"OK"];
-        [alert runModal];
-    }
+    sh_on_main(^{
+        @autoreleasepool {
+            sh_ui_ensure_app();
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"SayHand";
+            alert.informativeText = s;
+            [alert addButtonWithTitle:@"OK"];
+            [alert runModal];
+        }
+    });
 }
 
 void sh_ui_open_url(const char *url_utf8) {
@@ -538,6 +608,7 @@ bool sh_render_draws(
 // ---------------------------------------------------------------------------
 
 typedef void (*ShWindowClickCb)(void *ctx, int32_t cg_x, int32_t cg_y, bool right_btn);
+typedef void (*ShReleaseCtxCb)(void *ctx);
 
 @interface ShLayerPanel : NSPanel
 @end
@@ -550,9 +621,36 @@ typedef void (*ShWindowClickCb)(void *ctx, int32_t cg_x, int32_t cg_y, bool righ
 @public
     ShWindowClickCb _cb;
     void *_ctx;
+    NSData *_hit_data;
+    uint32_t _hit_w;
+    uint32_t _hit_h;
 }
 @end
 @implementation ShLayerView
+- (NSView *)hitTest:(NSPoint)point {
+    if (!self.window || self.window.ignoresMouseEvents || self.hidden) {
+        return nil;
+    }
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    NSRect b = self.bounds;
+    if (!NSPointInRect(local, b)) {
+        return nil;
+    }
+    if (_hit_data && _hit_w > 0 && _hit_h > 0 && b.size.width > 0 && b.size.height > 0) {
+        int px = (int)floor((local.x - b.origin.x) / b.size.width * _hit_w);
+        int py = (int)floor((b.size.height - (local.y - b.origin.y)) / b.size.height * _hit_h);
+        if (px >= 0 && py >= 0 && (uint32_t)px < _hit_w && (uint32_t)py < _hit_h) {
+            size_t off = ((size_t)py * (size_t)_hit_w + (size_t)px) * 4 + 3;
+            if (off < _hit_data.length) {
+                const uint8_t *bytes = (const uint8_t *)_hit_data.bytes;
+                if (bytes[off] < 8) {
+                    return nil;
+                }
+            }
+        }
+    }
+    return [super hitTest:point];
+}
 - (void)handleClick:(NSEvent *)event right:(bool)rightBtn {
     if (!_cb) {
         return;
@@ -576,6 +674,7 @@ typedef void (*ShWindowClickCb)(void *ctx, int32_t cg_x, int32_t cg_y, bool righ
     bool _above_status;
     NSString *_title;
     ShWindowClickCb _cb;
+    ShReleaseCtxCb _release_cb;
     void *_ctx;
     atomic_bool _destroyed;
     // Latest-frame mailbox: prevents unbounded main-queue buildup and memory growth.
@@ -698,6 +797,10 @@ static CGColorSpaceRef sh_shared_srgb(void) {
         [CATransaction commit];
         CGImageRelease(img);
 
+        _view->_hit_data = copy;
+        _view->_hit_w = w;
+        _view->_hit_h = h;
+
         NSRect frame = sh_cg_to_cocoa_rect((CGFloat)cg_x, (CGFloat)cg_y, (CGFloat)w, (CGFloat)h);
         if (!NSEqualRects(_panel.frame, frame)) {
             [_panel setFrame:frame display:NO];
@@ -719,12 +822,13 @@ static CGColorSpaceRef sh_shared_srgb(void) {
 }
 @end
 
-void *sh_layer_window_new(const char *title, bool excluded, bool above_status, ShWindowClickCb cb, void *ctx) {
+void *sh_layer_window_new(const char *title, bool excluded, bool above_status, ShWindowClickCb cb, ShReleaseCtxCb release_cb, void *ctx) {
     ShLayerWindowHandle *h = [[ShLayerWindowHandle alloc] init];
     h->_excluded = excluded;
     h->_above_status = above_status;
     h->_title = title ? [NSString stringWithUTF8String:title] : @"SayHand";
     h->_cb = cb;
+    h->_release_cb = release_cb;
     h->_ctx = ctx;
     h->_pending_lock = OS_UNFAIR_LOCK_INIT;
     h->_pending_data = nil;
@@ -837,29 +941,38 @@ bool sh_layer_window_is_visible(void *ptr) {
 
 void sh_layer_window_destroy(void *ptr) {
     if (!ptr) return;
-    ShLayerWindowHandle *h = (ShLayerWindowHandle *)CFBridgingRelease(ptr);
+    ShLayerWindowHandle *h = (__bridge ShLayerWindowHandle *)ptr;
     atomic_store(&h->_destroyed, true);
     os_unfair_lock_lock(&h->_pending_lock);
     h->_pending_data = nil;
     h->_pending_has_frame = false;
     os_unfair_lock_unlock(&h->_pending_lock);
-    h->_cb = NULL;
-    h->_ctx = NULL;
     uint32_t wid = atomic_load(&h->_window_id);
     if (h->_excluded && wid != 0) {
         sh_register_excluded_window(wid, false);
     }
     sh_on_main(^{
+        ShReleaseCtxCb rel = h->_release_cb;
+        void *ctx = h->_ctx;
+        h->_cb = NULL;
+        h->_release_cb = NULL;
+        h->_ctx = NULL;
         if (h->_view) {
             h->_view->_cb = NULL;
             h->_view->_ctx = NULL;
+            h->_view->_hit_data = nil;
         }
         if (h->_panel) {
             [h->_panel orderOut:nil];
             [h->_panel close];
             h->_panel = nil;
         }
+        h->_view = nil;
         atomic_store(&h->_visible, false);
+        if (rel && ctx) {
+            rel(ctx);
+        }
+        (void)CFBridgingRelease(ptr);
     });
 }
 
@@ -935,6 +1048,7 @@ typedef void (*ShTypeDoneCb)(void *ctx, const char *utf8_or_null);
     atomic_bool _done;
     ShTypeRoomCb _room_cb;
     ShTypeDoneCb _done_cb;
+    ShReleaseCtxCb _release_cb;
     void *_ctx;
 }
 - (void)finishWith:(NSString *)textOrNil;
@@ -975,7 +1089,8 @@ typedef void (*ShTypeDoneCb)(void *ctx, const char *utf8_or_null);
         if (w > widest) widest = w;
     }
     bool wantLong = hasNewline || (widest > (CGFloat)_short_w * (_is_long ? 0.45 : 0.67));
-    if (wantLong != _is_long) {
+    bool changedLong = (wantLong != _is_long);
+    if (changedLong) {
         _is_long = wantLong;
         int32_t w = _is_long ? _long_w : _short_w;
         [_scroll setFrameSize:NSMakeSize(w, _scroll.frame.size.height)];
@@ -985,7 +1100,7 @@ typedef void (*ShTypeDoneCb)(void *ctx, const char *utf8_or_null);
     NSRect used = [_tv.layoutManager usedRectForTextContainer:_tv.textContainer];
     uint32_t lines = (uint32_t)MAX(1.0, ceil(used.size.height / MAX((CGFloat)_row_h, 1.0)));
     uint32_t nextRows = MIN(MAX(lines, 1u), _max_rows);
-    if (nextRows != _rows || wantLong != _is_long) {
+    if (nextRows != _rows || changedLong) {
         _rows = nextRows;
     }
     if (_room_cb) {
@@ -1028,6 +1143,7 @@ void *sh_typebox_open(
     const char *hint,
     ShTypeRoomCb room_cb,
     ShTypeDoneCb done_cb,
+    ShReleaseCtxCb release_cb,
     void *ctx,
     int32_t *out_row_h
 ) {
@@ -1045,6 +1161,7 @@ void *sh_typebox_open(
     h->_prev_pid = sh_current_top_pid();
     h->_room_cb = room_cb;
     h->_done_cb = done_cb;
+    h->_release_cb = release_cb;
     h->_ctx = ctx;
     atomic_store(&h->_done, false);
     NSString *hintStr = hint ? [NSString stringWithUTF8String:hint] : @"";
@@ -1136,12 +1253,19 @@ void sh_typebox_set_frame(void *ptr, int32_t x0, int32_t y0, int32_t x1, int32_t
 
 void sh_typebox_close(void *ptr) {
     if (!ptr) return;
-    ShTypeBoxHandle *h = (ShTypeBoxHandle *)CFBridgingRelease(ptr);
-    h->_room_cb = NULL;
-    h->_done_cb = NULL;
-    h->_ctx = NULL;
+    ShTypeBoxHandle *h = (__bridge ShTypeBoxHandle *)ptr;
     sh_on_main(^{
+        ShReleaseCtxCb rel = h->_release_cb;
+        void *ctx = h->_ctx;
+        h->_room_cb = NULL;
+        h->_done_cb = NULL;
+        h->_release_cb = NULL;
+        h->_ctx = NULL;
         [h finishWith:nil];
+        if (rel && ctx) {
+            rel(ctx);
+        }
+        (void)CFBridgingRelease(ptr);
     });
 }
 
@@ -1166,6 +1290,7 @@ typedef void (*ShMenuActionCb)(void *ctx, int32_t action_id);
     NSImage *_iconOff;
     ShMenuQueryCb _query_cb;
     ShMenuActionCb _action_cb;
+    ShReleaseCtxCb _release_cb;
     void *_ctx;
     bool _is_ball_menu;
 }
@@ -1227,11 +1352,13 @@ void *sh_tray_create(
     size_t off_len,
     ShMenuQueryCb query_cb,
     ShMenuActionCb action_cb,
+    ShReleaseCtxCb release_cb,
     void *ctx
 ) {
     ShTrayHandle *h = [[ShTrayHandle alloc] init];
     h->_query_cb = query_cb;
     h->_action_cb = action_cb;
+    h->_release_cb = release_cb;
     h->_ctx = ctx;
     h->_iconOn = sh_png_image(icon_png, icon_len, 18.0);
     h->_iconOff = sh_png_image(off_png, off_len, 18.0);
@@ -1279,15 +1406,22 @@ void sh_tray_popup_ball_menu(void *ptr) {
 
 void sh_tray_destroy(void *ptr) {
     if (!ptr) return;
-    ShTrayHandle *h = (ShTrayHandle *)CFBridgingRelease(ptr);
-    h->_query_cb = NULL;
-    h->_action_cb = NULL;
-    h->_ctx = NULL;
+    ShTrayHandle *h = (__bridge ShTrayHandle *)ptr;
     sh_on_main(^{
+        ShReleaseCtxCb rel = h->_release_cb;
+        void *ctx = h->_ctx;
+        h->_query_cb = NULL;
+        h->_action_cb = NULL;
+        h->_release_cb = NULL;
+        h->_ctx = NULL;
         if (h->_statusItem) {
             [[NSStatusBar systemStatusBar] removeStatusItem:h->_statusItem];
             h->_statusItem = nil;
         }
+        if (rel && ctx) {
+            rel(ctx);
+        }
+        (void)CFBridgingRelease(ptr);
     });
 }
 
@@ -1305,9 +1439,11 @@ typedef void (*ShWebClosedCb)(void *ctx);
     ShWebMsgCb _msg_cb;
     ShWebClosedCb _closed_cb;
     void *_ctx;
+    void *_retained_self;
     bool _initial_loaded;
     atomic_bool _closed;
 }
+- (void)teardownOnMain;
 @end
 
 @implementation ShSettingsHandle
@@ -1341,8 +1477,7 @@ typedef void (*ShWebClosedCb)(void *ctx);
     }
 }
 
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
+- (void)teardownOnMain {
     if (atomic_exchange(&_closed, true)) {
         return;
     }
@@ -1355,9 +1490,24 @@ typedef void (*ShWebClosedCb)(void *ctx);
         _window.delegate = nil;
         _window = nil;
     }
-    if (_closed_cb) {
-        _closed_cb(_ctx);
+    ShWebClosedCb cb = _closed_cb;
+    void *ctx = _ctx;
+    _msg_cb = NULL;
+    _closed_cb = NULL;
+    _ctx = NULL;
+    if (cb) {
+        cb(ctx);
     }
+    if (_retained_self) {
+        void *selfPtr = _retained_self;
+        _retained_self = NULL;
+        (void)CFBridgingRelease(selfPtr);
+    }
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self teardownOnMain];
 }
 @end
 
@@ -1376,6 +1526,8 @@ void *sh_settings_open(
     h->_ctx = ctx;
     h->_initial_loaded = false;
     atomic_store(&h->_closed, false);
+    void *retained = (void *)CFBridgingRetain(h);
+    h->_retained_self = retained;
 
     sh_on_main(^{
         @autoreleasepool {
@@ -1435,7 +1587,7 @@ void *sh_settings_open(
             [win makeKeyAndOrderFront:nil];
         }
     });
-    return (void *)CFBridgingRetain(h);
+    return retained;
 }
 
 void sh_settings_post_json(void *ptr, const char *json_utf8) {
@@ -1496,16 +1648,16 @@ bool sh_settings_ball_origin(void *ptr, float rel_x, float rel_y, float rel_side
 
 void sh_settings_close(void *ptr) {
     if (!ptr) return;
-    ShSettingsHandle *h = (ShSettingsHandle *)CFBridgingRelease(ptr);
-    h->_msg_cb = NULL;
-    h->_closed_cb = NULL;
-    h->_ctx = NULL;
+    ShSettingsHandle *h = (__bridge ShSettingsHandle *)ptr;
     sh_on_main(^{
+        if (atomic_load(&h->_closed)) {
+            return;
+        }
         if (h->_window) {
             [h->_window orderOut:nil];
             [h->_window close];
-            h->_window = nil;
+        } else {
+            [h teardownOnMain];
         }
-        atomic_store(&h->_closed, true);
     });
 }

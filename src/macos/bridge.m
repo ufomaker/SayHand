@@ -7,6 +7,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
@@ -776,6 +777,7 @@ void *sh_capture_start(
         }];
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
             [delegate deactivate];
+            [stream stopCaptureWithCompletionHandler:^(NSError *err) { (void)err; }];
             copy_cstr("timed out starting SCStream capture", err_buf, err_cap);
             return NULL;
         }
@@ -821,6 +823,7 @@ void sh_capture_stop(void *ptr) {
         [g_active_streams removeObject:handle];
         [g_excl_lock unlock];
         [handle.delegate deactivate];
+        atomic_store(&handle.delegate->_stopped, true);
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [handle.stream stopCaptureWithCompletionHandler:^(NSError *err) {
             (void)err;
@@ -1066,9 +1069,13 @@ static CGEventRef sh_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEve
                           (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
             break;
         }
-        case kCGEventScrollWheel:
+        case kCGEventScrollWheel: {
             data.kind = 7;
+            CGPoint p = CGEventGetLocation(event);
+            data.x = (int32_t)llround(p.x);
+            data.y = (int32_t)llround(p.y);
             break;
+        }
         default:
             return event;
     }
@@ -1077,6 +1084,21 @@ static CGEventRef sh_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEve
         return NULL;
     }
     return event;
+}
+
+typedef struct {
+    os_unfair_lock lock;
+    CFRunLoopRef rl;
+    bool stop_requested;
+    bool exited;
+    atomic_int refcount;
+} ShTapHandle;
+
+static void sh_tap_handle_release(ShTapHandle *h) {
+    if (!h) return;
+    if (atomic_fetch_sub(&h->refcount, 1) == 1) {
+        free(h);
+    }
 }
 
 void sh_tap_run_on_current_thread(
@@ -1132,30 +1154,68 @@ void sh_tap_run_on_current_thread(
         return;
     }
 
+    ShTapHandle *handle = (ShTapHandle *)calloc(1, sizeof(ShTapHandle));
+    if (!handle) {
+        CFRelease(source);
+        CFRelease(tap);
+        if (ready_cb) {
+            ready_cb(ready_ctx, false, 0, "out of memory allocating ShTapHandle");
+        }
+        return;
+    }
+
     CFRunLoopRef rl = CFRunLoopGetCurrent();
     CFRetain(rl);
+    handle->lock = OS_UNFAIR_LOCK_INIT;
+    handle->rl = rl;
+    handle->stop_requested = false;
+    handle->exited = false;
+    // One ref for this worker thread, one ref handed to the caller via ready_cb (released in sh_tap_stop).
+    atomic_init(&handle->refcount, 2);
+
     CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
     CGEventTapEnable(tap, true);
 
     if (ready_cb) {
-        ready_cb(ready_ctx, true, (uintptr_t)rl, NULL);
+        ready_cb(ready_ctx, true, (uintptr_t)handle, NULL);
     }
 
-    CFRunLoopRun();
+    os_unfair_lock_lock(&handle->lock);
+    bool should_run = !handle->stop_requested;
+    os_unfair_lock_unlock(&handle->lock);
+
+    if (should_run) {
+        CFRunLoopRun();
+    }
 
     CGEventTapEnable(tap, false);
     CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
     CFRelease(source);
     CFMachPortInvalidate(tap);
     CFRelease(tap);
-    CFRelease(rl);
+
+    os_unfair_lock_lock(&handle->lock);
+    handle->exited = true;
+    CFRunLoopRef held_rl = handle->rl;
+    handle->rl = NULL;
+    os_unfair_lock_unlock(&handle->lock);
+    if (held_rl) {
+        CFRelease(held_rl);
+    }
+    sh_tap_handle_release(handle);
 }
 
-void sh_tap_stop(uintptr_t run_loop_ptr) {
-    if (run_loop_ptr == 0) {
+void sh_tap_stop(uintptr_t handle_ptr) {
+    if (handle_ptr == 0) {
         return;
     }
-    CFRunLoopRef rl = (CFRunLoopRef)run_loop_ptr;
-    CFRunLoopStop(rl);
-    CFRunLoopWakeUp(rl);
+    ShTapHandle *handle = (ShTapHandle *)handle_ptr;
+    os_unfair_lock_lock(&handle->lock);
+    handle->stop_requested = true;
+    if (!handle->exited && handle->rl) {
+        CFRunLoopStop(handle->rl);
+        CFRunLoopWakeUp(handle->rl);
+    }
+    os_unfair_lock_unlock(&handle->lock);
+    sh_tap_handle_release(handle);
 }

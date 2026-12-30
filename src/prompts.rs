@@ -370,9 +370,24 @@ pub fn read_text(path: &Path) -> Result<String> {
 }
 
 pub fn write_text(path: &Path, text: &str) -> Result<()> {
-    std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
+    let dir = path.parent().expect("a file in a folder");
+    std::fs::create_dir_all(dir)?;
+    // Atomic write via unique sibling temp file + rename so readers never observe partial content.
+    let seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     // the mark at the start tells every editor how the letters are written
-    std::fs::write(path, format!("\u{feff}{}", text.replace('\n', "\r\n"))).with_context(|| format!("无法写入 {}", path.display()))
+    let res = std::fs::write(&tmp, format!("\u{feff}{}", text.replace('\n', "\r\n")))
+        .with_context(|| format!("无法写入 {}", path.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display())));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[cfg(test)]

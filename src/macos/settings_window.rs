@@ -9,7 +9,7 @@ use crate::{chatgpt, keys, level_meter, prompts};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,14 +17,12 @@ const SIZE: (f32, f32) = (440.0, 672.0);
 const BALL: ((f32, f32), f32) = ((220.0, 226.0), 264.0);
 const HTML: &str = include_str!("../../assets/settings.html");
 
-static OPEN_PTR: AtomicUsize = AtomicUsize::new(0);
+static OPEN_HANDLE: Mutex<Option<usize>> = Mutex::new(None);
 static WANTED: Mutex<&'static str> = Mutex::new("");
 
 pub fn push_quota(snap: &crate::quota::Snapshot) {
-    let p = OPEN_PTR.load(Ordering::SeqCst);
-    if p == 0 {
-        return;
-    }
+    let g = OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = *g else { return };
     let msg = json!({"say": "quota", "quota": snap});
     if let Ok(c) = CString::new(msg.to_string()) {
         unsafe { ui_bridge::sh_settings_post_json(p as *mut c_void, c.as_ptr()) };
@@ -32,7 +30,7 @@ pub fn push_quota(snap: &crate::quota::Snapshot) {
 }
 
 pub fn is_open() -> bool {
-    OPEN_PTR.load(Ordering::SeqCst) != 0
+    OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn complain(what: &str) {
@@ -163,7 +161,8 @@ impl GrabHook {
 impl Drop for GrabHook {
     fn drop(&mut self) {
         if self.run_loop != 0 {
-            unsafe { bridge::sh_tap_stop(self.run_loop) };
+            let rl = std::mem::take(&mut self.run_loop);
+            unsafe { bridge::sh_tap_stop(rl) };
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -217,7 +216,7 @@ fn connected(app: &App, mics: &[String], who: &str, first: bool) -> Value {
 
 struct WinState {
     app: Arc<App>,
-    ptr: AtomicUsize,
+    ptr: Mutex<Option<usize>>,
     mics: Mutex<Option<Vec<String>>>,
     ready: AtomicBool,
     ear: Mutex<Option<Ear>>,
@@ -230,16 +229,14 @@ impl WinState {
     fn spawn_op(self: &Arc<Self>, f: impl FnOnce(&Arc<Self>) + Send + 'static) {
         let st = self.clone();
         self.app.runtime.spawn_blocking(move || {
-            let _guard = st.op_lock.lock().unwrap();
+            let _guard = st.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             f(&st);
         });
     }
 
     fn say(&self, v: &Value) {
-        let p = self.ptr.load(Ordering::SeqCst);
-        if p == 0 {
-            return;
-        }
+        let g = self.ptr.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = *g else { return };
         if let Ok(c) = CString::new(v.to_string()) {
             unsafe { ui_bridge::sh_settings_post_json(p as *mut c_void, c.as_ptr()) };
         }
@@ -249,7 +246,7 @@ impl WinState {
         if !self.ready.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(mics) = self.mics.lock().unwrap().as_ref() {
+        if let Some(mics) = self.mics.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             self.say(&json!({"say": "state", "state": state_of(&self.app, mics)}));
         }
     }
@@ -312,13 +309,14 @@ impl WinState {
     }
 
     fn finish(&self) {
-        let p = self.ptr.load(Ordering::SeqCst);
         let (mut bx, mut by, mut bs) = (0.0f32, 0.0f32, 0.0f32);
-        let from = (p != 0
-            && unsafe {
+        let ok = {
+            let g = self.ptr.lock().unwrap_or_else(|e| e.into_inner());
+            g.is_some_and(|p| unsafe {
                 ui_bridge::sh_settings_ball_origin(p as *mut c_void, BALL.0.0, BALL.0.1, BALL.1, &mut bx, &mut by, &mut bs)
             })
-        .then_some(((bx, by), bs));
+        };
+        let from = ok.then_some(((bx, by), bs));
         self.app.guided(from);
     }
 
@@ -329,11 +327,10 @@ impl WinState {
             "ready" => {
                 self.ready.store(true, Ordering::Relaxed);
                 self.say(&json!({"say": "quota", "quota": self.app.quota.snapshot()}));
-                let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
-                let p = self.ptr.load(Ordering::SeqCst);
-                if p != 0 {
+                // AppKit coordinates are already in logical points; do NOT multiply by devicePixelRatio.
+                if let Some(p) = *self.ptr.lock().unwrap_or_else(|e| e.into_inner()) {
                     unsafe {
-                        ui_bridge::sh_settings_fit(p as *mut c_void, SIZE.0 * scale.clamp(0.85, 1.5), SIZE.1 * scale.clamp(0.85, 1.5));
+                        ui_bridge::sh_settings_fit(p as *mut c_void, SIZE.0, SIZE.1);
                         ui_bridge::sh_settings_focus(p as *mut c_void);
                     }
                 }
@@ -349,8 +346,24 @@ impl WinState {
                         }
                         Err(e) => complain(&format!("{e:#}")),
                     }
-                    if id == "mic" && st.ear.lock().unwrap().is_some() {
+                    if id == "mic" && st.ear.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                         st.hear();
+                    }
+                    st.send_state();
+                });
+            }
+            "set_minicpm_key" => {
+                let key = s("key").trim().to_string();
+                self.spawn_op(move |st| {
+                    match st.app.accounts().set_minicpm_key(&key) {
+                        Ok(()) => {
+                            st.app.changed(false);
+                            st.say(&json!({"say": "minicpm_key_saved", "ok": true}));
+                        }
+                        Err(e) => {
+                            let safe = crate::quota::redact_secrets(&format!("{e:#}"));
+                            st.say(&json!({"say": "minicpm_key_saved", "ok": false, "why": safe}));
+                        }
                     }
                     st.send_state();
                 });
@@ -540,34 +553,44 @@ extern "C" fn on_web_closed(ctx: *mut c_void) {
         return;
     }
     let st = unsafe { Arc::from_raw(ctx as *const WinState) };
-    *st.ear.lock().unwrap() = None;
-    *st.grab.lock().unwrap() = None;
-    if let Some(l) = st.login.lock().unwrap().take() {
+    // Clear global and per-window handles under lock before releasing resources or Arc<WinState>.
+    {
+        let mut g = OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = st.ptr.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == *p {
+            *g = None;
+        }
+        *p = None;
+    }
+    *st.ear.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *st.grab.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(l) = st.login.lock().unwrap_or_else(|e| e.into_inner()).take() {
         l.abort();
     }
-    OPEN_PTR.store(0, Ordering::SeqCst);
     st.app.guided(None);
     st.app.greet();
     drop(st);
 }
 
 pub fn open(app: Arc<App>, page: &'static str) {
-    *WANTED.lock().unwrap() = page;
-    let existing = OPEN_PTR.load(Ordering::SeqCst);
-    if existing != 0 {
-        unsafe { ui_bridge::sh_settings_focus(existing as *mut c_void) };
-        if !page.is_empty() {
-            let msg = json!({"say": "go", "page": page});
-            if let Ok(c) = CString::new(msg.to_string()) {
-                unsafe { ui_bridge::sh_settings_post_json(existing as *mut c_void, c.as_ptr()) };
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = page;
+    {
+        let g = OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = *g {
+            unsafe { ui_bridge::sh_settings_focus(existing as *mut c_void) };
+            if !page.is_empty() {
+                let msg = json!({"say": "go", "page": page});
+                if let Ok(c) = CString::new(msg.to_string()) {
+                    unsafe { ui_bridge::sh_settings_post_json(existing as *mut c_void, c.as_ptr()) };
+                }
             }
+            return;
         }
-        return;
     }
 
     let st = Arc::new(WinState {
         app,
-        ptr: AtomicUsize::new(0),
+        ptr: Mutex::new(None),
         mics: Mutex::new(None),
         ready: AtomicBool::new(false),
         ear: Mutex::new(None),
@@ -585,14 +608,18 @@ pub fn open(app: Arc<App>, page: &'static str) {
         complain(t("无法打开设置窗口", "The settings window can’t be opened"));
         return;
     }
-    st.ptr.store(ptr as usize, Ordering::SeqCst);
-    OPEN_PTR.store(ptr as usize, Ordering::SeqCst);
+    {
+        let mut g = OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = st.ptr.lock().unwrap_or_else(|e| e.into_inner());
+        *p = Some(ptr as usize);
+        *g = Some(ptr as usize);
+    }
     st.look_for_mics();
 }
 
 pub fn close() {
-    let p = OPEN_PTR.swap(0, Ordering::SeqCst);
-    if p != 0 {
+    let old = OPEN_HANDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = old {
         unsafe { ui_bridge::sh_settings_close(p as *mut c_void) };
     }
 }

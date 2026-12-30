@@ -192,10 +192,14 @@ impl MacInput {
     }
 
     pub fn open_app(&mut self, name: &str) -> Option<bool> {
-        let target = start_menu::resolve_app(name)
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Some(false);
+        }
+        let target = start_menu::resolve_app(trimmed)
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.trim().to_string());
-        if target.is_empty() {
+            .unwrap_or_else(|| trimmed.to_string());
+        if target.is_empty() || target.starts_with('-') {
             return Some(false);
         }
         let ok = Command::new("open").arg("-a").arg(&target).status().is_ok_and(|s| s.success());

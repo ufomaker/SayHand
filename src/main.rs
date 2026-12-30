@@ -612,7 +612,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         #[cfg(target_os = "macos")]
         macos::permissions::prompt_missing(false);
         let (gtx, app) = (tx.clone(), face.clone());
-        let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
+        let core = input_hook::Core::new(toggle, confirm, lease.clone(), ink.watch.clone(), stop).talking_with(talk);
         _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
             Some(a) => a.guard(g),
             None => drop(gtx.send(Ev::Guard(g))),
@@ -668,7 +668,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends
-    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
+    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, lease, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
     Ok(())
 }
 

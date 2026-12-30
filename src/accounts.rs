@@ -9,7 +9,10 @@ use crate::{chatgpt, keys};
 use anyhow::{Context, Result, anyhow};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use std::time::Duration;
+
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The accounts, as the page of the window calls them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,7 +94,7 @@ fn fit_to(p: &mut Provider, has: Has) {
         return;
     }
     let v = voice(p, has);
-    if v != Some(Who::Api) {
+    if !is_minicpm(&p.live) && v != Some(Who::Api) {
         p.live.clear();
     }
     if v == Some(Who::DeepSeek) {
@@ -265,7 +268,7 @@ impl Accounts {
                 "mic": mic, "mics": mics,
                 "engine": if is_minicpm_hybrid(&now.live) { "minicpm-hybrid" } else if is_minicpm_omni(&now.live) { "minicpm-omni" } else if is_minicpm(&now.live) { "minicpm-audio" } else { "default" },
                 "minicpm_key": cfg.key(MINICPM_KEY_ENV).is_ok(),
-                "gpt_ready": has.plan || has.api || has.deepseek,
+                "gpt_ready": has.plan || has.api,
             },
             "prefs": {"lines": memory::lines(&self.preferences()).collect::<Vec<_>>(), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })
@@ -292,6 +295,7 @@ impl Accounts {
     }
 
     fn write(&self, lines: Lines) -> Result<()> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.0.settings();
         let mut all = read_text(&path)?;
         for (section, key, value) in lines {
@@ -405,6 +409,15 @@ impl Accounts {
         Safe::usual().context(NO_HOME)?.cut(crate::quota::ADMIN_KEY_ENV, &cfg.env_file)
     }
 
+    /// Save the MiniCPM API key to `~/.sayhand/minicpm.env` (0600 on Unix), preserving other lines.
+    /// Rejects empty or invalid keys; never prints or logs the key value.
+    pub fn set_minicpm_key(&self, key: &str) -> Result<()> {
+        let trimmed = key.trim();
+        let _sane = Key::from(MINICPM_KEY_ENV, trimmed).map_err(|_| anyhow!("{}", t("MiniCPM API Key 无效或为空", "Invalid or empty MiniCPM API key")))?;
+        let env_path = crate::minicpm_duplex::local_env_path().context(NO_HOME)?;
+        write_env_key(&env_path, MINICPM_KEY_ENV, trimmed)
+    }
+
     #[cfg(test)]
     pub async fn balance_with_key(&self, key: &Key) -> Option<String> {
         let cfg = self.config();
@@ -418,6 +431,64 @@ impl Accounts {
 const NO_HOME: &str = "USERPROFILE?";
 #[cfg(not(windows))]
 const NO_HOME: &str = "HOME?";
+
+/// Atomically upsert `name=value` inside an env file with `0600` permissions on Unix.
+fn write_env_key(path: &std::path::Path, name: &str, value: &str) -> Result<()> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = path.parent().context("missing env parent dir")?;
+    std::fs::create_dir_all(dir)?;
+    let existing = if path.exists() { read_text(path).unwrap_or_default() } else { String::new() };
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let is_target = !trimmed.starts_with('#')
+            && trimmed
+                .strip_prefix("export ")
+                .unwrap_or(trimmed)
+                .split_once('=')
+                .is_some_and(|(k, _)| k.trim() == name);
+        if is_target {
+            if !replaced {
+                lines.push(format!("{name}={value}"));
+                replaced = true;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("{name}={value}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    };
+    let tmp = dir.join(format!(".minicpm.env.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
 const BAD_KEY: (&str, &str) = ("API Key 无效", "Invalid API key");
 const NO_LINE: (&str, &str) = ("无法连接", "Can’t connect");
 
@@ -552,6 +623,54 @@ mod tests {
         let v = json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "23.60"}]});
         assert_eq!(left(&v).as_deref(), Some("¥23.60"));
         assert_eq!(left(&json!({"error": 1})), None);
+    }
+
+    #[test]
+    fn chatgpt_plan_preserves_all_minicpm_models() {
+        for model in [MINICPM_AUDIO, MINICPM_OMNI, MINICPM_HYBRID] {
+            let mut p = Provider { auth: AuthMode::Chatgpt, live: model.into(), ..Default::default() };
+            fit_to(&mut p, Has { plan: true, api: false, deepseek: false });
+            assert_eq!(p.live, model, "ChatGPT plan must preserve {model}");
+            fit_to(&mut p, Has { plan: true, api: false, deepseek: true });
+            assert_eq!(p.live, model, "ChatGPT plan + DeepSeek must preserve {model}");
+        }
+    }
+
+    #[test]
+    fn gpt_ready_is_false_with_only_deepseek() {
+        let has_only_ds = Has { plan: false, api: false, deepseek: true };
+        assert!(!(has_only_ds.plan || has_only_ds.api));
+        let folder = std::env::temp_dir().join(format!("sayhand-gpt-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let a = Accounts(Home(folder.clone()));
+        a.0.prepare().unwrap();
+        let s = a.state(&[]);
+        // Without OpenAI key or ChatGPT login, gpt_ready must be false regardless of DeepSeek.
+        if !chatgpt::signed_in() && a.config().key("OPENAI_API_KEY").is_err() {
+            assert_eq!(s["talk"]["gpt_ready"], json!(false));
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn write_env_key_preserves_other_lines_and_sets_private_mode() {
+        let folder = std::env::temp_dir().join(format!("sayhand-envkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let p = folder.join("minicpm.env");
+        write_env_key(&p, "OTHER_VAR", "keep_me").unwrap();
+        write_env_key(&p, MINICPM_KEY_ENV, "dummy_val_1").unwrap();
+        write_env_key(&p, MINICPM_KEY_ENV, "dummy_val_2").unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert!(txt.contains("OTHER_VAR=keep_me"));
+        assert!(txt.contains("MINICPM_API_KEY=dummy_val_2"));
+        assert!(!txt.contains("dummy_val_1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -531,7 +531,10 @@ impl Config {
             let key_env = l
                 .key_env
                 .clone()
-                .filter(|k| !k.trim().is_empty())
+                .filter(|k| {
+                    let t = k.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("OPENAI_API_KEY") && !t.eq_ignore_ascii_case("DEEPSEEK_API_KEY")
+                })
                 .unwrap_or_else(|| MINICPM_KEY_ENV.to_string());
             return Some(Live {
                 model: model.to_string(),
@@ -1130,6 +1133,21 @@ mod tests {
         let l3 = c3.duplex().unwrap();
         assert_eq!(l3.url, "https://new.example/v1");
         assert_eq!(l3.key_env, "NEW_KEY");
+    }
+
+    #[test]
+    fn minicpm_duplex_ignores_openai_or_deepseek_key_env() {
+        for bad in ["OPENAI_API_KEY", "openai_api_key", "DEEPSEEK_API_KEY", "deepseek_api_key", "  "] {
+            let mut c = Config::delivered();
+            c.provider.live = MINICPM_OMNI.into();
+            c.live.key_env = Some(bad.into());
+            let live = c.duplex().expect("minicpm duplex");
+            assert_eq!(live.key_env, MINICPM_KEY_ENV, "for {bad:?}");
+        }
+        let mut c = Config::delivered();
+        c.provider.live = MINICPM_OMNI.into();
+        c.live.key_env = Some("CUSTOM_MINICPM_KEY".into());
+        assert_eq!(c.duplex().unwrap().key_env, "CUSTOM_MINICPM_KEY");
     }
 
     #[test]

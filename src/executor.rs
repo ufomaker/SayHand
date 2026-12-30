@@ -671,8 +671,8 @@ impl Executor {
         Ok(())
     }
 
-    /// Pre-tap enlarged verification (`dab3b09`). Returns `Some((refined_pt, basis))` when moved > `HAIR`,
-    /// `Err(Kind::Stale(NOT_SEEN))` when target is missing, or `Ok(None)` to press at the original point.
+    /// Our pointer is at the place that is to be pressed next. Look at it once more, enlarged, as it is at this moment. Returns where to press
+    /// and the picture that is known from; None: where it was going to, by what was known before.
     fn confirm(&mut self, gen_: u64, at: Point, basis: &Basis, before: Instant) -> Result<Option<(Point, Basis)>, Kind> {
         let Some(what) = self.look.take().filter(|_| self.closer.is_some() && !self.practice) else {
             return Ok(None);
@@ -705,15 +705,21 @@ impl Executor {
                 Some(Seen::Unclear) => return Ok(None),
                 Some(Seen::At(p)) => p,
             };
-            if (to.0 - at.0).abs().max((to.1 - at.1).abs()) <= HAIR {
-                self.pressed = Some(at);
-                return Ok(None);
+            if let Some(id) = self.marks.cover_at(to.0, to.1) {
+                return Err(Kind::Covered(id));
+            }
+            if self.body.out_of_reach_at(to.0, to.1) {
+                return Err(Kind::Failed(OUT_OF_REACH));
+            }
+            if (to.0 - at.0).abs().max((to.1 - at.1).abs()) > HAIR {
+                self.travel(gen_, to.0, to.1)?;
+            } else {
+                self.tip.at(to.0, to.1);
             }
             self.pressed = Some(to);
-            let next_basis = Basis { frame, foreground: basis.foreground, marks: basis.marks, insist: true };
-            return Ok(Some((to, next_basis)));
+            return Ok(Some((to, Basis { frame, ..basis.clone() })));
         }
-        Ok(None)
+        Err(Kind::Stale(MOUSE_BUSY))
     }
 
     /// Bring the user's pointer to the target, do something there, and put it back whatever happened.
@@ -870,7 +876,7 @@ impl Executor {
             return Ok(true);
         }
         // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
-        let near = a.point().map(|(x, y)| Rect::around(x, y, 120, 80));
+        let near = self.pressed.or(a.point()).map(|(x, y)| Rect::around(x, y, 120, 80));
         let small = self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE;
         // what was meant for the start menu or the run box must not end up in the window that is still in front
         if opens && !moved && !small && !self.practice && self.generation.load(Ordering::Relaxed) == gen_ {
@@ -891,7 +897,7 @@ impl Executor {
 
     fn press(&mut self, gen_: u64, a: &Action, basis: Option<&Basis>, started: &mut Option<Instant>) -> Result<(), Kind> {
         self.live(gen_)?;
-        self.last_press = Instant::now();
+        let before = std::mem::replace(&mut self.last_press, Instant::now());
         // keys go to the window in front, a click to the window under the pointer
         let blocked = match (a, a.point()) {
             (Action::Release, _) => false,
@@ -934,14 +940,9 @@ impl Executor {
                     self.travel(gen_, x, y)?;
                 }
             }
-            if a.presses() || a.grabs() {
-                if let Some((to, next_basis)) = self.confirm(gen_, (x, y), basis, self.last_press)? {
-                    self.travel(gen_, to.0, to.1)?;
-                    let moved = a.clone().moved_to(to);
-                    return self.borrow(gen_, to, &next_basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, &moved));
-                }
-            }
-            return self.borrow(gen_, (x, y), basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
+            let looked = if a.presses() { self.confirm(gen_, (x, y), basis, before)? } else { None };
+            let (to, basis) = looked.as_ref().map_or(((x, y), basis), |(to, b)| (*to, b));
+            return self.borrow(gen_, to, basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
         }
         self.give_back();
         if let Some(b) = basis {
@@ -952,7 +953,12 @@ impl Executor {
         match a {
             Action::Hotkey { keys } => self.hotkey(keys)?,
             Action::Type { text } => self.type_text(gen_, text)?,
-            Action::Hold { keys } => self.hold(gen_, keys)?,
+            Action::Hold { keys } => {
+                if let (Some(b), Some(at), None) = (basis.filter(|_| a.grabs()), self.tip.last(), self.grip.button) {
+                    self.confirm(gen_, at, b, before)?;
+                }
+                self.hold(gen_, keys)?
+            }
             Action::Release => {
                 if self.grip.button.is_some() {
                     self.pass(gen_, Instant::now() + DROP)?;
@@ -2052,5 +2058,175 @@ mod tests {
         let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(o.kind, Kind::Stale(NOT_SEEN));
         assert!(s.events.lock().unwrap().is_empty(), "must not click when target not found");
+    }
+
+    fn spawn_precise_rig(closer: Closer) -> (Arc<Shared>, Arc<FrameStore>, Arc<Lease>, Ink, Sender<Job>, Receiver<Outcome>, Basis) {
+        let s = Arc::new(Shared::default());
+        let store = Arc::new(FrameStore::default());
+        store.push(flat(800, 600, 200));
+        let gen_ = Arc::new(AtomicU64::new(1));
+        let lease = Arc::new(Lease::default());
+        let ink = Ink::unseen(|_| ());
+        let next = Arc::new(Next::default());
+        let h = Executor {
+            body: Box::new(FakeBody { at: HOME, s: s.clone(), held: vec![], buttons: vec![] }),
+            tip: Tip::default(),
+            marks: ink.watch.clone(),
+            lease: lease.clone(),
+            still: Duration::ZERO,
+            patience: Duration::from_millis(200),
+            store: store.clone(),
+            speed: Speed::Fast,
+            settle: Settle { first: Duration::from_millis(5), quiet: Duration::from_millis(5), max: Duration::from_millis(10) },
+            stroke: Duration::from_millis(10),
+            generation: gen_,
+            reserved: vec![],
+            aimed: None,
+            practice: false,
+            last_press: Instant::now(),
+            hurried: false,
+            rested: false,
+            drifted: false,
+            next,
+            follows: false,
+            grip: Grip::default(),
+            search: false,
+            eager: false,
+            closer: Some(closer),
+            look: None,
+            pressed: None,
+        };
+        let ((tx, jrx), (otx, rx)) = (channel(), channel());
+        let _t = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
+        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
+        (s, store, lease, ink, tx, rx, basis)
+    }
+
+    #[test]
+    fn precise_confirm_accepts_fresh_frame_within_hair_without_target_changed() {
+        let closer: Closer = Box::new(|_frame, at, _what| {
+            let (tx, rx) = channel();
+            let _ = tx.send(Seen::At((at.0 + 2, at.1 - 1)));
+            rx
+        });
+        let (s, store, _lease, _ink, tx, rx, basis) = spawn_precise_rig(closer);
+        let mut changed = flat(800, 600, 200);
+        crate::frame::tests::paint(&mut changed, Rect::around(400, 300, 60, 40), 0);
+        store.push(changed);
+        tx.send(Job::Do {
+            gen_: 1,
+            step: 9,
+            action: Action::Click { x: 400, y: 300 },
+            basis,
+            follows: false,
+            look: Some("微调按钮".into()),
+        }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o.kind, Kind::Done { changed: false });
+        assert_eq!(o.pressed, Some((402, 299)));
+        let e = std::mem::take(&mut *s.events.lock().unwrap());
+        assert_eq!(e, ["to 402,299", "Left down", "Left up", "to 30,40"]);
+    }
+
+    #[test]
+    fn precise_confirm_checks_hold_mouse_left_at_last_tip() {
+        let closer: Closer = Box::new(|_frame, at, what| {
+            let (tx, rx) = channel();
+            assert_eq!(what, "滑块");
+            let _ = tx.send(Seen::At((at.0 + 2, at.1 + 3)));
+            rx
+        });
+        let (s, _store, _lease, _ink, tx, rx, basis) = spawn_precise_rig(closer);
+        tx.send(Job::Do { gen_: 1, step: 1, action: Action::Move { x: 200, y: 200 }, basis: basis.clone(), follows: false, look: None }).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().kind, Kind::Done { changed: false });
+        s.events.lock().unwrap().clear();
+        tx.send(Job::Do { gen_: 1, step: 2, action: Action::Hold { keys: "mouse_left".into() }, basis, follows: true, look: Some("滑块".into()) }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!((o.kind, o.pressed), (Kind::Done { changed: false }, Some((202, 203))));
+        let e = std::mem::take(&mut *s.events.lock().unwrap());
+        assert!(e.contains(&"Left down".to_string()) && e.contains(&"to 202,203".to_string()), "{e:?}");
+        tx.send(Job::Do { gen_: 1, step: 3, action: Action::Release, basis: Basis { frame: Arc::new(flat(800, 600, 200)), foreground: 0, marks: 0, insist: false }, follows: false, look: None }).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn precise_confirm_returns_mouse_busy_after_two_retries() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = count.clone();
+        let closer: Closer = Box::new(move |_frame, at, _what| {
+            let _n = c2.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                nap(80);
+                let _ = tx.send(Seen::At((at.0 + 10, at.1)));
+            });
+            rx
+        });
+        let (s, _store, lease, _ink, tx, rx, basis) = spawn_precise_rig(closer);
+        let c_wait = count.clone();
+        std::thread::spawn(move || {
+            for target in [1usize, 2] {
+                while c_wait.load(Ordering::Relaxed) < target {
+                    nap(1);
+                }
+                lease.on_move((1, 1), Instant::now());
+            }
+        });
+        tx.send(Job::Do {
+            gen_: 1,
+            step: 10,
+            action: Action::Click { x: 400, y: 300 },
+            basis,
+            follows: false,
+            look: Some("保存".into()),
+        }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o.kind, Kind::Stale(MOUSE_BUSY));
+        assert!(s.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn precise_confirm_rejects_covered_and_out_of_reach_after_refinement() {
+        // Out of reach after refinement.
+        let closer: Closer = Box::new(|_frame, _at, _what| {
+            let (tx, rx) = channel();
+            let _ = tx.send(Seen::At((100, 300)));
+            rx
+        });
+        let (s, _store, _lease, _ink, tx, rx, basis) = spawn_precise_rig(closer);
+        s.admin.store(true, Ordering::Relaxed);
+        s.admin_right.store(200, Ordering::Relaxed);
+        tx.send(Job::Do {
+            gen_: 1,
+            step: 11,
+            action: Action::Click { x: 400, y: 300 },
+            basis,
+            follows: false,
+            look: Some("越界按钮".into()),
+        }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o.kind, Kind::Failed(OUT_OF_REACH));
+        assert!(s.events.lock().unwrap().is_empty());
+
+        // Covered by our own mark after refinement.
+        let closer2: Closer = Box::new(|_frame, _at, _what| {
+            let (tx, rx) = channel();
+            let _ = tx.send(Seen::At((120, 120)));
+            rx
+        });
+        let (s2, _store2, _lease2, ink2, tx2, rx2, mut basis2) = spawn_precise_rig(closer2);
+        ink2.run(text("m1", (100.0, 100.0), "挡住"));
+        basis2.marks = ink2.watch.rev();
+        tx2.send(Job::Do {
+            gen_: 1,
+            step: 12,
+            action: Action::Click { x: 400, y: 300 },
+            basis: basis2,
+            follows: false,
+            look: Some("被遮挡".into()),
+        }).unwrap();
+        let o2 = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o2.kind, Kind::Covered("m1".into()));
+        assert!(s2.events.lock().unwrap().is_empty());
     }
 }
