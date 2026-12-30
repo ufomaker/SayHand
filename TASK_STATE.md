@@ -1,6 +1,19 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.26` / `versionCode=33` 已完成并装机验证，未推送）
+## 当前状态（Android `android-port` `v1.0.27` / `versionCode=34` 已完成并装机验证，未推送）
+- **设置项大瘦身：从 `6 × 9 = 54` 种排列组合 + 4 个冗余开关精简为 `3 × 3 = 9` 种最快最强组合（`v1.0.27`, `versionCode=34`）**：
+  - **主模型（6 → 3，`ModelPresets.kt`）**：仅保留 `ChatGPT 订阅`（推荐 · 免 Key）、`官方 GPT（API）`、`GPT（小马网关）`；移除 `xiaoma_ds`、`official_ds`、`custom`；
+  - **语音链路（9 → 3，`ModelPresets.kt`）**：仅保留 `Gemini+GPT 混合（推荐）`、`纯 Gemini Live（极速）`、`纯 OpenAI 实时语音`；移除全部 3 个 `minicpm*`、`deepseek_open`、`ptt_xiaoma`、`custom_voice` 及冗余 `minicpmOmniSwitch`；
+  - **旧配置安全兼容**：`detectModelPreset` / `detectVoicePreset` 自动将历史 DeepSeek/自定义/MiniCPM 配置平滑映射到现存预设；保留 Rust `src/minicpm_duplex.rs`（Gemini Live 共用类型）、`src/android/settings.rs` 及 `KeystoreHelper.kt` 全部加密槽位，既有 Key 与 38 项 Rust 单测 100% 不受影响；
+  - **界面与开关精简（`SettingsActivity.kt`，净删 406 行）**：移除 `采样率 (16k/48k)`（锁 `16000`）、`双发竞速 (twice)`（锁 `false`）、`点前再看一眼 (precise_click)`（锁 `false`）及重复折叠的「账号与认证（ChatGPT 订阅）」卡片（`用量 ↗` 并入订阅内联区）；`悬浮字幕与屏幕标注` 默认折叠，主操作「保存并应用」上移至「音频与偏好」正下方；
+  - **验证与产物**：
+    - Release APK：`dist/SayHand-1.0.27-android-arm64-release.apk`（22M，SHA-256 `07edf92e6a068d28483b841ccc6249b6b74ec7800526b0d28c2776cb09307e58`，`versionCode=34`）；
+    - 已覆盖安装至 `cd9fbfc4`，目检修复并列卡片 `ChatGPT 订阅（推荐）` 截断问题后复拍验证：`MainActivity`（`订阅 · ChatGPT · Gemini+GPT`）、`SettingsActivity` 顶部/语音/底部全部渲染清晰、无崩溃（`AndroidRuntime:E` 为空），既有 `ChatGPT 订阅` 登录态及全部 Keystore 尾号（`····Cy8A`、`····0673`、`····n6XA`）完整保留。
+- **未推送远端**：本地提交于 `android-port`（含 `v1.0.26` 与 `v1.0.27` 两次本地提交）。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.26` / `versionCode=33` 已完成并装机验证，未推送）
 - **Skydive 静默执行改造 + 录屏 6 大问题根治（`v1.0.26`, `versionCode=33`）**：
   - **彻底静音 + 仅必要时文字回答**：
     - `VoiceForegroundService.kt`：停止向 `MiniCpmAudioPlayer` 播放任何合成语音（仍排空 Rust 缓冲），不再将原始 `live_reply_caption` 吐上屏幕；启动新会话清空旧报错与字幕；每次 `omni` 手势结束 `700ms` 后自动隐藏光标；

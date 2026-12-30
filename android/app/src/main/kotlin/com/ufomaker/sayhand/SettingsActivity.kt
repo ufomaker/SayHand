@@ -35,11 +35,13 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * SayHand Settings Page matching Mac's model & voice picker (`c137339`):
- * - Clean radio-card selection for Main Model (Xiaoma GPT / Xiaoma DeepSeek / Official GPT / Official DeepSeek / Custom)
- * - Clean radio-card selection for Voice Pipeline (GPT Live / DeepSeek Always-on / Xiaoma PTT / Custom)
+ * SayHand Settings Page pruned to the 3 fastest/strongest main models
+ * and 3 fastest/strongest voice pipelines (3 × 3 = 9 clean combinations):
+ * - Main Model: ChatGPT Subscription / Official GPT API / Xiaoma GPT Gateway
+ * - Voice Pipeline: Gemini Live + GPT Hybrid / Pure Gemini Live / Pure OpenAI GPT Live
  * - All keys encrypted via Android Keystore (AES-256-GCM) with show/hide & clear controls
- * - Collapsible advanced sections for ChatGPT OAuth Account, Quota & Budget, and Rust Self-Check Diagnostics.
+ * - Suboptimal/latency-inflating switches (48kHz, twice, precise_click, MiniCPM omni) removed & locked off
+ * - Collapsible advanced sections for Subtitle Style, Quota & Budget, and Rust Self-Check Diagnostics.
  */
 class SettingsActivity : Activity() {
 
@@ -62,7 +64,6 @@ class SettingsActivity : Activity() {
     private val modelRadioMap = mutableMapOf<String, View>()
     private val modelBadgeMap = mutableMapOf<String, TextView>()
     private val modelSubTextMap = mutableMapOf<String, TextView>()
-    private lateinit var modelCustomBox: LinearLayout
     private lateinit var modelUrlBox: LinearLayout
     private lateinit var modelSubBox: LinearLayout
     private lateinit var modelSubDetailText: TextView
@@ -71,7 +72,6 @@ class SettingsActivity : Activity() {
     private lateinit var modelSubLogoutBtn: Button
     private lateinit var modelKeyBox: LinearLayout
     private lateinit var providerUrlInput: EditText
-    private lateinit var providerModelInput: EditText
     private lateinit var providerKeyLabel: TextView
     private lateinit var providerKeyInput: EditText
     private lateinit var providerKeyHint: TextView
@@ -81,42 +81,21 @@ class SettingsActivity : Activity() {
     private val voiceRadioMap = mutableMapOf<String, View>()
     private val voiceBadgeMap = mutableMapOf<String, TextView>()
     private lateinit var voiceNoticeText: TextView
-    private lateinit var minicpmOmniSwitch: Switch
-    private lateinit var voiceCustomBox: LinearLayout
-    private lateinit var liveUrlInput: EditText
-    private lateinit var liveModelInput: EditText
-    private lateinit var transcribeUrlInput: EditText
-    private lateinit var transcribeModelInput: EditText
     private lateinit var voiceKeyLabel: TextView
     private lateinit var voiceKeyInput: EditText
     private lateinit var voiceKeyHint: TextView
 
     // Audio & proxy
-    private lateinit var rate16kBtn: Button
-    private lateinit var rate48kBtn: Button
     private lateinit var modePttBtn: Button
     private lateinit var modeOpenBtn: Button
-    private lateinit var twiceSwitch: Switch
-    private lateinit var preciseClickSwitch: Switch
     private lateinit var proxyInput: EditText
 
     // Collapsible sections
-    private lateinit var acctBody: LinearLayout
-    private lateinit var acctToggleArrow: TextView
     private lateinit var quotaBody: LinearLayout
     private lateinit var quotaToggleArrow: TextView
     private lateinit var diagBody: LinearLayout
     private lateinit var diagToggleArrow: TextView
     private lateinit var diagContent: LinearLayout
-
-    // Account views
-    private lateinit var authApiKeyBtn: Button
-    private lateinit var authChatGptBtn: Button
-    private lateinit var acctStatusPill: TextView
-    private lateinit var acctDetailText: TextView
-    private lateinit var acctCancelBtn: Button
-    private lateinit var acctCopyUrlBtn: Button
-    private lateinit var acctLogoutBtn: Button
 
     // Quota views
     private lateinit var quotaSourcePill: TextView
@@ -136,12 +115,11 @@ class SettingsActivity : Activity() {
     private data class KeySlotStatus(val has: Boolean, val mask: String, val tail: String)
 
     // Selected state
-    private var selectedModelPreset = "xiaoma_gpt"
-    private var selectedVoicePreset = "gpt_live"
+    private var selectedModelPreset = "chatgpt_plan"
+    private var selectedVoicePreset = "gemini_live_hybrid"
     private var savedXiaomaUrl = ""
-    private var selectedAuthMode = "api_key"
-    private var selectedRate = 16000
-    private var selectedMode = "ptt"
+    private var selectedAuthMode = "chatgpt"
+    private var selectedMode = "open_mic"
     private val keySlotMap = mutableMapOf<String, KeySlotStatus>()
     private var hasProviderKeyStored = false
     private var hasVoiceKeyStored = false
@@ -348,11 +326,11 @@ class SettingsActivity : Activity() {
 
         column.addView(groupLabel("模型与语音"))
 
-        // ===== Section 1: Main Model Picker (same presets as Mac c137339) =====
+        // ===== Section 1: Main Model Picker (3 fastest/strongest) =====
         val modelCard = card()
         modelCard.addView(sectionTitle("主模型"))
         modelCard.addView(TextView(this).apply {
-            text = "自由切换网关 / 官方 / 自定义模型，与 Mac 版一致"
+            text = "3 选 1：优先推荐 ChatGPT 订阅（免 Key）"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(2), 0, dp(10))
@@ -448,13 +426,15 @@ class SettingsActivity : Activity() {
         modelSubCancelBtn = pillBtn("取消", COLOR_WARN_BG, COLOR_WARN) { cancelChatGptLogin() }.apply { visibility = View.GONE }
         modelSubCopyUrlBtn = pillBtn("复制链接", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { copyLastAuthUrl() }.apply { visibility = View.GONE }
         modelSubLogoutBtn = pillBtn("退出", COLOR_FAIL_BG, COLOR_FAIL) { logoutChatGpt() }.apply { visibility = View.GONE }
+        val modelSubUsageBtn = pillBtn("用量 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(URL_CHATGPT_USAGE) }
         subAcctRow2.addView(modelSubCancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         subAcctRow2.addView(modelSubCopyUrlBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        subAcctRow2.addView(modelSubLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        subAcctRow2.addView(modelSubLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        subAcctRow2.addView(modelSubUsageBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         modelSubBox.addView(subAcctRow2)
         modelCard.addView(modelSubBox)
 
-        // Editable gateway URL (shown for Xiaoma & Custom)
+        // Editable gateway URL (shown only for Xiaoma)
         modelUrlBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         providerUrlInput = labeledInput(
             modelUrlBox,
@@ -463,19 +443,6 @@ class SettingsActivity : Activity() {
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
         modelCard.addView(modelUrlBox)
-
-        // Custom model name (shown only for Custom)
-        modelCustomBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        providerModelInput = labeledInput(
-            modelCustomBox,
-            "自定义模型名",
-            "例如 gpt-6.1-terra / deepseek-flash",
-            InputType.TYPE_CLASS_TEXT,
-        )
-        modelCard.addView(modelCustomBox)
 
         modelKeyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val (pKeyLabel, pKeyEdit, pKeyHintView) = secretInputWithClear(
@@ -499,11 +466,11 @@ class SettingsActivity : Activity() {
         column.addView(modelCard)
         column.addView(spacer(12))
 
-        // ===== Section 2: Voice Pipeline Picker (same presets as Mac c137339) =====
+        // ===== Section 2: Voice Pipeline Picker (3 fastest/strongest) =====
         val voiceCard = card()
         voiceCard.addView(sectionTitle("语音链路"))
         voiceCard.addView(TextView(this).apply {
-            text = "独立配置实时语音 / 转写通道，防误发网关 Key 到官方"
+            text = "3 选 1：推荐 Gemini Live + GPT 混合，0.5–1.2s 极速看屏"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(2), 0, dp(10))
@@ -540,51 +507,6 @@ class SettingsActivity : Activity() {
         }
         voiceCard.addView(voiceNoticeText)
 
-        minicpmOmniSwitch = switchRow(
-            voiceCard,
-            "MiniCPM omni 实时看屏（可选）",
-            "关=纯音频 0.30/分（默认）· 开=看屏直执 0.45/分（闲置15s自动降频至5s抓帧并复用缓存）",
-            false,
-        )
-        minicpmOmniSwitch.setOnCheckedChangeListener { _, checked ->
-            if (selectedVoicePreset == "minicpm" && checked) {
-                selectVoicePreset("minicpm_omni")
-            } else if ((selectedVoicePreset == "minicpm_omni" || selectedVoicePreset == "minicpm_hybrid") && !checked) {
-                selectVoicePreset("minicpm")
-            }
-        }
-        voiceCard.addView(spacer(6))
-
-        voiceCustomBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        liveUrlInput = labeledInput(
-            voiceCustomBox,
-            "实时语音地址 (live_url)",
-            ModelPresets.OPENAI_URL,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-        )
-        liveModelInput = labeledInput(
-            voiceCustomBox,
-            "实时语音模型（留空走按住转写）",
-            "gpt-live-1.2",
-            InputType.TYPE_CLASS_TEXT,
-        )
-        transcribeUrlInput = labeledInput(
-            voiceCustomBox,
-            "转写地址 (transcribe_url)",
-            ModelPresets.OPENAI_URL,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-        )
-        transcribeModelInput = labeledInput(
-            voiceCustomBox,
-            "转写模型",
-            "gpt-transcribe",
-            InputType.TYPE_CLASS_TEXT,
-        )
-        voiceCard.addView(voiceCustomBox)
-
         val (vKeyLabel, vKeyEdit, vKeyHintView) = secretInputWithClear(
             voiceCard,
             "语音 API Key（独立 Keystore，可选；留空自动复用同源预设 Key）",
@@ -611,21 +533,6 @@ class SettingsActivity : Activity() {
         val audioCard = card()
         audioCard.addView(sectionTitle("音频与偏好"))
         audioCard.addView(spacer(8))
-
-        audioCard.addView(fieldLabel("采样率"))
-        val rateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        rate16kBtn = choiceBtn("16 kHz（省流量）") {
-            selectedRate = 16000
-            updateChoiceStyles()
-        }
-        rate48kBtn = choiceBtn("48 kHz（高保真）") {
-            selectedRate = 48000
-            updateChoiceStyles()
-        }
-        rateRow.addView(rate16kBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        rateRow.addView(rate48kBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        audioCard.addView(rateRow)
-        audioCard.addView(spacer(10))
 
         audioCard.addView(fieldLabel("默认语音模式"))
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -675,21 +582,6 @@ class SettingsActivity : Activity() {
         audioCard.addView(limitRow)
         audioCard.addView(spacer(10))
 
-        twiceSwitch = switchRow(
-            audioCard,
-            "双发竞速 (twice)",
-            "同时发两次取先返回（花费约 2 倍，非订阅有效）",
-            false,
-        )
-        audioCard.addView(spacer(6))
-        preciseClickSwitch = switchRow(
-            audioCard,
-            "点前再看一眼 (precise_click)",
-            "每次点击前裁剪放大目标核对坐标（默认关，多 1 次请求）",
-            false,
-        )
-        audioCard.addView(spacer(10))
-
         proxyInput = labeledInput(
             audioCard,
             "HTTP 代理（留空直连，或填 none 强制直连）",
@@ -699,12 +591,7 @@ class SettingsActivity : Activity() {
         column.addView(audioCard)
         column.addView(spacer(16))
 
-        // ===== Section 3.5: Subtitle Overlay Style & Screen Demo (Skydive Parity) =====
-        column.addView(groupLabel("悬浮字幕与标注"))
-        column.addView(buildSubtitleStyleCard())
-        column.addView(spacer(16))
-
-        // Primary Save Action
+        // Primary Save Action (right below audio & network for fast access)
         val saveBtn = pillBtn("保存并应用", COLOR_ACCENT, SayHandTheme.ON_ACCENT) { saveSettings() }.apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -725,7 +612,7 @@ class SettingsActivity : Activity() {
         column.addView(subRow)
         column.addView(spacer(18))
 
-        column.addView(groupLabel("权限、账号与高级工具"))
+        column.addView(groupLabel("权限、样式与高级工具"))
 
         // ===== Shortcut Row: Permission Guide =====
         val permShortcut = card().apply {
@@ -751,72 +638,10 @@ class SettingsActivity : Activity() {
         column.addView(permShortcut)
         column.addView(spacer(10))
 
-        // ===== Collapsible Advanced 1: ChatGPT OAuth Account =====
-        val (acctCard, aBody, aArrow) = collapsibleCard("账号与认证（ChatGPT 订阅）", false)
-        acctBody = aBody
-        acctToggleArrow = aArrow
-        val acctTop = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        acctTop.addView(fieldLabel("认证方式").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        acctStatusPill = statusPill("未登录", COLOR_CHIP_BG, COLOR_TEXT_MUTED)
-        acctTop.addView(acctStatusPill)
-        acctBody.addView(acctTop)
-        acctBody.addView(spacer(6))
-
-        val authRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        authApiKeyBtn = choiceBtn("API Key") {
-            if (selectedModelPreset == "chatgpt_plan") {
-                selectModelPreset("official_gpt")
-            } else {
-                selectedAuthMode = "api_key"
-                updatePresetViews()
-                updateChoiceStyles()
-                updateSummaryPill()
-            }
-        }
-        authChatGptBtn = choiceBtn("ChatGPT 订阅") {
-            selectModelPreset("chatgpt_plan")
-        }
-        authRow.addView(authApiKeyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        authRow.addView(authChatGptBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        acctBody.addView(authRow)
-        acctBody.addView(spacer(8))
-
-        acctDetailText = TextView(this).apply {
-            text = "OAuth PKCE + 本地回调 + RS256 校验，令牌加密存入 Keystore。"
-            setTextColor(COLOR_TEXT_MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        acctBody.addView(acctDetailText)
-        acctBody.addView(spacer(8))
-
-        val acctBtnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        acctBtnRow1.addView(
-            pillBtn("ChatGPT 登录", COLOR_ACCENT_BG, COLOR_ACCENT) { startChatGptLogin(false) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(8) },
-        )
-        acctBtnRow1.addView(
-            pillBtn("换号登录", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { startChatGptLogin(true) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        acctBody.addView(acctBtnRow1)
-        acctBody.addView(spacer(6))
-
-        val acctBtnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        acctCancelBtn = pillBtn("取消", COLOR_WARN_BG, COLOR_WARN) { cancelChatGptLogin() }.apply { visibility = View.GONE }
-        acctCopyUrlBtn = pillBtn("复制链接", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { copyLastAuthUrl() }.apply { visibility = View.GONE }
-        acctLogoutBtn = pillBtn("退出", COLOR_FAIL_BG, COLOR_FAIL) { logoutChatGpt() }.apply { visibility = View.GONE }
-        val usageBtn = pillBtn("用量 ↗", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) { openExternalUrl(URL_CHATGPT_USAGE) }
-        acctBtnRow2.addView(acctCancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(acctCopyUrlBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(acctLogoutBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        acctBtnRow2.addView(usageBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        acctBody.addView(acctBtnRow2)
-        column.addView(acctCard)
+        // ===== Collapsible Advanced 1: Subtitle Overlay Style & Screen Demo (Skydive Parity) =====
+        val (subtitleCard, subtitleBody, _) = collapsibleCard("悬浮字幕与屏幕标注", false)
+        subtitleBody.addView(buildSubtitleStyleCardContent())
+        column.addView(subtitleCard)
         column.addView(spacer(10))
 
         // ===== Collapsible Advanced 2: Quota & Budget =====
@@ -977,37 +802,23 @@ class SettingsActivity : Activity() {
         val pUrl = obj.optString("provider_url", "")
         val pModel = obj.optString("provider_model", "gpt-6.1-terra")
         val lUrl = obj.optString("live_url", ModelPresets.OPENAI_URL)
-        val lModel = obj.optString("live_model", "gpt-live-1.2")
+        val lModel = obj.optString("live_model", ModelPresets.GEMINI_LIVE_HYBRID_MODEL)
         val tUrl = obj.optString("transcribe_url", ModelPresets.OPENAI_URL)
         val tModel = obj.optString("transcribe_model", "gpt-transcribe")
 
         val rememberedXiaoma = obj.optString("xiaoma_url", "")
         if (rememberedXiaoma.isNotBlank()) {
             savedXiaomaUrl = rememberedXiaoma
-        } else if (pUrl.isNotBlank() && !ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(pUrl, ModelPresets.DEEPSEEK_URL)) {
+        } else if (pUrl.isNotBlank() && !ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) && !pUrl.contains("deepseek.com", ignoreCase = true)) {
             savedXiaomaUrl = pUrl
         }
-        providerUrlInput.setText(pUrl)
-        providerModelInput.setText(pModel)
-        liveUrlInput.setText(lUrl)
-        liveModelInput.setText(lModel)
-        transcribeUrlInput.setText(tUrl)
-        transcribeModelInput.setText(tModel)
+        providerUrlInput.setText(if (ModelPresets.sameUrl(pUrl, ModelPresets.OPENAI_URL) || pUrl.contains("deepseek.com", ignoreCase = true)) savedXiaomaUrl else pUrl)
 
         selectedAuthMode = if (obj.optString("auth_mode", "api_key") == "chatgpt") "chatgpt" else "api_key"
         selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel, selectedAuthMode)
         selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
-        twiceSwitch.isChecked = obj.optBoolean("twice", false)
-        preciseClickSwitch.isChecked = obj.optBoolean("precise_click", false)
-        if (::minicpmOmniSwitch.isInitialized) {
-            minicpmOmniSwitch.isChecked =
-                obj.optBoolean("minicpm_omni_enabled", false) ||
-                selectedVoicePreset == "minicpm_omni" ||
-                selectedVoicePreset == "minicpm_hybrid"
-        }
         proxyInput.setText(obj.optString("proxy", ""))
-        selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
-        selectedMode = if (obj.optString("voice_mode", "ptt") == "open_mic") "open_mic" else "ptt"
+        selectedMode = if (obj.optString("voice_mode", "open_mic") == "ptt") "ptt" else "open_mic"
 
         val dailyUsd = obj.optDouble("budget_daily_usd", 0.0)
         budgetDailyInput.setText(if (dailyUsd > 0.0) String.format(Locale.US, "%.2f", dailyUsd) else "")
@@ -1058,40 +869,23 @@ class SettingsActivity : Activity() {
     private fun selectModelPreset(id: String) {
         // Remember user's custom Xiaoma URL while switching presets
         val curUrl = providerUrlInput.text.toString().trim()
-        if (curUrl.isNotBlank() && !ModelPresets.sameUrl(curUrl, ModelPresets.OPENAI_URL) && !ModelPresets.sameUrl(curUrl, ModelPresets.DEEPSEEK_URL)) {
+        if (curUrl.isNotBlank() && !ModelPresets.sameUrl(curUrl, ModelPresets.OPENAI_URL) && !curUrl.contains("deepseek.com", ignoreCase = true)) {
             savedXiaomaUrl = curUrl
         }
         selectedModelPreset = id
         // Never carry unsaved key text across presets.
         providerKeyInput.setText("")
-        val preset = ModelPresets.modelById(id)
         when (id) {
             "chatgpt_plan" -> {
                 selectedAuthMode = "chatgpt"
-                providerUrlInput.setText(ModelPresets.OPENAI_URL)
-                providerModelInput.setText(preset.defaultModel)
             }
-            "xiaoma_gpt", "xiaoma_ds" -> {
+            "xiaoma_gpt" -> {
                 selectedAuthMode = "api_key"
                 providerUrlInput.setText(savedXiaomaUrl)
-                providerModelInput.setText(preset.defaultModel)
             }
-            "official_gpt", "official_ds" -> {
+            "official_gpt" -> {
                 selectedAuthMode = "api_key"
-                providerUrlInput.setText(preset.fixedUrl.orEmpty())
-                providerModelInput.setText(preset.defaultModel)
             }
-            "custom" -> {
-                selectedAuthMode = "api_key"
-                if (providerModelInput.text.toString().trim().isEmpty()) {
-                    providerModelInput.setText("")
-                }
-            }
-        }
-        // Keep Xiaoma PTT synced with Xiaoma gateway URL automatically
-        if (selectedVoicePreset == "ptt_xiaoma" && (id == "xiaoma_gpt" || id == "xiaoma_ds")) {
-            liveUrlInput.setText(savedXiaomaUrl)
-            transcribeUrlInput.setText(savedXiaomaUrl)
         }
         updatePresetViews()
         updateChoiceStyles()
@@ -1102,96 +896,19 @@ class SettingsActivity : Activity() {
         selectedVoicePreset = id
         // Never carry unsaved voice key text across voice providers.
         voiceKeyInput.setText("")
-        val voice = ModelPresets.voiceById(id)
         voiceNoticeText.visibility = View.GONE
+        selectedMode = "open_mic"
         when (id) {
             "gemini_live_hybrid" -> {
-                liveUrlInput.setText(ModelPresets.GEMINI_LIVE_URL)
-                liveModelInput.setText(ModelPresets.GEMINI_LIVE_HYBRID_MODEL)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText("gpt-transcribe")
-                selectedMode = "open_mic"
-                voiceNoticeText.text = "提示：Gemini Live + GPT 混合模式（需 Gemini API Key + 无障碍权限），日常操作 0.5~1.2s 实时看屏直执，遇密集/小按钮或无变化自动升级 GPT 高清精修。"
+                voiceNoticeText.text = "推荐：Gemini 0.5~1.2s 实时看屏直执，多步或密集界面自动交 GPT 高清精点（需 Gemini API Key + 无障碍权限）。"
                 voiceNoticeText.visibility = View.VISIBLE
             }
             "gemini_live" -> {
-                liveUrlInput.setText(ModelPresets.GEMINI_LIVE_URL)
-                liveModelInput.setText(ModelPresets.GEMINI_LIVE_MODEL)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText("gpt-transcribe")
-                selectedMode = "open_mic"
-                voiceNoticeText.text = "提示：Gemini Live 实时看屏模式（需 Gemini API Key + 无障碍权限），直接通过 BidiGenerateContent 推送音频与 1fps 屏幕帧执行。"
-                voiceNoticeText.visibility = View.VISIBLE
-            }
-            "minicpm" -> {
-                liveUrlInput.setText(ModelPresets.MINICPM_URL)
-                liveModelInput.setText(ModelPresets.MINICPM_MODEL)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText("gpt-transcribe")
-                selectedMode = "open_mic"
-                if (::minicpmOmniSwitch.isInitialized && minicpmOmniSwitch.isChecked) {
-                    minicpmOmniSwitch.isChecked = false
-                }
-            }
-            "minicpm_omni" -> {
-                liveUrlInput.setText(ModelPresets.MINICPM_URL)
-                liveModelInput.setText(ModelPresets.MINICPM_OMNI_MODEL)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText("gpt-transcribe")
-                selectedMode = "open_mic"
-                if (::minicpmOmniSwitch.isInitialized && !minicpmOmniSwitch.isChecked) {
-                    minicpmOmniSwitch.isChecked = true
-                }
-                voiceNoticeText.text = "提示：omni 模式直接看屏执行（不经 GPT），费率 0.45 积分/分钟；需开启无障碍权限以截图和点击。"
-                voiceNoticeText.visibility = View.VISIBLE
-            }
-            "minicpm_hybrid" -> {
-                liveUrlInput.setText(ModelPresets.MINICPM_URL)
-                liveModelInput.setText(ModelPresets.MINICPM_HYBRID_MODEL)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText("gpt-transcribe")
-                selectedMode = "open_mic"
-                if (::minicpmOmniSwitch.isInitialized && !minicpmOmniSwitch.isChecked) {
-                    minicpmOmniSwitch.isChecked = true
-                }
-                voiceNoticeText.text = "提示：混合模式（0.45 积分/分钟 + GPT 按需）由 MiniCPM omni 常开听/看屏/直执，遇点偏、小目标/密集界面、复杂规划或主动呼叫时才上传高清截图（JPEG=85）+裁剪放大升级给 GPT 精修，并通过 standalone_event 回传播报。"
+                voiceNoticeText.text = "极限极速：100% 单模型实时音视频直执，不升级 GPT（需 Gemini API Key + 无障碍权限）。"
                 voiceNoticeText.visibility = View.VISIBLE
             }
             "gpt_live" -> {
-                liveUrlInput.setText(ModelPresets.OPENAI_URL)
-                liveModelInput.setText(voice.defaultLiveModel)
-                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-                transcribeModelInput.setText(voice.defaultTranscribeModel)
-            }
-            "deepseek_open" -> {
-                liveUrlInput.setText(ModelPresets.DEEPSEEK_URL)
-                liveModelInput.setText(voice.defaultLiveModel)
-                transcribeUrlInput.setText(ModelPresets.DEEPSEEK_URL)
-                transcribeModelInput.setText(voice.defaultTranscribeModel)
-                selectedMode = "open_mic"
-                if (selectedModelPreset != "official_ds" && selectedModelPreset != "xiaoma_ds") {
-                    voiceNoticeText.text = "提示：DeepSeek 常开建议使用官方 DeepSeek Key，保存时将按官方接口校验。"
-                    voiceNoticeText.visibility = View.VISIBLE
-                }
-            }
-            "ptt_xiaoma" -> {
-                val gwUrl = if (selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds" || selectedModelPreset == "custom") {
-                    providerUrlInput.text.toString().trim().ifEmpty { savedXiaomaUrl }
-                } else {
-                    savedXiaomaUrl
-                }
-                liveUrlInput.setText(gwUrl.ifEmpty { ModelPresets.OPENAI_URL })
-                liveModelInput.setText("")
-                transcribeUrlInput.setText(gwUrl.ifEmpty { ModelPresets.OPENAI_URL })
-                transcribeModelInput.setText(voice.defaultTranscribeModel)
-                selectedMode = "ptt"
-                if (gwUrl.isEmpty()) {
-                    voiceNoticeText.text = "提示：请在上方「网关地址」填写 Mac 小马地址，按键转写将自动复用同源 Key。"
-                    voiceNoticeText.visibility = View.VISIBLE
-                }
-            }
-            "custom_voice" -> {
-                // Keep current editable fields
+                voiceNoticeText.visibility = View.GONE
             }
         }
         updatePresetViews()
@@ -1235,11 +952,7 @@ class SettingsActivity : Activity() {
 
         modelSubBox.visibility = if (isSubscription) View.VISIBLE else View.GONE
         modelKeyBox.visibility = if (isSubscription) View.GONE else View.VISIBLE
-        modelUrlBox.visibility = when (selectedModelPreset) {
-            "xiaoma_gpt", "xiaoma_ds", "custom" -> View.VISIBLE
-            else -> View.GONE
-        }
-        modelCustomBox.visibility = if (selectedModelPreset == "custom") View.VISIBLE else View.GONE
+        modelUrlBox.visibility = if (selectedModelPreset == "xiaoma_gpt") View.VISIBLE else View.GONE
 
         for (preset in ModelPresets.VOICES) {
             val active = preset.id == selectedVoicePreset
@@ -1248,14 +961,6 @@ class SettingsActivity : Activity() {
             val (bText, bBg, bFg) = when (preset.id) {
                 "gemini_live", "gemini_live_hybrid" -> {
                     val dedicated = keySlotMap["gemini_key"]
-                    when {
-                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
-                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
-                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
-                    }
-                }
-                "minicpm", "minicpm_omni", "minicpm_hybrid" -> {
-                    val dedicated = keySlotMap["minicpm_key"]
                     when {
                         dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
                         active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
@@ -1272,23 +977,7 @@ class SettingsActivity : Activity() {
                         else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
                     }
                 }
-                "deepseek_open" -> {
-                    val dedicated = keySlotMap["voice_deepseek_key"]
-                    val fallback = keySlotMap["official_deepseek_key"]
-                    when {
-                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
-                        fallback?.has == true -> Triple("复用 ${fallback.tail}", COLOR_PASS_BG, COLOR_ACCENT)
-                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
-                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
-                    }
-                }
-                "ptt_xiaoma" -> {
-                    val xm = keySlotMap["xiaoma_key"]
-                    if (xm?.has == true) Triple("复用 ${xm.tail}", COLOR_PASS_BG, COLOR_ACCENT)
-                    else if (active) Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
-                    else Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
-                }
-                else -> Triple(if (active) "已选" else "自定义", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
+                else -> Triple(if (active) "已选" else "未选", COLOR_CHIP_BG, if (active) COLOR_ACCENT else COLOR_TEXT_DIM)
             }
             badge.text = bText
             badge.setTextColor(bFg)
@@ -1297,11 +986,7 @@ class SettingsActivity : Activity() {
         val vSlot = voiceKeySlot(selectedVoicePreset)
         if (vSlot != null) {
             val dedicated = keySlotMap[vSlot]
-            val fallbackSlot = when (vSlot) {
-                "voice_openai_key" -> "official_openai_key"
-                "voice_deepseek_key" -> "official_deepseek_key"
-                else -> null
-            }
+            val fallbackSlot = if (vSlot == "voice_openai_key") "official_openai_key" else null
             val fallback = fallbackSlot?.let { keySlotMap[it] }
             voiceKeyLabel.text = if (fallbackSlot == null) {
                 "${slotLabel(vSlot)}（独立 Keystore）"
@@ -1317,51 +1002,25 @@ class SettingsActivity : Activity() {
                 }
                 else -> updateKeyHint(voiceKeyHint, false, "", "")
             }
-        } else if (selectedVoicePreset == "ptt_xiaoma") {
-            val xmSt = keySlotMap["xiaoma_key"]
-            voiceKeyLabel.text = "小马网关 API Key（语音复用）"
-            voiceKeyInput.isEnabled = false
-            voiceKeyHint.text = if (xmSt?.has == true) {
-                "当前复用 ${slotLabel("xiaoma_key")}（${xmSt.tail}）"
-            } else {
-                "请在上方小马预设下填写小马网关 API Key"
-            }
-            voiceKeyHint.setTextColor(if (xmSt?.has == true) COLOR_ACCENT else COLOR_TEXT_DIM)
-        } else {
-            val mainSlot = presetKeySlot(selectedModelPreset)
-            val mainSt = keySlotMap[mainSlot]
-            voiceKeyLabel.text = "语音 API Key（同源自动复用主模型预设 Key）"
-            voiceKeyInput.isEnabled = false
-            voiceKeyHint.text = if (mainSt?.has == true) "当前复用 ${slotLabel(mainSlot)}（${mainSt.tail}）" else "请在上方填写对应主模型预设 Key"
-            voiceKeyHint.setTextColor(if (mainSt?.has == true) COLOR_ACCENT else COLOR_TEXT_DIM)
         }
-        voiceCustomBox.visibility = if (selectedVoicePreset == "custom_voice") View.VISIBLE else View.GONE
     }
 
     private fun updateSummaryPill() {
         val vLabel = ModelPresets.voiceShortLabel(selectedVoicePreset)
         val vSlot = voiceKeySlot(selectedVoicePreset)
         val vSt = vSlot?.let { keySlotMap[it] }
-        val vFallbackSlot = when (vSlot) {
-            "voice_openai_key" -> "official_openai_key"
-            "voice_deepseek_key" -> "official_deepseek_key"
-            else -> null
-        }
+        val vFallbackSlot = if (vSlot == "voice_openai_key") "official_openai_key" else null
         val vFallbackSt = vFallbackSlot?.let { keySlotMap[it] }
         val vTailRaw = when {
             vSt?.has == true && vSt.tail.isNotBlank() -> vSt.tail
             vFallbackSt?.has == true && vFallbackSt.tail.isNotBlank() -> "复用 ${vFallbackSt.tail}"
-            vSlot == null -> {
-                val mainSt = keySlotMap[presetKeySlot(selectedModelPreset)]
-                if (mainSt?.has == true && mainSt.tail.isNotBlank()) "复用 ${mainSt.tail}" else ""
-            }
             else -> ""
         }
         val isSub = selectedAuthMode == "chatgpt" || selectedModelPreset == "chatgpt_plan"
         val mLabel = if (isSub) {
             "ChatGPT 订阅"
         } else {
-            ModelPresets.modelShortLabel(selectedModelPreset, providerModelInput.text.toString())
+            ModelPresets.modelShortLabel(selectedModelPreset, "")
         }
         val mKeySt = keySlotMap[presetKeySlot(selectedModelPreset)]
 
@@ -1461,62 +1120,28 @@ class SettingsActivity : Activity() {
             parsed
         }
 
-        // Sync Xiaoma PTT endpoints with the entered provider_url on save
         val isSub = selectedModelPreset == "chatgpt_plan" || selectedAuthMode == "chatgpt"
         val resolvedAuthMode = if (isSub) "chatgpt" else "api_key"
-        val resolvedProviderUrl = when (selectedModelPreset) {
-            "chatgpt_plan", "official_gpt" -> ModelPresets.OPENAI_URL
-            "official_ds" -> ModelPresets.DEEPSEEK_URL
-            else -> providerUrlInput.text.toString().trim()
-        }
-        val resolvedProviderModel = when (selectedModelPreset) {
-            "custom" -> providerModelInput.text.toString().trim()
-            else -> ModelPresets.modelById(selectedModelPreset).defaultModel
-        }
-        val isXiaomaMain = selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds"
-        val xiaomaEndpoint = if (isXiaomaMain) {
-            resolvedProviderUrl.ifEmpty { savedXiaomaUrl }
-        } else {
-            savedXiaomaUrl
-        }
-        val resolvedLiveUrl = when (selectedVoicePreset) {
-            "gemini_live", "gemini_live_hybrid" -> ModelPresets.GEMINI_LIVE_URL
-            "minicpm", "minicpm_omni", "minicpm_hybrid" -> ModelPresets.MINICPM_URL
-            "gpt_live" -> ModelPresets.OPENAI_URL
-            "deepseek_open" -> ModelPresets.DEEPSEEK_URL
-            "ptt_xiaoma" -> xiaomaEndpoint.ifEmpty { ModelPresets.OPENAI_URL }
-            else -> liveUrlInput.text.toString().trim()
-        }
-        val resolvedTranscribeUrl = when (selectedVoicePreset) {
-            "gemini_live", "gemini_live_hybrid", "minicpm", "minicpm_omni", "minicpm_hybrid", "gpt_live" -> ModelPresets.OPENAI_URL
-            "deepseek_open" -> ModelPresets.DEEPSEEK_URL
-            "ptt_xiaoma" -> xiaomaEndpoint.ifEmpty { ModelPresets.OPENAI_URL }
-            else -> transcribeUrlInput.text.toString().trim()
-        }
-        val resolvedLiveModel = when (selectedVoicePreset) {
-            "custom_voice" -> liveModelInput.text.toString().trim()
-            else -> ModelPresets.voiceById(selectedVoicePreset).defaultLiveModel
-        }
-        val resolvedTranscribeModel = when (selectedVoicePreset) {
-            "custom_voice" -> transcribeModelInput.text.toString().trim()
-            else -> ModelPresets.voiceById(selectedVoicePreset).defaultTranscribeModel
+        val modelPreset = ModelPresets.modelById(selectedModelPreset)
+        val voicePreset = ModelPresets.voiceById(selectedVoicePreset)
+        val resolvedProviderUrl = modelPreset.fixedUrl ?: providerUrlInput.text.toString().trim()
+        val resolvedProviderModel = modelPreset.defaultModel
+        if (selectedModelPreset == "xiaoma_gpt") {
+            savedXiaomaUrl = resolvedProviderUrl
         }
 
         val payload = JSONObject().apply {
             put("provider_url", resolvedProviderUrl)
             put("provider_model", resolvedProviderModel)
             if (savedXiaomaUrl.isNotBlank()) put("xiaoma_url", savedXiaomaUrl)
-            else if (selectedModelPreset == "xiaoma_gpt" || selectedModelPreset == "xiaoma_ds") {
-                put("xiaoma_url", resolvedProviderUrl)
-            }
             put("auth_mode", resolvedAuthMode)
-            put("twice", twiceSwitch.isChecked)
-            put("precise_click", preciseClickSwitch.isChecked)
-            put("live_url", resolvedLiveUrl)
-            put("live_model", resolvedLiveModel)
-            put("transcribe_url", resolvedTranscribeUrl)
-            put("transcribe_model", resolvedTranscribeModel)
-            put("sample_rate", selectedRate)
+            put("twice", false)
+            put("precise_click", false)
+            put("live_url", voicePreset.defaultLiveUrl)
+            put("live_model", voicePreset.defaultLiveModel)
+            put("transcribe_url", voicePreset.defaultTranscribeUrl)
+            put("transcribe_model", voicePreset.defaultTranscribeModel)
+            put("sample_rate", 16000)
             put("voice_mode", selectedMode)
             put("proxy", proxyInput.text.toString().trim())
             put("budget_daily_usd", dailyVal)
@@ -1524,7 +1149,7 @@ class SettingsActivity : Activity() {
             put("budget_since", budgetSinceInput.text.toString().trim())
             put("budget_refresh_s", refreshVal)
             put("show_on_ball", showOnBallSwitch.isChecked)
-            put("minicpm_omni_enabled", selectedVoicePreset == "minicpm_omni" || selectedVoicePreset == "minicpm_hybrid")
+            put("minicpm_omni_enabled", false)
 
             // Route any entered key strictly to its own isolated Keystore slot.
             if (!isSub) {
@@ -1703,16 +1328,8 @@ class SettingsActivity : Activity() {
                 "waiting_browser" -> "等待浏览器回调 http://127.0.0.1/auth/callback ..."
                 "signed_in" -> "账号：${email.ifEmpty { "ChatGPT" }} · 剩余 ${expiresIn / 60} 分钟"
                 "error" -> "异常：$err"
-                else -> "未登录。点选保存后将走 ChatGPT 订阅额度（无需 API Key），可在上方或此处直接登录。"
+                else -> "未登录。点选保存后将走 ChatGPT 订阅额度（无需 API Key），可直接在此登录。"
             }
-            acctStatusPill.text = pillText
-            acctStatusPill.setTextColor(fg)
-            (acctStatusPill.background as? GradientDrawable)?.setColor(bg)
-            acctDetailText.text = detailMsg
-            acctCancelBtn.visibility = if (state == "waiting_browser") View.VISIBLE else View.GONE
-            acctCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
-            acctLogoutBtn.visibility = if (signedIn) View.VISIBLE else View.GONE
-
             modelSubDetailText.text = detailMsg
             modelSubCancelBtn.visibility = if (state == "waiting_browser") View.VISIBLE else View.GONE
             modelSubCopyUrlBtn.visibility = if (state == "waiting_browser" && lastAuthUrl.isNotEmpty()) View.VISIBLE else View.GONE
@@ -1806,27 +1423,16 @@ class SettingsActivity : Activity() {
         val defaultXiaomaUrl = BuildConfig.DEFAULT_XIAOMA_URL.trim()
         savedXiaomaUrl = defaultXiaomaUrl
         providerUrlInput.setText(defaultXiaomaUrl)
-        providerModelInput.setText("codex/gpt-6.1-terra")
-        selectedModelPreset = "xiaoma_gpt"
-        selectedVoicePreset = "minicpm"
-        selectedAuthMode = "api_key"
-        liveUrlInput.setText(ModelPresets.MINICPM_URL)
-        liveModelInput.setText(ModelPresets.MINICPM_MODEL)
-        transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
-        transcribeModelInput.setText("gpt-transcribe")
-        if (::minicpmOmniSwitch.isInitialized) {
-            minicpmOmniSwitch.isChecked = false
-        }
-        twiceSwitch.isChecked = false
-        preciseClickSwitch.isChecked = false
+        selectedModelPreset = "chatgpt_plan"
+        selectedVoicePreset = "gemini_live_hybrid"
+        selectedAuthMode = "chatgpt"
         proxyInput.setText("")
-        selectedRate = 16000
         selectedMode = "open_mic"
         voiceNoticeText.visibility = View.GONE
         updatePresetViews()
         updateChoiceStyles()
         updateSummaryPill()
-        showStatus("已填入默认值，点击「保存并应用」生效", isError = false)
+        showStatus("已恢复为推荐组合（ChatGPT 订阅 + Gemini+GPT），点击「保存并应用」生效", isError = false)
     }
 
     private fun clearSingleKey(name: String, label: String) {
@@ -1877,28 +1483,20 @@ class SettingsActivity : Activity() {
     }
 
     private fun presetKeySlot(presetId: String): String = when (presetId) {
-        "xiaoma_gpt", "xiaoma_ds" -> "xiaoma_key"
-        "chatgpt_plan", "official_gpt" -> "official_openai_key"
-        "official_ds" -> "official_deepseek_key"
-        else -> "custom_key"
+        "xiaoma_gpt" -> "xiaoma_key"
+        else -> "official_openai_key"
     }
 
     private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
         "gemini_live", "gemini_live_hybrid" -> "gemini_key"
-        "minicpm", "minicpm_omni", "minicpm_hybrid" -> "minicpm_key"
         "gpt_live" -> "voice_openai_key"
-        "deepseek_open" -> "voice_deepseek_key"
         else -> null
     }
 
     private fun slotLabel(slot: String): String = when (slot) {
         "xiaoma_key" -> "小马网关 API Key"
         "official_openai_key" -> "官方 OpenAI API Key"
-        "official_deepseek_key" -> "官方 DeepSeek API Key"
-        "custom_key" -> "自定义主模型 API Key"
         "voice_openai_key" -> "官方 OpenAI 语音 Key"
-        "voice_deepseek_key" -> "官方 DeepSeek 语音 Key"
-        "minicpm_key" -> "面壁 MiniCPM-o 5.5 API Key"
         "gemini_key" -> "Gemini API Key"
         "admin_key" -> "OpenAI Admin Key"
         else -> "API Key"
@@ -1912,10 +1510,6 @@ class SettingsActivity : Activity() {
     }
 
     private fun updateChoiceStyles() {
-        styleChoice(authApiKeyBtn, selectedAuthMode == "api_key")
-        styleChoice(authChatGptBtn, selectedAuthMode == "chatgpt")
-        styleChoice(rate16kBtn, selectedRate == 16000)
-        styleChoice(rate48kBtn, selectedRate == 48000)
         styleChoice(modePttBtn, selectedMode == "ptt")
         styleChoice(modeOpenBtn, selectedMode == "open_mic")
     }
@@ -1971,7 +1565,8 @@ class SettingsActivity : Activity() {
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
-            isSingleLine = true
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(0, dp(2), 0, 0)
         })
         val badge = statusPill("选择", COLOR_CHIP_BG, COLOR_TEXT_DIM)
@@ -2044,14 +1639,13 @@ class SettingsActivity : Activity() {
         return cardBox
     }
 
-    private fun buildSubtitleStyleCard(): LinearLayout {
-        val styleCard = card()
-        styleCard.addView(sectionTitle("悬浮字幕与屏幕标注"))
+    private fun buildSubtitleStyleCardContent(): LinearLayout {
+        val styleCard = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         styleCard.addView(TextView(this).apply {
             text = "实时调整透明字幕的字体大小、颜色、背景透明度与颜色，改完立即生效"
             setTextColor(COLOR_TEXT_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(2), 0, dp(10))
+            setPadding(0, 0, 0, dp(10))
         })
 
         var cfg = SubtitleStyle.load(this)
