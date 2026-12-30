@@ -17,7 +17,7 @@ use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub enum ModelEv {
@@ -393,6 +393,24 @@ impl Reader {
     }
 }
 
+/// Whether an error JSON event says `service_tier` is unsupported/invalid/disallowed.
+fn unsupported_service_tier(v: &Value) -> bool {
+    let matches_obj = |obj: &Value| {
+        obj["param"].as_str().is_some_and(|p| p.to_ascii_lowercase().contains("service_tier"))
+            || obj["message"].as_str().is_some_and(|m| {
+                let lo = m.to_ascii_lowercase();
+                lo.contains("service_tier")
+                    && (lo.contains("unsupported")
+                        || lo.contains("invalid")
+                        || lo.contains("unknown")
+                        || lo.contains("unrecognized")
+                        || lo.contains("not allowed")
+                        || lo.contains("not supported"))
+            })
+    };
+    matches_obj(v) || matches_obj(&v["error"]) || matches_obj(&v["response"]["error"])
+}
+
 impl Vision {
     /// The size in which the model gets to see this. `small`: as small as is enough to find the way.
     pub fn size(&self, f: &Frame, small: bool) -> (u32, u32) {
@@ -449,6 +467,15 @@ impl Vision {
             {
                 continue;
             }
+            if st == reqwest::StatusCode::BAD_REQUEST
+                && serde_json::from_str::<Value>(&t).is_ok_and(|v| unsupported_service_tier(&v))
+            {
+                self.provider.plain_tier.store(true, Ordering::Relaxed);
+                to.plain_tier.store(true, Ordering::Relaxed);
+                if body.as_object_mut().is_some_and(|b| b.remove("service_tier").is_some()) {
+                    continue;
+                }
+            }
             bail!("HTTP {st}: {}", t.chars().take(300).collect::<String>());
         }
         bail!("请求多次被拒绝")
@@ -464,7 +491,9 @@ impl Vision {
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
         if remembers {
             set("store", json!(false));
-            set("service_tier", json!(m.tier));
+            if !m.plain_tier.load(Ordering::Relaxed) && !m.tier.is_empty() {
+                set("service_tier", json!(m.tier));
+            }
             set("parallel_tool_calls", json!(a.frame.is_some()));
         }
         if a.frame.is_none() {
@@ -565,7 +594,10 @@ impl Vision {
         let mut body = json!({"model": m.model, "stream": true, "reasoning": {"effort": if openai { &m.effort } else { "none" }}, "tool_choice": "required",
             "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text});
         if openai {
-            (body["store"], body["service_tier"]) = (json!(false), json!(m.tier));
+            body["store"] = json!(false);
+            if !m.plain_tier.load(Ordering::Relaxed) && !m.tier.is_empty() {
+                body["service_tier"] = json!(m.tier);
+            }
         }
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
@@ -587,7 +619,11 @@ impl Vision {
                     return change.context("回答无法读取");
                 }
                 "error" | "response.failed" | "response.incomplete" => {
-                    self.told(if e["error"].is_object() { &e } else { &e["response"]["error"] })?;
+                    let err_obj = if e["error"].is_object() { &e } else { &e["response"]["error"] };
+                    if unsupported_service_tier(&e) {
+                        self.provider.plain_tier.store(true, Ordering::Relaxed);
+                    }
+                    self.told(err_obj)?;
                     bail!("{}", e.to_string().chars().take(300).collect::<String>());
                 }
                 _ => {}
@@ -766,100 +802,138 @@ impl Vision {
         .await??;
         let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).chain(see.film.iter().filter_map(|f| f.1.as_ref())).map(|u| u.len()).sum::<usize>() / 1024;
         let encoded = t0.elapsed().as_millis() as u64;
-        let mut body = self.body(&a, &see);
-        if let Some(p) = self.auth.plan() {
-            p.fit(&mut body)?;
-        }
         let (mut server, mut headers) = (None, None);
-        let mut pieces = match &a.link {
-            Some(l) => Pieces::Line(self.line.as_ref().context("长连接不可用")?.ask(l.conn, body, l.from.as_ref().map(|p| p.lane.as_str()))?),
-            None => {
-                if let Some(input) = body["input"].as_array_mut() {
-                    input.iter_mut().for_each(as_sent);
-                }
-                let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
-                server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-                headers = Some(t0.elapsed().as_millis() as u64);
-                Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
-            }
-        };
-
-        let mut reader = if self.lenient() { Reader::lenient() } else { Reader::default() };
         let mut hold = Some(hold);
-        loop {
-            let next = tokio::select! {
-                Some(e) = later.next(), if !later.is_empty() => {
-                    on(*size, e);
-                    continue;
+        let mut retried_single_lane = false;
+        let mut retried_plain_tier = false;
+        'attempt: loop {
+            let mut body = self.body(&a, &see);
+            if let Some(p) = self.auth.plan() {
+                p.fit(&mut body)?;
+            }
+            let had_service_tier = body.get("service_tier").is_some();
+            let mut sent_multi_lane = false;
+            let mut pieces = match &a.link {
+                Some(l) => {
+                    let ans = self.line.as_ref().context("长连接不可用")?.ask(l.conn, body, l.from.as_ref().map(|p| p.lane.as_str()))?;
+                    sent_multi_lane = !ans.lane.is_empty();
+                    Pieces::Line(ans)
                 }
-                () = tokio::time::sleep(BEAT), if !later.is_empty() => {
-                    on(*size, ModelEv::Coming);
-                    continue;
+                None => {
+                    if let Some(input) = body["input"].as_array_mut() {
+                        input.iter_mut().for_each(as_sent);
+                    }
+                    let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
+                    server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+                    headers = Some(t0.elapsed().as_millis() as u64);
+                    Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
                 }
-                e = tokio::time::timeout(silent, pieces.next()) => e.context("回答中断")??,
             };
-            let Some(e) = next else { bail!("连接提前结束") };
-            headers.get_or_insert_with(|| t0.elapsed().as_millis() as u64);
-            match e["type"].as_str().unwrap_or("") {
-                ty @ ("response.completed" | "response.incomplete" | "response.failed") => {
-                    let r = &e["response"];
-                    let tier = r["service_tier"].as_str().unwrap_or(&self.provider.tier).to_string();
-                    // the plan does not say which tier it used, so its worth is reckoned by the one asked for
-                    let paid = if self.auth.plan().is_some() { &self.provider.tier } else { &tier };
-                    let (u, worth) = (&r["usage"], token_cost(&self.provider.model, &self.provider.price, paid, &r["usage"]));
-                    let usd = if self.auth.plan().is_some() { 0.0 } else { worth };
-                    let usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
-                        "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server});
-                    if let Some(h) = hold.take() {
-                        let mut info = json!({"model": self.provider.model, "tier": tier, "usage": usage});
-                        if self.auth.plan().is_some() {
-                            info["worth"] = json!(worth);
-                        }
-                        h.settle(usd, info);
+
+            let mut reader = if self.lenient() { Reader::lenient() } else { Reader::default() };
+            loop {
+                let next = tokio::select! {
+                    Some(e) = later.next(), if !later.is_empty() => {
+                        on(*size, e);
+                        continue;
                     }
-                    if ty != "response.completed" {
-                        self.told(&r["error"])?;
-                        bail!("{ty}: {}", r["error"]);
+                    () = tokio::time::sleep(BEAT), if !later.is_empty() => {
+                        on(*size, ModelEv::Coming);
+                        continue;
                     }
-                    if reader.useless() {
-                        bail!("标注无法绘制");
-                    }
-                    let tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["output_tokens"].as_u64().unwrap_or(0);
-                    let place = match (&a.link, &pieces, r["id"].as_str()) {
-                        (Some(l), Pieces::Line(p), Some(id)) => Some(Place { conn: l.conn, response: id.into(), lane: p.lane.clone() }),
-                        _ => None,
-                    };
-                    return Ok(ModelEv::End { ms: t0.elapsed().as_millis() as u64, usage, usd, tier, calls: std::mem::take(&mut reader.all), tokens, place });
-                }
-                "error" => {
-                    self.told(&e)?;
-                    bail!("{}", e.to_string().chars().take(300).collect::<String>())
-                }
-                _ => {
-                    if self.lenient() {
-                        let thought = e["delta"].as_str().filter(|_| e["type"] == "response.reasoning_text.delta");
-                        on(*size, thought.map_or(ModelEv::Alive, |t| ModelEv::Thought(t.into())));
-                    }
-                    let mut came = vec![];
-                    let read = reader.feed(&e, &mut |e| came.push(e));
-                    for e in came {
-                        let small = match &e {
-                            ModelEv::Call { action, target: Some(t), .. } => t.small | row.close(action.point(), size.0),
-                            _ => false,
-                        };
-                        match (e, twice.as_ref().filter(|_| small)) {
-                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
-                            {
-                                later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
+                    e = tokio::time::timeout(silent, pieces.next()) => e.context("回答中断")??,
+                };
+                let Some(e) = next else { bail!("连接提前结束") };
+                headers.get_or_insert_with(|| t0.elapsed().as_millis() as u64);
+                match e["type"].as_str().unwrap_or("") {
+                    ty @ ("response.completed" | "response.incomplete" | "response.failed") => {
+                        let r = &e["response"];
+                        if ty != "response.completed" {
+                            if sent_multi_lane && !retried_single_lane && crate::conversation::unsupported_stream_id(&e) {
+                                if let Some(line) = &self.line {
+                                    line.fallback_to_single_lane();
+                                }
+                                retried_single_lane = true;
+                                continue 'attempt;
                             }
-                            // the pointer is on its way to the step before
-                            (ModelEv::Aim { .. }, _) if !later.is_empty() => {}
-                            (e, _) if later.is_empty() || matches!(e, ModelEv::Coming) => on(*size, e),
-                            (e, _) => later.push_back(Box::pin(std::future::ready(e))),
+                            if had_service_tier && !retried_plain_tier && unsupported_service_tier(&e) {
+                                self.provider.plain_tier.store(true, Ordering::Relaxed);
+                                self.told(&r["error"])?;
+                                retried_plain_tier = true;
+                                continue 'attempt;
+                            }
                         }
+                        let tier = r["service_tier"].as_str().unwrap_or(&self.provider.tier).to_string();
+                        // the plan does not say which tier it used, so its worth is reckoned by the one asked for
+                        let paid = if self.auth.plan().is_some() { &self.provider.tier } else { &tier };
+                        let (u, worth) = (&r["usage"], token_cost(&self.provider.model, &self.provider.price, paid, &r["usage"]));
+                        let usd = if self.auth.plan().is_some() { 0.0 } else { worth };
+                        let usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
+                            "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server});
+                        if let Some(h) = hold.take() {
+                            let mut info = json!({"model": self.provider.model, "tier": tier, "usage": usage});
+                            if self.auth.plan().is_some() {
+                                info["worth"] = json!(worth);
+                            }
+                            h.settle(usd, info);
+                        }
+                        if ty != "response.completed" {
+                            self.told(&r["error"])?;
+                            bail!("{ty}: {}", r["error"]);
+                        }
+                        if reader.useless() {
+                            bail!("标注无法绘制");
+                        }
+                        let tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["output_tokens"].as_u64().unwrap_or(0);
+                        let place = match (&a.link, &pieces, r["id"].as_str()) {
+                            (Some(l), Pieces::Line(p), Some(id)) => Some(Place { conn: l.conn, response: id.into(), lane: p.lane.clone() }),
+                            _ => None,
+                        };
+                        return Ok(ModelEv::End { ms: t0.elapsed().as_millis() as u64, usage, usd, tier, calls: std::mem::take(&mut reader.all), tokens, place });
                     }
-                    read?
+                    "error" => {
+                        if sent_multi_lane && !retried_single_lane && crate::conversation::unsupported_stream_id(&e) {
+                            if let Some(line) = &self.line {
+                                line.fallback_to_single_lane();
+                            }
+                            retried_single_lane = true;
+                            continue 'attempt;
+                        }
+                        if had_service_tier && !retried_plain_tier && unsupported_service_tier(&e) {
+                            self.provider.plain_tier.store(true, Ordering::Relaxed);
+                            self.told(&e)?;
+                            retried_plain_tier = true;
+                            continue 'attempt;
+                        }
+                        self.told(&e)?;
+                        bail!("{}", e.to_string().chars().take(300).collect::<String>())
+                    }
+                    _ => {
+                        if self.lenient() {
+                            let thought = e["delta"].as_str().filter(|_| e["type"] == "response.reasoning_text.delta");
+                            on(*size, thought.map_or(ModelEv::Alive, |t| ModelEv::Thought(t.into())));
+                        }
+                        let mut came = vec![];
+                        let read = reader.feed(&e, &mut |e| came.push(e));
+                        for e in came {
+                            let small = match &e {
+                                ModelEv::Call { action, target: Some(t), .. } => t.small | row.close(action.point(), size.0),
+                                _ => false,
+                            };
+                            match (e, twice.as_ref().filter(|_| small)) {
+                                (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
+                                    if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
+                                {
+                                    later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
+                                }
+                                // the pointer is on its way to the step before
+                                (ModelEv::Aim { .. }, _) if !later.is_empty() => {}
+                                (e, _) if later.is_empty() || matches!(e, ModelEv::Coming) => on(*size, e),
+                                (e, _) => later.push_back(Box::pin(std::future::ready(e))),
+                            }
+                        }
+                        read?
+                    }
                 }
             }
         }
@@ -1327,5 +1401,83 @@ mod tests {
         assert!(vision.told(&json!({"type": "error", "status": 401, "error": {"code": "x"}})).is_ok() && line.number().is_none() && plan.stopped().is_none());
         drop((vision, line));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auth_key_service_tier_400_falls_back_to_plain_tier_and_retries() {
+        let dir = std::env::temp_dir().join(format!("sayhand-key-tier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sent = Arc::new(Mutex::new(vec![]));
+        let s = sent.clone();
+        let url = server(move |r| {
+            let (_, body) = r.split_once("\r\n\r\n").unwrap();
+            let mut all = s.lock().unwrap();
+            all.push(serde_json::from_str::<Value>(body).unwrap());
+            if all.len() == 1 {
+                (400, json!({"error": {"message": "Invalid `service_tier` argument: not allowed for this project.", "param": "service_tier"}}).to_string())
+            } else {
+                a_click()
+            }
+        })
+        .await;
+        let provider = Provider { url, ..Provider::default() };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap();
+        let vision = Vision { http: client().unwrap(), auth: Auth::Key(crate::key::Key::fake("test")), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let mut out = vec![];
+        for _ in 0..2 {
+            let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), ..Ask::quick("点一下".into(), (false, false)) };
+            let hold = ledger.hold(&vision.provider.model, &vision.provider.tier, 1).unwrap();
+            vision
+                .ask(ask, hold, |_, e| match e {
+                    ModelEv::Call { action, .. } => out.push(action.describe()),
+                    ModelEv::Failed(e) => out.push(format!("failed {e}")),
+                    _ => {}
+                })
+                .await;
+        }
+        assert_eq!(out, ["click(10, 20)", "click(10, 20)"]);
+        let tiers: Vec<_> = sent.lock().unwrap().iter().map(|b| b.get("service_tier").and_then(Value::as_str).map(String::from)).collect();
+        assert_eq!(tiers, [Some("fast".into()), None, None]);
+        assert!(vision.provider.plain_tier.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_id_error_retries_once_on_single_lane_with_same_hold() {
+        let dir = std::env::temp_dir().join(format!("sayhand-ws-retry-{}", std::process::id()));
+        let (url, mut got) = crate::conversation::tests::stand_in(|q| {
+            if q.get("stream_id").is_some() {
+                Some(vec![(0, json!({"type": "error", "status": 400, "error": {"message": "ChatGPT: Unsupported parameter: stream_id"}}))])
+            } else {
+                Some(vec![
+                    (0, json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "f", "call_id": "c", "name": ACT}})),
+                    (0, json!({"type": "response.function_call_arguments.done", "item_id": "f", "arguments": r#"{"steps":[{"do":"click","x":10,"y":20}]}"#})),
+                    (0, json!({"type": "response.completed", "response": {"id": "r1", "usage": {"input_tokens": 10, "output_tokens": 1}}})),
+                ])
+            }
+        })
+        .await;
+        let auth = Auth::Key(crate::key::Key::fake("test"));
+        let line = Line::new(&url, auth.clone(), crate::log::Log::open(&dir, true).unwrap());
+        let conn = crate::conversation::tests::connected(&line).await;
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Default::default()).unwrap();
+        let vision = Vision { http: client().unwrap(), auth, provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: Some(line.clone()) };
+        let link = Link { conn, from: None, results: vec![], thinking: false };
+        let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), link: Some(link), ..Ask::quick("点一下".into(), (false, false)) };
+        let hold = ledger.hold("gpt-6.1-terra", "fast", 1).unwrap();
+        let mut out = vec![];
+        vision
+            .ask(ask, hold, |_, e| match e {
+                ModelEv::Call { action, .. } => out.push(action.describe()),
+                ModelEv::End { place, .. } => out.push(format!("end:{}", place.unwrap().lane)),
+                ModelEv::Failed(e) => out.push(format!("failed {e}")),
+                _ => {}
+            })
+            .await;
+        assert_eq!(out, ["click(10, 20)", "end:"]);
+        assert!(line.one_lane());
+        let (a, b) = (got.recv().await.unwrap(), got.recv().await.unwrap());
+        assert!(a.get("stream_id").is_some() && b.get("stream_id").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

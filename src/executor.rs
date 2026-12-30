@@ -273,6 +273,8 @@ pub struct Executor {
     pub search: bool,
     /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here.
     pub eager: bool,
+    /// Look early at what a step opens or loads.
+    pub short: bool,
     /// Every press is preceded by an enlarged verification at the place right before clicking (`dab3b09`). None: disabled.
     pub closer: Option<Closer>,
     /// Target description for the current step's pre-tap enlarged check.
@@ -771,7 +773,7 @@ impl Executor {
                 // how long something is held down may well be what is meant
                 if self.pass_until(gen_, from + ms, |h| !h.grip.holds() && h.next.last())? {
                     self.rested = true;
-                    let s = Settle::patient(self.settle.quiet);
+                    let s = Settle::after_a_step(self.settle.quiet, self.short);
                     self.rest(gen_, from, Settle { first: s.first.min(ms), ..s })?;
                 }
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
@@ -779,7 +781,7 @@ impl Executor {
             Action::Wait { .. } => {
                 started.get_or_insert_with(Instant::now);
                 let (before, from) = (self.store.latest(), if self.follows { self.last_press } else { Instant::now() });
-                let s = Settle::patient(self.settle.quiet);
+                let s = Settle::after_a_step(self.settle.quiet, self.short);
                 self.rest(gen_, from, if self.eager { Settle { first: self.settle.first, ..s } } else { s })?;
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
@@ -1161,6 +1163,10 @@ mod tests {
     }
 
     fn rig_that_waits(speed: Speed, practice: bool, settle: Settle) -> Rig {
+        rig_that_looks(speed, practice, settle, false)
+    }
+
+    fn rig_that_looks(speed: Speed, practice: bool, settle: Settle, short: bool) -> Rig {
         let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
@@ -1191,6 +1197,7 @@ mod tests {
             grip: Grip::default(),
             search: false,
             eager: false,
+            short,
             closer: None,
             look: None,
             pressed: None,
@@ -1361,6 +1368,24 @@ mod tests {
         r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true, look: None }).unwrap();
         r.gen_.store(2, Ordering::Relaxed);
         assert_eq!(r.rx.recv_timeout(Duration::from_millis(500)).unwrap().kind, Kind::Aborted { typed: 0 }, "the user has something else in mind");
+    }
+
+    #[test]
+    fn what_a_step_opens_can_be_looked_at_early() {
+        let ms = Duration::from_millis;
+        let clicked = || {
+            let r = rig_that_looks(Speed::Fast, false, Settle { first: ms(30), quiet: ms(20), max: ms(100) }, true);
+            r.next.set(Some(&Action::Wait { on: crate::action::WaitFor::Screen }), false);
+            r.go(Action::Click { x: 400, y: 300 });
+            r
+        };
+        let wait = || Action::Wait { on: crate::action::WaitFor::Screen };
+        let (kind, _, took) = clicked().then(wait());
+        assert!(kind == Kind::Done { changed: false } && (600..1100).contains(&took), "nothing comes: {took}");
+        let r = clicked();
+        r.changes_after(200);
+        let (kind, _, took) = r.then(wait());
+        assert!(kind == Kind::Done { changed: true } && (150..600).contains(&took), "what has come and stands still is not waited for: {took}");
     }
 
     #[test]
@@ -1980,6 +2005,7 @@ mod tests {
             grip: Grip::default(),
             search: false,
             eager: false,
+            short: false,
             closer: Some(closer),
             look: None,
             pressed: None,
@@ -2040,6 +2066,7 @@ mod tests {
             grip: Grip::default(),
             search: false,
             eager: false,
+            short: false,
             closer: Some(closer),
             look: None,
             pressed: None,
@@ -2092,6 +2119,7 @@ mod tests {
             grip: Grip::default(),
             search: false,
             eager: false,
+            short: false,
             closer: Some(closer),
             look: None,
             pressed: None,

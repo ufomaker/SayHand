@@ -355,6 +355,15 @@ impl Settle {
     pub fn patient(quiet: Duration) -> Self {
         Self { first: Duration::from_millis(1500), quiet, max: Duration::from_millis(2500) }
     }
+
+    /// Look early at what a step opens or loads when `short` is enabled (`b2937e4`).
+    pub fn after_a_step(quiet: Duration, short: bool) -> Self {
+        if short {
+            Self { first: Duration::from_millis(800), quiet, max: Duration::from_millis(1000) }
+        } else {
+            Self::patient(quiet)
+        }
+    }
 }
 
 /// Squares that were moving all by themselves just before something was done (a video, an animated wallpaper,

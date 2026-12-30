@@ -244,6 +244,8 @@ pub struct Provider {
     pub price: Price,
     /// The strict address has turned us down, and the usual one has not.
     pub loose: Arc<AtomicBool>,
+    /// The server rejected `service_tier` (400 / unsupported), so leave it out from now on.
+    pub plain_tier: Arc<AtomicBool>,
 }
 
 /// Where a part of an API is, whether the address was written with a slash at its end or not.
@@ -258,11 +260,11 @@ impl Provider {
         match api {
             Api::OpenAi => Self {
                 name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, precise: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
-                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
+                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), plain_tier: Arc::default(),
             },
             Api::DeepSeek => Self {
                 name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, precise: false, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
-                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
+                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), plain_tier: Arc::default(),
             },
         }
     }
@@ -496,7 +498,13 @@ impl Config {
             transcribe: l.transcribe.unwrap_or(base.transcribe),
             price: l.price.unwrap_or(base.price),
             loose: base.loose,
+            plain_tier: base.plain_tier,
         })
+    }
+
+    /// What a step opens or loads is looked at early. DeepSeek waits in a way of its own.
+    pub fn looks_early(&self) -> bool {
+        self.provider.api == Api::OpenAi
     }
 
     /// The microphone is always open, and what is said is written down by the transcription service at every pause.

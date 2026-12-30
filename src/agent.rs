@@ -1582,8 +1582,9 @@ impl Agent {
                 if !self.task.dealt_with() {
                     self.task.think = think;
                 }
-                // Upstream `b2937e4`: while the user keeps talking, start early on the words so far; newer words remain unjudged.
+                // While somebody goes on talking, newer words are often there already. Work may begin all the same, for the model reads all of them.
                 self.on_decision(addressed, actionable);
+                // The newer words have not been judged yet.
                 self.task.judged = self.task.judged.min(end);
             }
             ListenEv::App { source, name, sure, addressed } => {

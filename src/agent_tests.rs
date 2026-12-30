@@ -2222,6 +2222,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         grip: Default::default(),
         search: false,
         eager: false,
+        short: false,
         closer: None,
         look: None,
         pressed: None,

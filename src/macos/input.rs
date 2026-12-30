@@ -44,9 +44,9 @@ impl MacInput {
             return false;
         }
         let t = Instant::now();
-        while t.elapsed() <= Duration::from_millis(25) {
+        while t.elapsed() <= Duration::from_millis(12) {
             let (cx, cy) = bridge::cursor_pos();
-            if (cx - x).abs() <= 1 && (cy - y).abs() <= 1 {
+            if (cx - x).abs() <= 2 && (cy - y).abs() <= 2 {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(1));
