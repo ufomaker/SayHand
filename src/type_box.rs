@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,6 +19,39 @@ static OPEN: AtomicU32 = AtomicU32::new(0);
 
 pub fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed) > 0
+}
+
+/// The window of the one that is open, and whether the menu of the ball has the focus at the moment.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static MENU: AtomicBool = AtomicBool::new(false);
+/// To that window: the user is back from the menu, or (0) has turned to something else there.
+const BACK: u32 = WM_APP + 1;
+
+/// The menu of the ball opens. It takes the focus, but what the user has typed so far stays where it is.
+pub fn menu_opens() {
+    MENU.store(true, Ordering::Relaxed);
+}
+
+/// The menu is gone. `menu`: the window that had the focus for it.
+pub fn menu_closed(menu: HWND, picked: bool) {
+    MENU.store(false, Ordering::Relaxed);
+    let h = WINDOW.load(Ordering::Relaxed);
+    if h != 0 {
+        // whoever has closed it with a click on another program is there now
+        let front = unsafe { GetForegroundWindow() };
+        back(h, !picked && [menu.0 as isize, h].contains(&(front.0 as isize)));
+    }
+}
+
+fn back(window: isize, yes: bool) {
+    let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), BACK, WPARAM(yes as usize), LPARAM(0)) };
+}
+
+/// Whether what is seen there is a menu.
+pub fn menu_at(x: i32, y: i32) -> bool {
+    let mut name = [0u16; 16];
+    let n = unsafe { GetClassNameW(WindowFromPoint(POINT { x, y }), &mut name) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize]) == "#32768"
 }
 
 /// The strip needs this long until there is room for the first letters.
@@ -106,6 +139,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_TIMER if w.0 == APPEAR => {
                 let _ = KillTimer(Some(h), APPEAR);
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                LRESULT(0)
+            }
+            WM_ACTIVATE if w.0 as u32 & 0xFFFF == WA_INACTIVE && MENU.load(Ordering::Relaxed) => LRESULT(0),
+            BACK => {
+                match inner() {
+                    Some(i) if w.0 != 0 && (SetForegroundWindow(h).as_bool() || GetForegroundWindow() == h) => drop(SetFocus(Some(i.edit))),
+                    _ => PostQuitMessage(0),
+                }
                 LRESULT(0)
             }
             // the user has turned to something else
@@ -218,6 +259,11 @@ pub struct TypeBox {
 }
 
 impl TypeBox {
+    /// The user has pressed beside the text: they are still here.
+    pub fn focus(&self) {
+        back(self.window, true);
+    }
+
     /// What is to be seen of it now: x0, y0, x1, y1 on the desktop.
     pub fn show(&self, area: [i32; 4]) {
         if self.at.replace(area) != area {
@@ -248,6 +294,7 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
         }
         let _ = tx.send(ok);
         let (Ok(hwnd), Some(i)) = (made, inner()) else { return };
+        WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
         let line = unsafe {
             // only now, when the ball does not wait for us any more: where Windows refuses the focus, it takes two seconds to say so
             focus(hwnd, i.edit);
@@ -259,6 +306,8 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
                 let _ = SetForegroundWindow(before);
             }
             INNER.set(None);
+            // another one may be open by now
+            let _ = WINDOW.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
             let _ = DestroyWindow(hwnd);
             let _ = DeleteObject(i.letters.into());
             let _ = DeleteObject(BRUSH.take().into());

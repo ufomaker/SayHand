@@ -341,7 +341,7 @@ fn grow(r: Rf, by: f32) -> Rf {
     [r[0] - by, r[1] - by, r[2] + by, r[3] + by]
 }
 
-fn holds(r: &Rf, p: P) -> bool {
+pub fn holds(r: &Rf, p: P) -> bool {
     (r[0]..r[2]).contains(&p.0) && (r[1]..r[3]).contains(&p.1)
 }
 

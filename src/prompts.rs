@@ -28,6 +28,7 @@ const SETTINGS_TEXT: &str = include_str!("../defaults/settings.toml");
 /// Parts of the prompts that are sent only in certain cases, by the names they have in the files.
 const SMALL: &str = "small_image";
 const TWICE: &str = "second_look";
+const PRECISE: &str = "precise";
 const AHEAD: &str = "ahead";
 const FILM: &str = "film";
 const ASK_FIRST: &str = "ask_first";
@@ -41,6 +42,7 @@ const NO_OPEN_TASK: &str = "no_open_task";
 const MEMORY: &str = "memory";
 const CHINESE: &str = "chinese";
 const ENGLISH: &str = "english";
+const WIPE_ALONG: &str = "erase_along";
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
@@ -63,7 +65,7 @@ pub struct Case {
     pub parts: bool,
     /// Before it presses something small, it gets a second look at the place, enlarged.
     pub twice: bool,
-    /// Every press is preceded by an enlarged look at the place right before clicking (`dab3b09`).
+    /// It gets one before every press.
     pub precise: bool,
     /// The user wants to be asked before what cannot be undone.
     pub ask_first: bool,
@@ -83,6 +85,10 @@ pub struct Case {
     pub records: bool,
     /// The user reads English and not Chinese.
     pub english: bool,
+    /// What a step opens or loads is looked at early.
+    pub short_wait: bool,
+    /// Wiping marks is one of the steps `act` takes, and no function of its own: so it comes in one answer with the steps after it.
+    pub wipe_step: bool,
 }
 
 /// Texts by name, from one TOML file.
@@ -196,7 +202,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, TWICE, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH])?,
+            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG])?,
             quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
             watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
             listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
@@ -208,7 +214,7 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english)])
+        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)])
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -240,28 +246,11 @@ impl Prompts {
 /// The folder with the user's files.
 pub struct Home(pub PathBuf);
 
-fn dir_for_exe(exe: &Path, home: Option<&Path>) -> PathBuf {
-    let parent = exe.parent().unwrap_or(Path::new(""));
-    #[cfg(target_os = "macos")]
-    if parent.file_name().is_some_and(|n| n == "MacOS")
-        && let Some(contents) = parent.parent()
-        && contents.file_name().is_some_and(|n| n == "Contents")
-        && let Some(bundle) = contents.parent()
-        && bundle.extension().is_some_and(|e| e == "app")
-        && let Some(h) = home
-    {
-        return h.join("Library").join("Application Support").join("SayHand");
-    }
-    let _ = home;
-    parent.to_path_buf()
-}
-
 impl Home {
-    /// The one the program lies in (or `~/Library/Application Support/SayHand` when running from a macOS `.app` bundle).
+    /// The one the program lies in.
     pub fn of_the_program() -> Result<Self> {
         let exe = std::env::current_exe().context("无法确定程序所在目录")?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        Ok(Self(dir_for_exe(&exe, home.as_deref())))
+        Ok(Self(exe.parent().context("无法确定程序所在目录")?.into()))
     }
 
     pub fn settings(&self) -> PathBuf {
@@ -370,31 +359,16 @@ pub fn read_text(path: &Path) -> Result<String> {
 }
 
 pub fn write_text(path: &Path, text: &str) -> Result<()> {
-    let dir = path.parent().expect("a file in a folder");
-    std::fs::create_dir_all(dir)?;
-    // Atomic write via unique sibling temp file + rename so readers never observe partial content.
-    let seq = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    };
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
     // the mark at the start tells every editor how the letters are written
-    let res = std::fs::write(&tmp, format!("\u{feff}{}", text.replace('\n', "\r\n")))
-        .with_context(|| format!("无法写入 {}", path.display()))
-        .and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display())));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    std::fs::write(path, format!("\u{feff}{}", text.replace('\n', "\r\n"))).with_context(|| format!("无法写入 {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));
@@ -447,7 +421,7 @@ mod tests {
             // what was put off is over, or everybody in the room would still be heard
             assert!(p.main(ALL).contains("没有别的要做就 wait for=user") && !p.main(on).contains("没有别的要做就 wait for=user") && p.main(on).contains("没有别的要做就 done"));
             assert_eq!(p.main(Case { whole: true, ..on }), p.main(Case { whole: true, ..ALL }));
-            assert!(p.note("still_open", &[("seconds", 70)]).contains(" 70 秒") && !p.note("mouse_taken", &[]).is_empty() && p.note("hands_off", &[("seconds", 3)]).contains(" 3 秒"));
+            assert!(p.note("still_open", &[("seconds", 70)]).contains(" 70 秒") && p.note("just_done", &[("seconds", 9)]).contains(" 9 秒") && !p.note("mouse_taken", &[]).is_empty() && p.note("hands_off", &[]).contains("reply"));
         }
     }
 
@@ -601,15 +575,5 @@ mod tests {
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
         assert!(format!("{:#}", h.prompts("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_app_bundle_uses_application_support() {
-        let home = Path::new("/Users/tester");
-        let app_exe = Path::new("/Applications/SayHand.app/Contents/MacOS/sayhand");
-        assert_eq!(dir_for_exe(app_exe, Some(home)), home.join("Library/Application Support/SayHand"));
-        let cli_exe = Path::new("/usr/local/bin/sayhand");
-        assert_eq!(dir_for_exe(cli_exe, Some(home)), Path::new("/usr/local/bin"));
     }
 }

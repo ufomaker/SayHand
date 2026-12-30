@@ -1,8 +1,9 @@
-//! Android overlay annotation stub (A0; real overlay planned in A1).
+//! Android overlay annotation bridge forwarding `annotate::Draw` to Kotlin `AnnotationOverlay`.
 
 use crate::annotate::{Draw, Layer, Measure, Painter, Rf, Unseen};
 use crate::overlay::Bar;
 use anyhow::Result;
+use serde_json::{Value, json};
 
 pub struct D2;
 
@@ -32,7 +33,7 @@ pub struct Canvas;
 
 impl Canvas {
     pub fn new() -> Result<Self> {
-        anyhow::bail!("Android screen annotation overlay not implemented in A0 (planned in A1)")
+        Ok(Self)
     }
 }
 
@@ -43,7 +44,16 @@ impl Measure for Canvas {
 }
 
 impl Painter for Canvas {
-    fn show(&mut self, _draws: &[Draw], _area: Option<Rf>) -> Result<()> {
+    fn show(&mut self, draws: &[Draw], _area: Option<Rf>) -> Result<()> {
+        if draws.is_empty() {
+            crate::android::input::annotate_json(&json!({"cmd": "clear"}).to_string());
+            return Ok(());
+        }
+        let items: Vec<Value> = draws
+            .iter()
+            .map(|d| json!({ "draw": format!("{d:?}") }))
+            .collect();
+        crate::android::input::annotate_json(&json!({"cmd": "show", "items": items}).to_string());
         Ok(())
     }
 }
@@ -52,7 +62,7 @@ pub struct Pill;
 
 impl Pill {
     pub fn new() -> Result<Self> {
-        anyhow::bail!("Android status pill not implemented in A0 (planned in A1)")
+        Ok(Self)
     }
 
     pub fn show(&mut self, _bar: &Bar) -> Result<()> {

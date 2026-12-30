@@ -9,10 +9,48 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub struct Capture;
+/// Events emitted by the capture thread (matching upstream Windows `capture::News`).
+#[derive(Debug, PartialEq)]
+pub enum News {
+    /// The usual way does not work on this device, the slow one does.
+    Slow,
+    /// Nothing can be captured at all.
+    Nothing(String),
+}
 
-pub fn start(_store: Arc<FrameStore>, _fps: u32, _view: Arc<View>) -> Capture {
-    Capture
+pub struct Capture {
+    news: Arc<Mutex<Vec<News>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Capture {
+    pub fn news(&self) -> Vec<News> {
+        std::mem::take(&mut *self.news.lock().unwrap())
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn start(store: Arc<FrameStore>, _fps: u32, _view: Arc<View>) -> Capture {
+    let news = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = stop.clone();
+    std::thread::spawn(move || {
+        // When MediaProjection is inactive, poll Accessibility screenshots gently so
+        // `FrameStore::latest()` stays fresh for the shared `Agent` loop.
+        while !s.load(std::sync::atomic::Ordering::Relaxed) {
+            let capturing = stats().capturing;
+            if !capturing && store.latest().is_none_or(|f| f.at.elapsed() >= std::time::Duration::from_millis(1100)) {
+                let _ = crate::android::input::request_a11y_screenshot();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+    Capture { news, stop }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

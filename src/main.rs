@@ -3,6 +3,7 @@
 
 mod accounts;
 mod action;
+mod afterwards;
 mod agent;
 #[cfg(target_os = "android")]
 mod android;
@@ -29,13 +30,16 @@ mod conversation;
 mod crops;
 mod displays;
 mod executor;
+mod fast;
 mod frame;
 mod frame_history;
+mod hearing;
 mod input;
 mod input_hook;
 mod key;
 mod keys;
 mod ledger;
+mod laps;
 mod level_meter;
 mod listener;
 mod live_rtc;
@@ -43,18 +47,21 @@ mod log;
 #[cfg(target_os = "macos")]
 mod macos;
 mod memory;
-mod minicpm_duplex;
+mod offers;
 mod overlay;
 mod phrases;
 mod pointer_lease;
+mod probe;
 mod prompts;
 mod proxy;
 mod quota;
 mod replay;
+mod services;
 #[cfg_attr(target_os = "macos", path = "macos/settings_window.rs")]
 #[cfg_attr(target_os = "android", path = "android/settings_window.rs")]
 mod settings_window;
 mod sim;
+mod snaps;
 mod start_menu;
 mod track;
 mod transcriber;
@@ -71,6 +78,7 @@ mod voice;
 #[cfg_attr(target_os = "macos", path = "macos/wincrypt.rs")]
 #[cfg_attr(target_os = "android", path = "android/wincrypt.rs")]
 mod wincrypt;
+mod wire;
 mod write_along;
 
 use agent::{Agent, Ev, Hearing, Opts, Parts};
@@ -123,7 +131,7 @@ run 的选项：
   --say <文字>         模拟终端输入，可重复；仅限未使用 Live 时
   --touch-at <时间>    模拟用户点击，如 9000:600,750;16000:80,20（毫秒:x,y）
   --shots <目录>       保存模拟桌面的每个画面
-  --memory <目录>      从这里读写用户偏好和使用记录；测试时默认不读不写
+  --memory <目录>      从这里读写自定义指令和使用记录；测试时默认不读不写
   --early-audio        连接建立前就开始播放 WAV
   --once <秒>          完成后退出，最长运行时间");
 
@@ -240,12 +248,13 @@ fn cursor(cfg: &config::Config) -> Result<()> {
     let all = displays::list();
     let o = overlay::Overlay::start(Default::default(), cfg.mouse.size, Duration::from_secs_f64(cfg.mouse.rest_s))?;
     // a round on every display, so that the way from one to the other is shown too
-    for (speed, pace) in [("slow", executor::SLOW), ("fast", executor::FAST), ("in a row", executor::IN_A_ROW)] {
+    let m = &cfg.mouse;
+    for (speed, pace) in [("slow", m.slow_ms), ("fast", m.fast_ms), ("in a row", m.in_a_row_ms)] {
         println!("{speed}");
         for d in &all {
             let (x, y, w, h) = (d.x, d.y, d.w as i32, d.h as i32);
             let bar = |text: &str| overlay::Bar { text: text.into(), stop: true, moves: true, screen: [x, y, w, h], scale: d.scale as f32 / 100.0 };
-            o.bar(Some(bar(if pace == executor::FAST { "比较显卡价格" } else { "执行中" })));
+            o.bar(Some(bar(if speed == "fast" { "比较显卡价格" } else { "执行中" })));
             let stops = [(x + w / 4, y + h / 3), (x + w * 3 / 4, y + h / 3), (x + w * 3 / 5, y + h * 3 / 4)];
             let mut from = overlay::way_in(stops[0], [x, y, x + w, y + h]);
             for to in stops {
@@ -276,20 +285,73 @@ fn describe(b: &config::Provider) -> String {
 async fn authorize(cfg: &config::Config) -> Result<Auth> {
     let b = &cfg.provider;
     if b.auth == config::AuthMode::ApiKey {
-        return Ok(Auth::Key(cfg.key(&b.key_env)?));
+        let key = cfg.key(&b.key_env);
+        return Ok(Auth::Key(if b.api == config::Api::Custom { key.unwrap_or_else(|_| key::Key::none()) } else { key? }));
     }
     let p = chatgpt::Plan::open()?;
     println!("使用 ChatGPT 订阅，用量：{}", chatgpt::USAGE);
+    if fast::doubted(&b.url, &b.model) {
+        // the account may have more by now. Nobody waits long for it, but it is never broken off: the old sign-in is used up by it
+        let p = p.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tokio::spawn(async move { p.renew_early().await })).await;
+    }
     match p.models().await {
         Ok(all) if !all.iter().any(|(id, _)| *id == b.model) => {
             bail!("订阅中没有模型 {}，可用：{}", b.model, all.into_iter().map(|m| m.0).collect::<Vec<_>>().join("、"));
         }
-        Ok(_) => {}
+        Ok(_) => p.fast.listed(p.lists_fast(&b.model)),
         Err(e) if p.stopped().is_some() => return Err(e),
         // the list is only asked for to say early what is wrong
         Err(e) => println!("{e:#}"),
     }
     Ok(Auth::Plan(p))
+}
+
+/// Why the user's own service cannot be used, in a way that `trouble` understands. `what`: which of the two it is.
+fn refused(what: &str, r: probe::Refusal) -> anyhow::Error {
+    let code = match r {
+        probe::Refusal::Key => "HTTP 401 ",
+        probe::Refusal::Money => "HTTP 402 ",
+        probe::Refusal::Busy => "HTTP 503 ",
+        _ => "",
+    };
+    anyhow::anyhow!("{}{what}{code}{}", trouble::OWN, r.text())
+}
+
+/// How to talk to the service that the user has brought along; None: it is one of those the program knows. That was found out when it was
+/// entered. Whoever has written it into the settings by hand waits for it now.
+async fn own_service(cfg: &config::Config, auth: &Auth, http: &reqwest::Client) -> Result<Option<Arc<wire::Service>>> {
+    let b = &cfg.provider;
+    if b.api != config::Api::Custom {
+        return Ok(None);
+    }
+    let found = match probe::kept(&b.url, &b.model) {
+        Some(f) => f,
+        None => {
+            println!("第一次使用 {}，先试一下它的接口", b.model);
+            let f = probe::probe(http, &b.url, &b.model, Some(auth), |_| ()).await.map_err(|r| refused("", r))?;
+            if let Err(e) = probe::keep(&f, &b.url, &b.model) {
+                println!("试出来的结果没有存下来，下次启动会再试：{e:#}");
+            }
+            f
+        }
+    };
+    println!("{}：{}", b.model, found.text());
+    Ok(Some(Arc::new(found.service())))
+}
+
+/// The same for a service that writes down what is said.
+async fn own_ears(to: &config::Transcribe, key: &key::Key, http: &reqwest::Client) -> Result<hearing::Heard> {
+    if let Some(h) = hearing::kept(&to.url, &to.model) {
+        return Ok(h);
+    }
+    println!("第一次使用 {}，先试一下它的接口", to.model);
+    let h = hearing::probe(http, &to.url, &to.model, Some(&Auth::Key(key.clone()))).await.map_err(|r| refused(ui::t("听写：", "Speech: "), r))?;
+    if let Err(e) = hearing::keep(&h, &to.url, &to.model) {
+        println!("试出来的结果没有存下来，下次启动会再试：{e:#}");
+    }
+    println!("{}：{}", to.model, h.text());
+    Ok(h)
 }
 
 async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
@@ -301,23 +363,23 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
 }
 
 /// How the user's words get to the model. Only the keys that are needed are asked for.
-fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
+async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
     if let Some(live) = cfg.duplex() {
-        let key = if config::is_minicpm(&live.model) {
-            cfg.key(&live.key_env).with_context(|| {
-                format!(
-                    "{} 需要 MINICPM_API_KEY（环境变量或 ~/.sayhand/minicpm.env）",
-                    live.model
-                )
-            })?
-        } else {
-            cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [provider.{}] live 设为 \"\"", live.model, cfg.provider.name))?
-        };
+        let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [hear] always 设为 false", live.model))?;
         return Ok(Hearing::Always { live, key, http: http.clone() });
     }
-    let to = cfg.transcriber().map_err(anyhow::Error::msg)?;
+    let Some(to) = cfg.transcriber().map_err(anyhow::Error::msg)? else {
+        println!("没有选择由谁听写，仅支持文字输入");
+        return Ok(Hearing::Held(None));
+    };
+    if to.api == config::Api::Custom {
+        let key = cfg.key(&to.key_env).unwrap_or_else(|_| key::Key::none());
+        let own = own_ears(&to, &key, http).await?;
+        let by = Arc::new(transcriber::Transcriber::new(to, key)?.by(Some(own)));
+        return Ok(if cfg.hears_all() { Hearing::Open(by) } else { Hearing::Held(Some(by)) });
+    }
     if cfg.hears_all() {
-        let key = cfg.key(&to.key_env).with_context(|| format!("不按键说话需要转写服务的 key；也可以将 [provider.{}] live 设为 \"\"", cfg.provider.name))?;
+        let key = cfg.key(&to.key_env).context("不按键说话需要转写服务的 key；也可以将 [hear] always 设为 false")?;
         return Ok(Hearing::Open(Arc::new(transcriber::Transcriber::new(to, key)?)));
     }
     Ok(Hearing::Held(match cfg.key(&to.key_env) {
@@ -339,10 +401,11 @@ fn check(cfg: &config::Config) -> Result<()> {
     }
     match (cfg.duplex(), cfg.transcriber()) {
         (Some(l), _) => println!("语音：{}（{}），{}，{}", l.model, if l.watch { "音频和屏幕" } else { "仅音频" }, l.url, key(&l.key_env)),
-        (None, Ok(t)) => {
-            let how = if cfg.hears_all() { "直接说话".into() } else { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) };
+        (None, Ok(Some(t))) => {
+            let how = if cfg.hears_all() { "持续聆听".into() } else { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) };
             println!("语音：{how}，{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env))
         }
+        (None, Ok(None)) => println!("语音：无，仅支持文字输入"),
         (None, Err(e)) => println!("语音：{e}"),
     }
     match audio::find_mic(&cfg.audio.microphone) {
@@ -492,7 +555,16 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let testing = wav.is_some() || sim_file.is_some();
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
-    let mut hearing = hearing(&cfg, &http)?;
+    let service = own_service(&cfg, &auth, &http).await?;
+    if let Some(s) = &service {
+        // where it always thinks first, a quick question would be none
+        cfg.model.quick &= !s.thinks;
+        if s.places == wire::Places::Thousandths {
+            // it sees every picture as if it had the same size
+            cfg.provider.small_height = 0;
+        }
+    }
+    let mut hearing = hearing(&cfg, &http).await?;
     if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
         let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
         match names {
@@ -511,6 +583,11 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     // the console this runs in is in front right now; it is never a reason to look at its display
     let view = Arc::new(match &sim {
         Some(s) => displays::View::new(s.displays(), 0),
+        None if face.is_some() => {
+            let all = displays::list();
+            let now = displays::front(&all);
+            displays::View::at_the_mouse(all, now)
+        }
         None => displays::View::new(displays::list(), input::real_foreground()),
     });
     if let Some(s) = &sim {
@@ -519,10 +596,10 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let screens = view.displays().len() > 1;
     let line = Some(match cfg.provider.api {
         config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()).on_one_lane(auth.plan().is_some()),
-        config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
+        config::Api::DeepSeek | config::Api::Custom => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(service),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };
+    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api != config::Api::OpenAi, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En, short_wait: cfg.looks_early(), wipe_step: cfg.wipes_along() };
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -583,6 +660,8 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         patience: ms(cfg.mouse.patience_ms),
         store: store.clone(),
         speed: cfg.mouse.speed,
+        paces: (&cfg.mouse).into(),
+        letter: cfg.keyboard.letter_ms,
         settle: frame::Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) },
         stroke: ms(cfg.mouse.stroke_ms),
         generation: generation.clone(),
@@ -593,15 +672,15 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         hurried: false,
         rested: false,
         drifted: false,
+        notes: Default::default(),
         next: next.clone(),
         follows: false,
         grip: executor::Grip::default(),
         search: false,
-        eager: cfg.provider.twice,
+        eager: cfg.first_look(),
         short: cfg.looks_early(),
-        closer,
+        closer: cfg.provider.precise.then(|| vision.closer(view.clone(), ledger.clone(), log.clone())),
         look: None,
-        pressed: None,
     };
     let (jobs, jobs_rx) = std::sync::mpsc::channel();
     let htx = tx.clone();
@@ -625,7 +704,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             Hearing::Always { live, .. } => println!("语音：{}（{}）", live.model, if live.watch { "音频和屏幕持续传输" } else { "音频持续传输" }),
             Hearing::Held(Some(s)) => println!("语音：按住 {}，{}；也可在终端输入", keys::pretty(&cfg.hotkeys.talk), s.name()),
             Hearing::Held(None) => println!("语音：不可用，请在终端输入"),
-            Hearing::Open(s) => println!("语音：直接说话，{}；没有人说话时不联网", s.name()),
+            Hearing::Open(s) => println!("语音：持续聆听，{}；没有人说话时不联网", s.name()),
         }
         println!("模式：{}", if execute { "执行" } else { "仅记录" });
         #[cfg(windows)]
@@ -651,7 +730,8 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         }
     }
     let shown: Vec<_> = view.displays().iter().map(|d| format!("{}x{} at {},{} {}%", d.w, d.h, d.x, d.y, d.scale)).collect();
-    log.ev("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "provider": cfg.provider.name, "model": cfg.provider.model, "tier": cfg.provider.tier, "effort": cfg.provider.effort, "whole": whole, "execute": execute, "autostart": autostart, "elevated": input::we_are_elevated(), "displays": shown}));
+    log.ev("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "provider": cfg.provider.name, "model": cfg.provider.model, "tier": cfg.provider.tier, "fast_listed": vision.auth.plan().and_then(|p| p.lists_fast(&cfg.provider.model)), "effort": cfg.provider.effort, "whole": whole, "execute": execute, "autostart": autostart, "elevated": input::we_are_elevated(), "displays": shown}));
+    log.ev("settings", cfg.for_the_log());
     if sim.is_none() && screens {
         println!("显示器：{}，跟随前台窗口", view.displays().len());
     }
@@ -756,7 +836,7 @@ async fn command(mut args: Args) -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En };
+            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api != config::Api::OpenAi, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En, short_wait: cfg.looks_early(), wipe_step: cfg.wipes_along() };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }
@@ -766,7 +846,8 @@ async fn command(mut args: Args) -> Result<()> {
             let dir = args.rest.get(1).context("缺少图片目录")?.clone();
             {
                 let auth = authorize(&cfg).await?;
-                bench::run(cfg, auth, prompts, Path::new(&meta), Path::new(&dir), limit).await
+                let service = own_service(&cfg, &auth, &vision::client()?).await?;
+                bench::run(cfg, auth, service, prompts, Path::new(&meta), Path::new(&dir), limit).await
             }
         }
         other => bail!("未知命令 {other}，用 --help 查看用法"),

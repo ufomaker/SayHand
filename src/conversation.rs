@@ -6,10 +6,12 @@
 //! still wants it or not, takes the place of the one before.
 //!
 //! DeepSeek has nothing like that: it remembers nothing, and there is no connection to keep. There every question is a request of its own
-//! that brings along everything said before it, which is kept here. For everybody else this looks like a connection that never breaks.
+//! that brings along everything said before it, which is kept here. For everybody else this looks like a connection that never breaks. The
+//! same goes for the services the user brings along, which speak languages of their own, see `wire`: there what was said is kept as they have it.
 use crate::auth::Auth;
 use crate::config::Provider;
 use crate::log::Log;
+use crate::wire::{Manner, Service};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
 /// OpenAI answers at most sixteen questions at a time on one connection.
@@ -59,6 +61,14 @@ async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, 
     Ok(r)
 }
 
+/// The request ends with whoever waits for its answer, also while nothing has come of it yet.
+async fn wanted(by: &mpsc::UnboundedSender<Value>, went: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::select! {
+        r = went => r,
+        _ = by.closed() => Ok(()),
+    }
+}
+
 /// The message as the service is to get it.
 pub fn as_sent(message: &mut Value) {
     for part in parts(message).into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -76,6 +86,14 @@ fn as_kept(message: &mut Value) {
     if let Some(parts) = parts(message) {
         parts.retain(|p| p.get(ONCE).is_none());
     }
+}
+
+/// The question for a service with a language of its own. `body`: all of it except what was said. `said`: that, one after the other, as the
+/// service has it.
+fn in_its_words(m: &Manner, body: &Value, said: &str) -> Bytes {
+    let (head, rules) = (m.head(body).to_string(), m.rules(body).map(|r| r.to_string()).unwrap_or_default());
+    let between = if rules.is_empty() || said.is_empty() { "" } else { "," };
+    format!("{{\"{}\":[{rules}{between}{said}],{}", m.format.field(), &head[1..]).into()
 }
 
 #[derive(Default)]
@@ -104,19 +122,11 @@ pub struct Line {
     log: Log,
     /// Set for a service that remembers nothing.
     http: Option<(reqwest::Client, Provider)>,
+    /// One that the user has brought along.
+    service: Option<Arc<Service>>,
     /// There is only the lane without a name.
-    single: Arc<AtomicBool>,
+    single: bool,
     state: Arc<Mutex<State>>,
-}
-
-/// Whether an error JSON event reports that the backend does not accept `stream_id`.
-pub fn unsupported_stream_id(v: &Value) -> bool {
-    let has = |obj: &Value| {
-        obj.as_str().is_some_and(|m| m.to_ascii_lowercase().contains("stream_id"))
-            || obj["param"].as_str().is_some_and(|p| p.to_ascii_lowercase().contains("stream_id"))
-            || obj["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("stream_id"))
-    };
-    has(v) || has(&v["error"]) || has(&v["response"]["error"])
 }
 
 /// The answer to one question, piece by piece.
@@ -133,36 +143,30 @@ fn last(kind: &str) -> bool {
 impl Line {
     /// `url`: the address for ordinary requests.
     pub fn new(url: &str, auth: Auth, log: Log) -> Self {
-        Self { url: url.replacen("http", "ws", 1), auth, log, http: None, single: Arc::new(AtomicBool::new(false)), state: Arc::default() }
+        Self { url: url.replacen("http", "ws", 1), auth, log, http: None, service: None, single: false, state: Arc::default() }
     }
 
     /// Without names for the lanes, if that is so.
     pub fn on_one_lane(self, single: bool) -> Self {
-        if self.http.is_none() {
-            self.single.store(single, Ordering::Relaxed);
-        }
-        self
+        Self { single: single && self.http.is_none(), ..self }
     }
 
     pub fn one_lane(&self) -> bool {
-        self.single.load(Ordering::Relaxed)
-    }
-
-    /// Switch from multi-lane to single-lane mode and clear active lanes. Returns true if it transitioned.
-    pub fn fallback_to_single_lane(&self) -> bool {
-        let mut s = self.state.lock().unwrap();
-        if !self.single.swap(true, Ordering::Relaxed) {
-            s.lanes.clear();
-            self.log.ev("line_single_lane_fallback", json!({"number": s.number}));
-            true
-        } else {
-            false
-        }
+        self.single
     }
 
     /// For a service that remembers nothing.
     pub fn telling_all(to: Provider, auth: Auth, log: Log, http: reqwest::Client) -> Self {
-        Self { url: String::new(), auth, log, http: Some((http, to)), single: Arc::new(AtomicBool::new(false)), state: Arc::default() }
+        Self { url: String::new(), auth, log, http: Some((http, to)), service: None, single: false, state: Arc::default() }
+    }
+
+    pub fn service(&self) -> Option<&Arc<Service>> {
+        self.service.as_ref()
+    }
+
+    /// Of all services that remember nothing this one is asked, in its own language.
+    pub fn at_service(self, service: Option<Arc<Service>>) -> Self {
+        Self { service, ..self }
     }
 
     /// The number of the connection, if there is one that can be used now.
@@ -174,7 +178,7 @@ impl Line {
         if s.lanes.is_empty() && s.born.is_some_and(|b| b.elapsed() > OLD) {
             (s.out, s.born) = (None, None);
         }
-        if self.one_lane() && s.lanes.values().any(|l| l.is_closed()) {
+        if self.single && s.lanes.values().any(|l| l.is_closed()) {
             // nobody reads this answer any more. While something still comes of it, it is waited for; otherwise only a new connection is free
             if s.stirred.is_none_or(|t| t.elapsed() > STUCK) {
                 (s.out, s.born) = (None, None);
@@ -271,6 +275,18 @@ impl Line {
         r
     }
 
+    /// Take a new connection for what comes next, if nothing is under way: this one goes by what was allowed when it was made.
+    pub fn replace(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.out.is_none() || !s.lanes.is_empty() {
+                return;
+            }
+            (s.out, s.born) = (None, None);
+        }
+        self.open();
+    }
+
     /// Give this connection up. The next one gets another number.
     pub fn cut(&self) {
         let number = self.state.lock().unwrap().number;
@@ -296,31 +312,18 @@ impl Line {
             return; // from a connection that was given up; without names it would pass for the answer to a newer question
         }
         s.stirred = Some(Instant::now());
-        let is_stream_id_err = matches!(kind.as_str(), "error" | "response.failed") && unsupported_stream_id(&v);
-        let fell_back = is_stream_id_err && !self.single.swap(true, Ordering::Relaxed);
-        if fell_back {
-            self.log.ev("line_single_lane_fallback", json!({"number": number}));
-        }
         // an error may come without a name; it can only be about the one question there is, or about all of them
         let lanes: Vec<String> = match v["stream_id"].as_str() {
             Some(l) => vec![l.into()],
             None => s.lanes.keys().cloned().collect(),
         };
-        let mut txs = Vec::with_capacity(lanes.len());
         for l in lanes {
             if let Some(tx) = s.lanes.get(&l) {
-                txs.push(tx.clone());
+                let _ = tx.send(v.clone());
             }
             if last(&kind) {
                 s.lanes.remove(&l);
             }
-        }
-        if fell_back {
-            s.lanes.clear();
-        }
-        drop(s);
-        for tx in txs {
-            let _ = tx.send(v.clone());
         }
     }
 
@@ -341,17 +344,43 @@ impl Line {
             };
             (before, format!("lane-{}", s.turn))
         };
-        let written = |as_: fn(&mut Value)| new.as_ref().and_then(Value::as_array).into_iter().flatten().map(move |i| {
-            let mut i = i.clone();
-            as_(&mut i);
-            Arc::<str>::from(i.to_string())
-        });
+        let manner = self.service.as_ref().map(|s| s.manner());
+        let written = |as_: fn(&mut Value)| -> Vec<Arc<str>> {
+            let mut all: Vec<Value> = new.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+            all.iter_mut().for_each(as_);
+            let all = match &manner {
+                Some(m) => m.said(&Value::Array(all)),
+                None => all,
+            };
+            all.into_iter().map(|i| i.to_string().into()).collect()
+        };
         // the pictures are put into the request as they are, not read and written again each time
-        let rest = body.to_string();
         let whole = said.iter().cloned().chain(written(as_sent)).collect::<Vec<_>>().join(",");
-        let whole = format!("{{\"input\":[{whole}],{}", &rest[1..]);
         said.extend(written(as_kept));
         let (http, to, me) = (http.clone(), to.clone(), self.clone());
+        if let Some(service) = self.service.clone() {
+            tokio::spawn(async move {
+                let went = async {
+                    let auth = me.auth.header().await?;
+                    let mut answer = service.ask(&http, Some(&auth), |m| in_its_words(m, &body, &whole)).await?;
+                    while let Some(v) = answer.next().await? {
+                        if v["type"] == "response.completed" {
+                            me.keep(number, &v["response"]["id"], service.manner().kept(&v["response"]["kept"]), std::mem::take(&mut said));
+                        }
+                        // nobody waits for it any more: that also ends the request
+                        if tx.send(v).is_err() {
+                            break;
+                        }
+                    }
+                    anyhow::Ok(())
+                };
+                if let Err(e) = wanted(&tx, went).await {
+                    let _ = tx.send(json!({"type": "error", "message": me.auth.redact(&format!("{e:#}"))}));
+                }
+            });
+            return Ok(Answer { lane, events });
+        }
+        let whole = format!("{{\"input\":[{whole}],{}", &body.to_string()[1..]);
         tokio::spawn(async move {
             let went = async {
                 let r = post(&http, &to, &me.auth.header().await?, whole.into()).await?;
@@ -365,7 +394,8 @@ impl Line {
                         let line: Vec<u8> = buf.drain(..=p).collect();
                         let Some(v) = crate::vision::sse_json(&line) else { continue };
                         if v["type"] == "response.completed" {
-                            me.keep(number, &v["response"], std::mem::take(&mut said));
+                            let r = &v["response"];
+                            me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said));
                         }
                         // nobody waits for it any more: that also ends the request
                         if tx.send(v).is_err() {
@@ -375,7 +405,7 @@ impl Line {
                 }
                 anyhow::Ok(())
             };
-            if let Err(e) = went.await {
+            if let Err(e) = wanted(&tx, went).await {
                 let _ = tx.send(json!({"type": "error", "message": me.auth.redact(&format!("{e:#}"))}));
             }
         });
@@ -384,9 +414,9 @@ impl Line {
 
     /// This answer can be gone on from. All of it belongs to the conversation: DeepSeek turns down a request without the thoughts that
     /// led to an earlier step.
-    fn keep(&self, number: u64, answer: &Value, mut said: Vec<Arc<str>>) {
-        let Some(id) = answer["id"].as_str() else { return };
-        said.extend(answer["output"].as_array().into_iter().flatten().map(|i| i.to_string().into()));
+    fn keep(&self, number: u64, id: &Value, answer: Vec<Value>, mut said: Vec<Arc<str>>) {
+        let Some(id) = id.as_str() else { return };
+        said.extend(answer.into_iter().map(|i| i.to_string().into()));
         let mut s = self.state.lock().unwrap();
         if s.number == number {
             s.told.push_back((id.into(), said));
@@ -403,8 +433,7 @@ impl Line {
         }
         let mut s = self.state.lock().unwrap();
         let out = s.out.clone().filter(|_| s.number == number).context("长连接已断开")?;
-        let single = self.one_lane();
-        let lane = if single {
+        let lane = if self.single {
             // what comes back does not say which question it answers
             if !s.lanes.is_empty() {
                 bail!("上一个请求还没有结束");
@@ -424,7 +453,7 @@ impl Line {
         drop(s);
         let b = body.as_object_mut().context("请求格式错误")?;
         b.insert("type".into(), json!("response.create"));
-        if !single {
+        if !self.single {
             b.insert("stream_id".into(), json!(lane));
         }
         b.remove("stream");
@@ -491,6 +520,30 @@ pub mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no connection");
+    }
+
+    /// Whoever pays for every question must not pay for one that nobody waits for any more, even if nothing has come of it yet.
+    #[tokio::test]
+    async fn a_request_ends_with_whoever_waits_for_it() {
+        use tokio::io::AsyncReadExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut to = crate::config::Config::default().named("deepseek").unwrap();
+        to.url = format!("http://{}", server.local_addr().unwrap());
+        let dir = std::env::temp_dir().join(format!("sayhand-called-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = Line::telling_all(to, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap(), crate::vision::client().unwrap());
+        let number = connected(&line).await;
+        let answer = line.ask(number, json!({"model": "m", "input": [{"role": "user", "content": []}]}), None).unwrap();
+        let (mut s, _) = server.accept().await.unwrap();
+        let mut b = vec![];
+        while !String::from_utf8_lossy(&b).contains("\"m\"") {
+            assert!(s.read_buf(&mut b).await.unwrap() > 0);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), s.read_buf(&mut b)).await.is_err(), "it waits for the answer");
+        drop(answer);
+        let end = tokio::time::timeout(Duration::from_secs(3), s.read_buf(&mut b)).await.expect("the request goes on");
+        assert!(matches!(end, Ok(0) | Err(_)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Answers one request after another with these statuses, and counts them.
@@ -649,37 +702,6 @@ pub mod tests {
         let mut c = ask(9, None);
         assert!(c.events.recv().await.is_none() && l.number().is_none());
         assert!(connected(&l).await > n && l.ask(n, json!({}), None).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn stream_id_rejection_falls_back_to_single_lane() {
-        let dir = std::env::temp_dir().join(format!("sayhand-stream-id-fallback-{}", std::process::id()));
-        let (url, mut got) = stand_in(|q| {
-            if q.get("stream_id").is_some() {
-                Some(vec![(0, json!({"type": "error", "status": 400, "error": {"message": "ChatGPT: Unsupported parameter: stream_id"}}))])
-            } else {
-                Some(vec![(0, json!({"type": "response.completed", "response": {"id": "r1", "usage": {"input_tokens": 1, "output_tokens": 1}}}))])
-            }
-        })
-        .await;
-        let l = Line::new(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap());
-        assert!(!l.one_lane());
-        let n = connected(&l).await;
-        let mut first = l.ask(n, json!({"input": 1}), None).unwrap();
-        assert!(!first.lane.is_empty());
-        let e = first.events.recv().await.unwrap();
-        assert_eq!(e["type"], "error");
-        // Allow reader loop in pass_on to finish clearing lanes and flipping single flag.
-        assert!(l.one_lane(), "stream_id rejection must switch Line to single-lane mode");
-        let q1 = got.recv().await.unwrap();
-        assert!(q1.get("stream_id").is_some());
-        let mut second = l.ask(n, json!({"input": 2}), None).unwrap();
-        assert!(second.lane.is_empty(), "follow-up request must use single lane");
-        let e2 = second.events.recv().await.unwrap();
-        assert_eq!(e2["type"], "response.completed");
-        let q2 = got.recv().await.unwrap();
-        assert!(q2.get("stream_id").is_none(), "follow-up request must omit stream_id");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

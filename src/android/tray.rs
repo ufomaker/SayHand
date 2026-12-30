@@ -1,4 +1,9 @@
-//! Android system tray stub (Android has no desktop system tray).
+//! Android tray shim (Android has no desktop system tray; status lives in the foreground notification).
+
+use crate::app::App;
+use std::sync::Arc;
+
+pub fn serve(_app: Arc<App>) {}
 
 pub fn refresh(_h: isize) {}
 

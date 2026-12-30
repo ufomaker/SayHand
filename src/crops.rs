@@ -2,6 +2,7 @@
 //! clearly, a part of the screen has to be sent as a picture of its own. Where to press is always said in pixels of the whole screen.
 use crate::frame::{Frame, FrameStore, encode, resized};
 use crate::replay;
+use crate::wire::GRID;
 use anyhow::Result;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,50 @@ pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {
     let k = (1..MOST / 2).map(fits).fold(0.0, f64::max).min(zoom);
     let side = |n: f64| ((n * k / GRAIN + 1e-6).floor().max(1.0) * GRAIN) as u32;
     (side(w), side(h))
+}
+
+/// The same for a service nobody here knows. What many of them make smaller is a picture of more than 1568 cells of 28x28 pixels, or with a
+/// longer side than that: then where something is on it is no longer where it was. That is Claude's limit, and lower than the others'.
+pub fn for_anybody(w: u32, h: u32, zoom: f64) -> (u32, u32) {
+    const LIMIT: u32 = 1568;
+    const SIDE: f64 = 28.0;
+    let side = |n: u32, k: f64| ((n.max(1) as f64 * k).floor() as u32).max(1);
+    let fits = |k: f64| {
+        let (w, h) = (side(w, k), side(h, k));
+        w.max(h) <= LIMIT && (w as f64 / SIDE).ceil() * (h as f64 / SIDE).ceil() <= LIMIT as f64
+    };
+    // half a percent at a time
+    let mut k = zoom;
+    while !fits(k) {
+        k *= 0.995;
+    }
+    (side(w, k), side(h, k))
+}
+
+/// A picture of this size has been tried with the service: what a screen of 16:9 is sent in at the most.
+pub const TRIED: (u32, u32) = (1722, 966);
+
+/// How large a picture may be so that nobody makes it smaller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limit {
+    /// DeepSeek: it is known what becomes of a picture.
+    Known,
+    /// One of the size `TRIED` arrives there as it was sent.
+    Tried,
+    /// It is not known what the service does to large pictures, or it does make them smaller.
+    Anybody,
+}
+
+impl Limit {
+    /// The largest size for something of this shape, at most `zoom` times as large as it is.
+    pub fn size(self, w: u32, h: u32, zoom: f64) -> (u32, u32) {
+        match self {
+            Self::Known => kept(w, h, zoom),
+            // no side longer than the one that was tried
+            Self::Tried => kept(w, h, zoom.min(TRIED.0 as f64 / w.max(h).max(1) as f64)),
+            Self::Anybody => for_anybody(w, h, zoom),
+        }
+    }
 }
 
 /// One more picture that goes along with the whole screen, for this one question.
@@ -72,6 +117,7 @@ pub struct Whole {
     pub sent: (u32, u32),
     /// Display scaling, 1.0 at 100 %.
     pub scale: f64,
+    pub limit: Limit,
 }
 
 impl Whole {
@@ -82,14 +128,16 @@ impl Whole {
 
     fn view(&self, area: [u32; 4], ring: Option<(i32, i32)>, what: &str) -> View {
         let (w, h) = (area[2] - area[0], area[3] - area[1]);
-        let (size, k) = (kept(w, h, ZOOM), self.k());
+        let (size, k) = (self.limit.size(w, h, ZOOM), self.k());
         let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
         let (x, y) = (on(area[0], k.0), on(area[1], k.1));
+        // whoever counts in thousandths does so on every picture
+        let sides = if self.sent == GRID { GRID } else { size };
         // for one pixel of this picture, so many of the whole one
-        let (a, b) = (w as f64 * k.0 / size.0 as f64, h as f64 * k.1 / size.1 as f64);
+        let (a, b) = (w as f64 * k.0 / sides.0 as f64, h as f64 * k.1 / sides.1 as f64);
         let text = format!(
             "{what} It shows ({x}, {y}) to ({}, {}) of the whole screen below: the point (u, v) on it is ({x} + {a:.3} u, {y} + {b:.3} v) there. x and y in your answer always count on the whole screen. {}x{} pixels:",
-            on(area[2], k.0), on(area[3], k.1), size.0, size.1
+            on(area[2], k.0), on(area[3], k.1), sides.0, sides.1
         );
         View { area, size, ring, text, once: true }
     }
@@ -205,6 +253,34 @@ impl View {
     }
 }
 
+/// The whole picture in this size, with a small red cross where something was pressed, in pixels of the screen. Only this copy has it.
+pub fn crossed(f: &Frame, at: (i32, i32), size: (u32, u32), quality: u8) -> Result<Vec<u8>> {
+    let mut px = f.part([0, 0, f.w, f.h], size)?;
+    let on = |v: i32, to: u32, of: u32| (v as f64 + 0.5) * to as f64 / of as f64;
+    cross(&mut px, size, (on(at.0, size.0, f.w), on(at.1, size.1, f.h)));
+    encode(&px, size, quality)
+}
+
+/// Four short lines that would meet at the point. It stays free itself: what lies there has to be seen.
+fn cross(px: &mut [u8], (w, h): (u32, u32), (cx, cy): (f64, f64)) {
+    const FREE: f64 = 5.0;
+    const END: f64 = 13.0;
+    let reach = END as i32 + 2;
+    for y in (cy as i32 - reach).max(0)..(cy as i32 + reach + 1).min(h as i32) {
+        for x in (cx as i32 - reach).max(0)..(cx as i32 + reach + 1).min(w as i32) {
+            let (dx, dy) = ((x as f64 + 0.5 - cx).abs(), (y as f64 + 0.5 - cy).abs());
+            let (along, across) = (dx.max(dy), dx.min(dy));
+            let color = match () {
+                _ if (FREE..=END).contains(&along) && across <= 1.0 => [0, 0, 230],
+                _ if (FREE - 1.0..=END + 1.0).contains(&along) && across <= 2.0 => [255, 255, 255],
+                _ => continue,
+            };
+            let i = (y as usize * w as usize + x as usize) * 4;
+            px[i..i + 3].copy_from_slice(&color);
+        }
+    }
+}
+
 /// A red ring with a white edge and four short lines that point at its middle, which stays free: what was pressed has to be seen.
 fn ring(px: &mut [u8], (w, h): (u32, u32), (cx, cy): (f64, f64)) {
     const R: f64 = 20.0;
@@ -248,6 +324,49 @@ mod tests {
     }
 
     #[test]
+    fn a_cross_marks_a_place_and_leaves_it_free() {
+        let (w, h) = (60, 40);
+        let mut px = vec![9; (w * h * 4) as usize];
+        cross(&mut px, (w, h), (30.5, 20.5));
+        let at = |x: u32, y: u32| px[((y * w + x) * 4) as usize..][..3].to_vec();
+        for (x, y) in [(30, 10), (30, 30), (20, 20), (40, 20)] {
+            assert_eq!(at(x, y), [0, 0, 230], "({x}, {y})");
+        }
+        for (x, y) in [(30, 20), (28, 22), (22, 12), (30, 3), (59, 20)] {
+            assert_eq!(at(x, y), [9, 9, 9], "({x}, {y})");
+        }
+        // at the edge only a part of it is there
+        cross(&mut px, (w, h), (0.5, 39.5));
+        assert_eq!(px.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn a_picture_that_nobody_makes_smaller() {
+        assert_eq!(for_anybody(1280, 720, 1.0), (1280, 720));
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440), (1080, 1920), (5120, 1440)] {
+            let (a, b) = for_anybody(w, h, 1.0);
+            assert!(a.max(b) <= 1568 && a.div_ceil(28) * b.div_ceil(28) <= 1568, "{a}x{b}");
+            assert!((a as f64 / b as f64 - w as f64 / h as f64).abs() < 0.02 && (a * b > 1_100_000 || a.max(b) > 1550), "{a}x{b} is smaller than it has to be");
+            let (a, b) = Limit::Tried.size(w, h, 1.0);
+            assert!(a.max(b) <= TRIED.0 && a * b <= TRIED.0 * TRIED.1 && (a.max(b) > 1700 || a * b > 1_600_000), "{w}x{h}: {a}x{b}");
+        }
+        assert_eq!((Limit::Tried.size(1920, 1080, 1.0), Limit::Tried.size(2560, 1440, 1.0), Limit::Tried.size(1280, 720, 1.0)), (TRIED, TRIED, kept(1280, 720, 1.0)));
+        // a line of text, enlarged
+        assert_eq!((Limit::Tried.size(1500, 60, ZOOM).0, Limit::Known.size(1500, 60, ZOOM).0), (TRIED.0, 4494));
+    }
+
+    /// Whoever says in thousandths where something is does so on a part of the screen as well.
+    #[test]
+    fn thousandths_on_a_part_of_the_screen() {
+        let v = Whole { sent: GRID, ..DESK }.closer([500, 500, 700, 700]);
+        let on = |at: u32, all: u32| (at as f64 * 1000.0 / all as f64).round();
+        assert!(v.text.contains(&format!("It shows ({}, {}) to ({}, {})", on(v.area[0], 2560), on(v.area[1], 1440), on(v.area[2], 2560), on(v.area[3], 1440))), "{}", v.text);
+        assert!(v.text.ends_with("1000x1000 pixels:") && v.size != GRID, "{}", v.text);
+        // its far corner is the far corner of the part
+        assert!(v.text.contains(&format!("+ {:.3} u", (v.area[2] - v.area[0]) as f64 / 2560.0)), "{}", v.text);
+    }
+
+    #[test]
     fn what_we_send_is_what_it_sees() {
         // what the calculator on their page says about a picture of 1920x1080, and about a screen of 2560x1440 as it is
         assert_eq!((arrives(1920, 1080), arrives(2560, 1440).2), ((1708, 966, 968), 968));
@@ -266,7 +385,7 @@ mod tests {
         }
     }
 
-    const DESK: Whole = Whole { screen: (2560, 1440), sent: (1722, 966), scale: 1.0 };
+    const DESK: Whole = Whole { screen: (2560, 1440), sent: (1722, 966), scale: 1.0, limit: Limit::Known };
 
     /// Work out the point on the whole picture the way the text tells the model to.
     fn told(v: &View, (u, n): (f64, f64)) -> (f64, f64) {
@@ -300,7 +419,7 @@ mod tests {
     #[test]
     fn a_second_look_finds_the_same_place() {
         for (screen, scale) in [((2560, 1440), 1.0), ((3840, 2160), 1.5), ((1366, 768), 1.0), ((1440, 2560), 1.25)] {
-            let w = Whole { screen, sent: kept(screen.0, screen.1, 1.0), scale };
+            let w = Whole { screen, sent: kept(screen.0, screen.1, 1.0), scale, limit: Limit::Known };
             for at in [(700, 80), (3, 5), (w.sent.0 as i32 - 2, w.sent.1 as i32 - 2)] {
                 let v = w.near(at);
                 let (a, b) = (v.area[2] - v.area[0], v.area[3] - v.area[1]);
@@ -322,9 +441,9 @@ mod tests {
         assert!(v[0].text.contains("left part") && v[1].text.contains("right part") && v[0].text.contains("(0, 0) to"), "{}", v[0].text);
         // they show things much larger than the whole picture does, or they are not sent
         assert!(v[0].size.0 as f64 / v[0].area[2] as f64 > 0.9);
-        let small = Whole { screen: (1366, 768), sent: kept(1366, 768, 1.0), scale: 1.0 };
+        let small = Whole { screen: (1366, 768), sent: kept(1366, 768, 1.0), scale: 1.0, limit: Limit::Known };
         assert!(small.halves().is_empty());
-        let upright = Whole { screen: (1440, 2560), sent: kept(1440, 2560, 1.0), scale: 1.0 };
+        let upright = Whole { screen: (1440, 2560), sent: kept(1440, 2560, 1.0), scale: 1.0, limit: Limit::Known };
         assert!(upright.halves()[0].text.contains("upper part"));
     }
 

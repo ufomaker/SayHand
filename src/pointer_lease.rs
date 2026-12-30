@@ -19,6 +19,9 @@ struct State {
     hold: Hold,
     home: Point,
     moved: Option<Instant>,
+    /// The last click or turn of the wheel, and the last key. Which key is not known here.
+    clicked: Option<Instant>,
+    typed: Option<Instant>,
 }
 
 /// What the hook has to do with one real mouse event.
@@ -34,7 +37,7 @@ pub struct Lease(Mutex<State>, AtomicBool);
 
 impl Default for Lease {
     fn default() -> Self {
-        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None }), AtomicBool::new(false))
+        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None, clicked: None, typed: None }), AtomicBool::new(false))
     }
 }
 
@@ -42,6 +45,12 @@ impl Lease {
     /// The user moved the real mouse less than `gap` ago.
     pub fn in_use(&self, gap: Duration) -> bool {
         self.0.lock().unwrap().moved.is_some_and(|t| t.elapsed() < gap)
+    }
+
+    /// The user has clicked or turned the wheel less than `mouse` ago, or pressed a key less than `keys` ago.
+    pub fn just_used(&self, mouse: Duration, keys: Duration) -> bool {
+        let s = self.0.lock().unwrap();
+        s.clicked.is_some_and(|t| t.elapsed() < mouse) || s.typed.is_some_and(|t| t.elapsed() < keys)
     }
 
     /// `cursor` is read only after the user's movement is being held back, so no movement gets lost.
@@ -91,7 +100,13 @@ impl Lease {
         home
     }
 
-    // ---- called by the mouse hook for real events only ----
+    // ---- called by the hooks for real events only ----
+
+    /// With a key, or with the mouse.
+    pub fn touched(&self, key: bool, now: Instant) {
+        let mut s = self.0.lock().unwrap();
+        *if key { &mut s.typed } else { &mut s.clicked } = Some(now);
+    }
 
     pub fn on_move(&self, d: Point, now: Instant) -> Verdict {
         let mut s = self.0.lock().unwrap();
@@ -111,6 +126,7 @@ impl Lease {
     /// dropped. While we may have a button down the pointer stays; the executor gives it back within milliseconds.
     pub fn on_press(&self, now: Instant) -> Verdict {
         let mut s = self.0.lock().unwrap();
+        s.clicked = Some(now);
         match s.hold {
             Hold::Free => return Verdict::default(),
             Hold::Borrowed(until) if now < until => return Verdict { hide: true, warp: None },

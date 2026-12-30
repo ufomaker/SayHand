@@ -54,14 +54,16 @@ fn tier_factor(tier: &str) -> f64 {
 }
 
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
+    // some say themselves what it has cost
+    if let Some(usd) = usage["cost"].as_f64() {
+        return usd;
+    }
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).unwrap_or(&Value::Null);
-    let output = usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).unwrap_or(&Value::Null);
-    let d = usage.get("input_tokens_details").or_else(|| usage.get("prompt_tokens_details")).unwrap_or(&Value::Null);
+    let d = &usage["input_tokens_details"];
     let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
     let p = price(model, own);
-    let plain = (n(input) - cached - write).max(0.0);
-    (plain * p[0] + cached * p[1] + write * p[2] + n(output) * p[3]) / 1e6 * tier_factor(tier)
+    let plain = n(&usage["input_tokens"]) - cached - write;
+    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]) * p[3]) / 1e6 * tier_factor(tier)
 }
 
 /// About 3700 input tokens with a screenshot, 500 without; used until the real usage arrives.
@@ -89,11 +91,10 @@ struct Inner {
 impl Inner {
     /// On another day nothing has been spent yet. Asked before every look at a limit: once it is reached, nothing is booked any more that
     /// would show that the day is over.
-    fn roll_day(&mut self) {
+    fn new_day(&mut self) {
         let day = today();
         if self.day != day {
-            self.day = day;
-            self.today = 0.0;
+            (self.day, self.today) = (day, 0.0);
         }
     }
 }
@@ -114,57 +115,14 @@ fn today() -> String {
 /// From this size on the days that are over are summed up.
 const LARGE: u64 = 1 << 20;
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn try_flock_posix(file: &File, exclusive: bool) -> Result<bool> {
-    use std::os::fd::AsRawFd;
-    const LOCK_SH: i32 = 1;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    let op = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
-    loop {
-        // SAFETY: `file.as_raw_fd()` is a valid open descriptor for the duration of this call.
-        let rc = unsafe { flock(file.as_raw_fd(), op) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = std::io::Error::last_os_error();
-        match err.kind() {
-            std::io::ErrorKind::Interrupted => continue,
-            std::io::ErrorKind::WouldBlock => return Ok(false),
-            _ => return Err(err.into()),
-        }
-    }
-}
-
 /// Replace the entries of each past day by one line with their sum. The totals the limits rely on stay the same. Left alone while another
 /// process has the ledger open.
 fn sum_up(path: &Path, today: &str) -> Result<()> {
+    const SHARE_READ: u32 = 1;
     let mut text = String::new();
     #[cfg(windows)]
-    let mut file = {
-        const SHARE_READ: u32 = 1;
-        OpenOptions::new().read(true).share_mode(SHARE_READ).open(path)?
-    };
-    #[cfg(target_os = "macos")]
-    let mut file = {
-        let f = OpenOptions::new().read(true).open(path)?;
-        if !crate::macos::crypto_bridge::try_flock(&f, true)? {
-            anyhow::bail!("ledger is in use by another handle");
-        }
-        f
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut file = {
-        let f = OpenOptions::new().read(true).open(path)?;
-        if !try_flock_posix(&f, true)? {
-            anyhow::bail!("ledger is in use by another handle");
-        }
-        f
-    };
-    #[cfg(not(any(windows, unix)))]
+    let mut file = OpenOptions::new().read(true).share_mode(SHARE_READ).open(path)?;
+    #[cfg(not(windows))]
     let mut file = OpenOptions::new().read(true).open(path)?;
     file.read_to_string(&mut text)?;
     let (mut days, mut rest) = (std::collections::BTreeMap::<String, (f64, u64)>::new(), String::new());
@@ -205,10 +163,6 @@ impl Ledger {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        #[cfg(target_os = "macos")]
-        let _ = crate::macos::crypto_bridge::try_flock(&file, false);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let _ = try_flock_posix(&file, false);
         let inner = Inner { file, total, today: spent_today, day, held: 0.0, run: 0.0, by: HashMap::new(), worth: 0.0 };
         Ok(Self { inner: Arc::new(Mutex::new(inner)), budget, price, plan: false })
     }
@@ -220,7 +174,7 @@ impl Ledger {
 
     pub fn charge(&self, kind: &str, usd: f64, info: Value) {
         let mut i = self.inner.lock().unwrap();
-        i.roll_day();
+        i.new_day();
         i.total += usd;
         i.today += usd;
         i.run += usd;
@@ -234,7 +188,7 @@ impl Ledger {
     pub fn hold(&self, model: &str, tier: &str, images: usize) -> Option<Hold> {
         let est = if self.plan { 0.0 } else { estimate(model, &self.price, tier, images) };
         let mut i = self.inner.lock().unwrap();
-        i.roll_day();
+        i.new_day();
         let over = |limit: f64, spent: f64| limit > 0.0 && spent + i.held + est > limit;
         if over(self.budget.daily_usd, i.today) || over(self.budget.total_usd, i.total) {
             return None;
@@ -246,7 +200,7 @@ impl Ledger {
 
     pub fn exhausted(&self) -> bool {
         let mut i = self.inner.lock().unwrap();
-        i.roll_day();
+        i.new_day();
         let b = &self.budget;
         (b.daily_usd > 0.0 && i.today >= b.daily_usd) || (b.total_usd > 0.0 && i.total >= b.total_usd)
     }
@@ -264,7 +218,7 @@ impl Ledger {
     /// (this run, today, whole ledger)
     pub fn spent(&self) -> (f64, f64, f64) {
         let mut i = self.inner.lock().unwrap();
-        i.roll_day();
+        i.new_day();
         (i.run, i.today, i.total)
     }
 }
@@ -299,64 +253,6 @@ impl Drop for Hold {
     }
 }
 
-/// Read-only spend breakdown from `costs.jsonl`, never locking out an active `Ledger`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Summary {
-    pub total_usd: f64,
-    pub openai_usd: f64,
-    pub deepseek_usd: f64,
-    pub today_usd: f64,
-    pub openai_today_usd: f64,
-    pub deepseek_today_usd: f64,
-    pub has_compacted_days: bool,
-}
-
-pub fn summary(path: &Path, since: Option<&str>, today: &str) -> Summary {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Summary::default();
-    };
-    let since = since.map(str::trim).filter(|s| !s.is_empty());
-    let mut out = Summary::default();
-    for l in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
-        let day = v["at"].as_str().and_then(|a| a.get(..10)).unwrap_or("");
-        if let Some(s) = since
-            && day < s
-        {
-            continue;
-        }
-        let usd = v["usd"].as_f64().unwrap_or(0.0);
-        if !usd.is_finite() {
-            continue;
-        }
-        let is_day = v["kind"].as_str() == Some("day");
-        if is_day {
-            out.has_compacted_days = true;
-        }
-        let is_deepseek = v["info"]["model"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("deepseek"));
-        out.total_usd += usd;
-        if is_deepseek {
-            out.deepseek_usd += usd;
-        } else {
-            out.openai_usd += usd;
-        }
-        if day == today {
-            out.today_usd += usd;
-            if is_deepseek {
-                out.deepseek_today_usd += usd;
-            } else {
-                out.openai_today_usd += usd;
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-pub fn sum_up_for_test(path: &Path, today: &str) -> Result<()> {
-    sum_up(path, today)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,25 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_of_a_day_ends_with_the_day() {
-        let p = std::env::temp_dir().join(format!("sayhand-ledger-midnight-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
-        l.charge("model", 2.0, json!({}));
-        let yesterday = || l.inner.lock().unwrap().day = "2026-01-01".into();
-        assert!(l.exhausted() && l.hold("gpt-6.1-terra", "fast", 1).is_none());
-        yesterday();
-        assert!(!l.exhausted());
-        l.inner.lock().unwrap().today = 2.0;
-        yesterday();
-        drop(l.hold("gpt-6.1-terra", "fast", 1).expect("it is another day"));
-        l.inner.lock().unwrap().today = 2.0;
-        yesterday();
-        assert_eq!(l.spent().1, 0.0);
-        std::fs::remove_file(&p).unwrap();
-    }
-
-    #[test]
     fn deepseek_takes_twice_as_much_at_busy_times() {
         let at = |s: &str| known_at("deepseek-flash", s.parse().unwrap()).unwrap();
         assert_eq!(at("2026-12-24T00:59:59Z"), [0.15, 0.003, 0.15, 0.6]);
@@ -408,7 +285,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let one = estimate("gpt-6.1-terra", &Price::default(), "fast", 1);
-        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
+        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0 }, Price::default()).unwrap();
         let a = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         let b = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
@@ -417,8 +294,28 @@ mod tests {
         assert!((l.spent().0 - one).abs() < 1e-12);
         l.charge("transcribe", 1.0, json!({}));
         assert!((l.model() - one).abs() < 1e-12, "without what the listener cost");
-        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
+        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0 }, Price::default()).unwrap();
         assert!(again.exhausted());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn the_limit_of_a_day_ends_with_the_day() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-midnight-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0 }, Price::default()).unwrap();
+        l.charge("model", 2.0, json!({}));
+        let yesterday = || l.inner.lock().unwrap().day = "2026-01-01".into();
+        assert!(l.exhausted() && l.hold("gpt-6.1-terra", "fast", 1).is_none());
+        yesterday();
+        assert!(!l.exhausted());
+        // whoever asks first
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        drop(l.hold("gpt-6.1-terra", "fast", 1).expect("it is another day"));
+        l.inner.lock().unwrap().today = 2.0;
+        yesterday();
+        assert_eq!(l.spent().1, 0.0);
         std::fs::remove_file(&p).unwrap();
     }
 
@@ -426,7 +323,7 @@ mod tests {
     fn requests_on_the_plan_cost_nothing_but_are_written_down() {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-plan-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap().on_plan(true);
+        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0 }, Price::default()).unwrap().on_plan(true);
         let (a, b) = (l.hold("gpt-6.1-terra", "fast", 1).unwrap(), l.hold("gpt-6.1-terra", "fast", 1).unwrap());
         a.settle(0.0, json!({"worth": 0.007}));
         drop(b);
@@ -457,60 +354,5 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"entries\":2"));
         std::fs::remove_file(&p).unwrap();
-    }
-
-    #[test]
-    fn summary_reads_mixed_providers_since_and_compacted_days() {
-        let p = std::env::temp_dir().join(format!("sayhand-ledger-summary-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        assert_eq!(summary(&p, None, "2026-12-29"), Summary::default());
-
-        let lines = [
-            json!({"at": "2026-12-01", "kind": "day", "usd": 1.25, "entries": 4}),
-            json!({"at": "2026-12-20T10:00:00.000", "kind": "model", "usd": 0.5, "info": {"model": "gpt-6.1-terra"}}),
-            json!({"at": "2026-12-20T11:00:00.000", "kind": "model", "usd": 0.2, "info": {"model": "deepseek-flash"}}),
-            json!({"at": "2026-12-29T09:00:00.000", "kind": "model", "usd": 0.3, "info": {"model": "gpt-6.1-terra"}}),
-            json!({"at": "2026-12-29T10:00:00.000", "kind": "transcribe", "usd": 0.1, "info": {"model": "deepseek-asr"}}),
-        ]
-        .iter()
-        .map(|v| format!("{v}\n"))
-        .collect::<String>();
-        std::fs::write(&p, lines).unwrap();
-
-        let all = summary(&p, None, "2026-12-29");
-        assert!(all.has_compacted_days);
-        assert!((all.total_usd - 2.35).abs() < 1e-9);
-        assert!((all.openai_usd - 2.05).abs() < 1e-9);
-        assert!((all.deepseek_usd - 0.30).abs() < 1e-9);
-        assert!((all.today_usd - 0.40).abs() < 1e-9);
-        assert!((all.openai_today_usd - 0.30).abs() < 1e-9);
-        assert!((all.deepseek_today_usd - 0.10).abs() < 1e-9);
-
-        let recent = summary(&p, Some("2026-12-20"), "2026-12-29");
-        assert!(!recent.has_compacted_days);
-        assert!((recent.total_usd - 1.10).abs() < 1e-9);
-        assert!((recent.openai_usd - 0.80).abs() < 1e-9);
-        assert!((recent.deepseek_usd - 0.30).abs() < 1e-9);
-
-        std::fs::remove_file(&p).unwrap();
-    }
-
-    #[test]
-    fn token_cost_accepts_chat_completions_usage_shape() {
-        let price = Price { input: 2.0, cached: 0.5, written: 0.0, output: 8.0 };
-        let resp_usage = json!({
-            "input_tokens": 1000,
-            "input_tokens_details": {"cached_tokens": 400},
-            "output_tokens": 250
-        });
-        let chat_usage = json!({
-            "prompt_tokens": 1000,
-            "prompt_tokens_details": {"cached_tokens": 400},
-            "completion_tokens": 250
-        });
-        let expected = (600.0 * 2.0 + 400.0 * 0.5 + 250.0 * 8.0) / 1e6;
-        assert!((token_cost("custom-model", &price, "", &resp_usage) - expected).abs() < 1e-12);
-        assert!((token_cost("custom-model", &price, "", &chat_usage) - expected).abs() < 1e-12);
-        assert!(token_cost("custom-model", &price, "", &chat_usage) > 0.0);
     }
 }

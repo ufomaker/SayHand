@@ -1,6 +1,17 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.28` / `versionCode=35` 已构建完成，待手机重连装机，未推送）
+## 当前状态（Android `android-v0.3.0-parity` 方向 A Stage 1 完成，未合并未推送）
+- **已完成 Stage 1：Android Rust 核心 1:1 统一至上游 Windows `v0.3.0` (`b4b66d0`)**：
+  - 合入 `upstream/main` (`b4b66d0`)，26 处冲突全部按 1:1 口径解决；
+  - 删除 `src/gemini_live.rs`、`src/minicpm_duplex.rs` 与旧版 `src/android/{agent_loop,voice,settings,account,quota_bridge}.rs`；
+  - 重写统一 Android 桥接层 `src/android/{ball,tray,input,annotate_window,capture,displays,settings_window,runtime,jni_bridge,self_check}.rs`，直接托管上游 `crate::app::App` + `crate::agent::Agent` + `assets/settings.html`；
+  - 验证：`cargo check --lib --target aarch64-linux-android` **0 errors**（4 warnings，3.53s）。
+- **下一步（Stage 2–3）**：重构精简 Kotlin 适配层（新增 `SayHandActionBridge.kt`，重写 WebView 版 `SettingsActivity.kt`，更新 `SayHandCore.kt`/`VoiceForegroundService.kt`/`MainActivity.kt`/`FloatingBallService.kt`，删除 `AgentRunner.kt`/`ModelPresets.kt`/`MiniCpmAudioPlayer.kt`）。
+- **后续（Stage 4）**：升版 `1.0.29 (vc36)`，验证 `cargo check --bin sayhand` + `PROFILE=release ./scripts/build-android.sh`，若真机重连则装机截屏核验，最终本地合并回 `android-port`（未授权不推送）。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.28` / `versionCode=35` 已构建完成，待手机重连装机，未推送）
 - **移除 Android 硬性步数上限与 180 秒单任务超时（对齐 Windows/Mac，`v1.0.28`, `versionCode=35`）**：
   - `AgentRunner.kt`：`DEFAULT_MAX_STEPS` `12 -> 0`（`0` = 不设上限）；移除 `MAX_TASK_DURATION_MS = 180_000L` 超时中断；`startHybridEscalation` / `startInternal` 不再 `coerceIn(1, 12)` / `coerceIn(1, 30)`（`planOnly` 仍保持 `1` 步）；循环改为 `while (maxSteps == 0 || step < maxSteps)`；安全兜底保持不变（用户接管/喊停、连点同位置 3 次原地卡死检测、`done`/`fail`、预算上限）。
   - `MainActivity.kt` / `FloatingBallService.kt` / `AgentRunner.kt`：不限步数时显示 `第 X 步`，不再显示 `X/0`。

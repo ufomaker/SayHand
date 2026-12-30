@@ -57,6 +57,32 @@ impl Resampler {
     }
 }
 
+/// The same for sound that comes bit by bit.
+pub struct Slower(Option<Resampler>);
+
+impl Slower {
+    pub fn to(rate: u32) -> Self {
+        Self((rate != RATE).then(|| Resampler::new(RATE, rate)))
+    }
+
+    pub fn feed(&mut self, sound: &[i16]) -> Vec<i16> {
+        let Some(r) = &mut self.0 else { return sound.into() };
+        let mut out = vec![];
+        r.feed(&sound.iter().map(|&s| s as f32 / 32768.0).collect::<Vec<_>>(), &mut out);
+        out.into_iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
+    }
+}
+
+/// The same sound with so many samples a second.
+pub fn at_rate(sound: &[i16], rate: u32) -> Vec<i16> {
+    if rate == RATE {
+        return sound.into();
+    }
+    // the last samples need some after them
+    let all: Vec<i16> = sound.iter().copied().chain(std::iter::repeat_n(0, HALF)).collect();
+    Slower::to(rate).feed(&all)
+}
+
 /// Turns interleaved samples into finished chunks.
 pub(crate) struct Chunker {
     rs: Option<Resampler>,
@@ -94,8 +120,12 @@ impl Chunker {
 /// Minimal RIFF reader: PCM16 only, any rate and channel count.
 pub fn read_wav(path: &Path) -> Result<Vec<Vec<i16>>> {
     let b = std::fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    wav_chunks(&b).with_context(|| path.display().to_string())
+}
+
+pub fn wav_chunks(b: &[u8]) -> Result<Vec<Vec<i16>>> {
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        bail!("{} 不是 wav", path.display());
+        bail!("不是 wav");
     }
     let (mut i, mut fmt, mut out) = (12, None, vec![]);
     while i + 8 <= b.len() {
@@ -340,6 +370,32 @@ pub fn measure(min: Duration, max: Duration, show: impl FnMut(&[Heard])) -> Vec<
     listen(running.collect(), min, max, show)
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_PCM_TX: std::sync::OnceLock<std::sync::Mutex<Option<UnboundedSender<Vec<i16>>>>> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_PCM_LEVEL: std::sync::OnceLock<std::sync::Mutex<Option<Arc<dyn Fn(AudioEv) + Send + Sync>>>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn android_push_pcm(samples: &[i16]) {
+    if samples.is_empty() {
+        return;
+    }
+    let tx = ANDROID_PCM_TX.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|g| g.clone());
+    if let Some(tx) = tx {
+        let mut i = 0;
+        while i < samples.len() {
+            let end = (i + CHUNK).min(samples.len());
+            let chunk = samples[i..end].to_vec();
+            let lvl = peak(&chunk);
+            if let Some(cb) = ANDROID_PCM_LEVEL.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|g| g.clone()) {
+                cb(AudioEv::Level(lvl));
+            }
+            let _ = tx.send(chunk);
+            i = end;
+        }
+    }
+}
+
 pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) + Send + 'static) -> Result<Capture> {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
@@ -362,17 +418,42 @@ pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) +
             });
         }
         Source::Mic(want) => {
-            let (first_tx, first) = channel();
-            let want = want.clone();
-            // the stream is opened, kept and closed on its own thread
-            std::thread::spawn(move || {
-                let open = |raw| {
-                    let (dev, info) = find_mic(&want)?;
-                    Ok((open(&dev, raw)?, info))
-                };
-                mic_loop(open, &tx, &on, &s2, first_tx)
-            });
-            first.recv().context("麦克风线程退出")??;
+            #[cfg(target_os = "android")]
+            {
+                let _ = want;
+                let on_m = std::sync::Mutex::new(on);
+                *ANDROID_PCM_LEVEL.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some(Arc::new(move |ev| {
+                    if let Ok(f) = on_m.lock() {
+                        f(ev);
+                    }
+                }));
+                *ANDROID_PCM_TX.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some(tx);
+                std::thread::spawn(move || {
+                    while !s2.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    if let Ok(mut g) = ANDROID_PCM_TX.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = ANDROID_PCM_LEVEL.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                        *g = None;
+                    }
+                });
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let (first_tx, first) = channel();
+                let want = want.clone();
+                // the stream is opened, kept and closed on its own thread
+                std::thread::spawn(move || {
+                    let open = |raw| {
+                        let (dev, info) = find_mic(&want)?;
+                        Ok((open(&dev, raw)?, info))
+                    };
+                    mic_loop(open, &tx, &on, &s2, first_tx)
+                });
+                first.recv().context("麦克风线程退出")??;
+            }
         }
     }
     Ok(Capture { stop })
