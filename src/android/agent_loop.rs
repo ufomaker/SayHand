@@ -29,9 +29,10 @@ use base64::Engine;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -56,6 +57,7 @@ const CLEARING_SHARE: f64 = 0.85;
 const KEEP_TOKENS_OPENAI: u64 = 32_000;
 const KEEP_TOKENS_DEEPSEEK: u64 = 48_000;
 const WS_CONNECT_WAIT: Duration = Duration::from_millis(1200);
+const SESSION_IDLE_RESET: Duration = Duration::from_secs(180);
 const MAX_UI_TREE_CHARS: usize = 1000;
 const MAX_ACT_STEPS: usize = 5;
 
@@ -196,6 +198,7 @@ pub struct StepResponse {
     pub encode_ms: u64,
     pub ws_wait_ms: u64,
     pub model_ms: u64,
+    pub first_step_ms: u64,
     pub sent_w: u32,
     pub sent_h: u32,
     pub native_w: u32,
@@ -218,6 +221,7 @@ pub struct StepResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precise_moved: Option<[i32; 2]>,
     pub tokens_used: u64,
+    pub cached_tokens: u64,
     pub error: String,
 }
 
@@ -237,6 +241,7 @@ impl StepResponse {
             encode_ms: 0,
             ws_wait_ms: 0,
             model_ms: 0,
+            first_step_ms: 0,
             sent_w: 0,
             sent_h: 0,
             native_w: 0,
@@ -255,6 +260,7 @@ impl StepResponse {
             off_lane_think: false,
             precise_moved: None,
             tokens_used: 0,
+            cached_tokens: 0,
             error: settings::redact_text(&msg),
         }
     }
@@ -285,6 +291,7 @@ struct SessionState {
     last_response_id: Option<String>,
     last_call_id: Option<String>,
     last_lane: Option<String>,
+    last_activity_at: Option<Instant>,
     tokens_used: u64,
     cleared_warned: bool,
     /// Enlarged crop requested by the model via `look_closer` (in `sent` coordinates).
@@ -313,6 +320,7 @@ impl Default for SessionState {
             last_response_id: None,
             last_call_id: None,
             last_lane: None,
+            last_activity_at: None,
             tokens_used: 0,
             cleared_warned: false,
             pending_closer: None,
@@ -336,28 +344,107 @@ impl SessionState {
         self.last_response_id = None;
         self.last_call_id = None;
         self.last_lane = None;
+        self.last_activity_at = None;
         self.tokens_used = 0;
         self.cleared_warned = false;
     }
 
-    fn reset_task(&mut self) {
-        self.reset_conversation();
+    fn reset_task_keep_conversation(&mut self) {
         self.pending_closer = None;
         self.last_tap_native = None;
         self.last_action_start = None;
         self.pre_action_frame = None;
         self.not_there.clear();
     }
+
+    fn reset_task(&mut self) {
+        self.reset_conversation();
+        self.reset_task_keep_conversation();
+    }
+}
+
+struct StreamQueueState {
+    events: VecDeque<String>,
+    closed: bool,
+    emitted_step: bool,
+}
+
+struct StreamChannel {
+    state: Mutex<StreamQueueState>,
+    cv: Condvar,
+}
+
+impl StreamChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StreamQueueState {
+                events: VecDeque::new(),
+                closed: false,
+                emitted_step: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn push_event(&self, json_str: String, is_step: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return;
+            }
+            if is_step {
+                st.emitted_step = true;
+            }
+            st.events.push_back(json_str);
+            self.cv.notify_one();
+        }
+    }
+
+    fn has_emitted_step(&self) -> bool {
+        self.state.lock().map(|st| st.emitted_step).unwrap_or(false)
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn poll(&self, timeout: Duration) -> String {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ev) = st.events.pop_front() {
+            return ev;
+        }
+        if st.closed {
+            return r#"{"type":"closed"}"#.into();
+        }
+        let (mut st, _) = self
+            .cv
+            .wait_timeout_while(st, timeout, |s| s.events.is_empty() && !s.closed)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ev) = st.events.pop_front() {
+            ev
+        } else if st.closed {
+            r#"{"type":"closed"}"#.into()
+        } else {
+            r#"{"type":"timeout"}"#.into()
+        }
+    }
 }
 
 static STEP_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CANCEL: OnceLock<Mutex<Option<(u64, oneshot::Sender<()>)>>> = OnceLock::new();
+static ACTIVE_STREAM: OnceLock<Mutex<Option<(u64, Arc<StreamChannel>)>>> = OnceLock::new();
 static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static SHARED_LEDGER: OnceLock<Mutex<(String, Ledger)>> = OnceLock::new();
 static SESSION: OnceLock<Mutex<SessionState>> = OnceLock::new();
 
 fn cancel_slot() -> &'static Mutex<Option<(u64, oneshot::Sender<()>)>> {
     ACTIVE_CANCEL.get_or_init(|| Mutex::new(None))
+}
+
+fn stream_slot() -> &'static Mutex<Option<(u64, Arc<StreamChannel>)>> {
+    ACTIVE_STREAM.get_or_init(|| Mutex::new(None))
 }
 
 fn session_slot() -> &'static Mutex<SessionState> {
@@ -531,10 +618,13 @@ fn latest_history_entry(history_json: &str) -> String {
 }
 
 /// Compact delta text when continuing an existing WS `previous_response_id` session,
-/// avoiding re-sending full prior history every turn.
+/// avoiding re-sending full prior history every turn while keeping `instructions` 100% static.
 fn compact_ws_delta_text(
     task: &str,
     step: u32,
+    max_steps: u32,
+    sent: (u32, u32),
+    native: (u32, u32),
     is_hybrid_escalation: bool,
     history_json: &str,
     ui_tree_text: &str,
@@ -543,7 +633,18 @@ fn compact_ws_delta_text(
 ) -> String {
     let last_step = latest_history_entry(history_json);
     let mut parts = Vec::new();
-    if step == 1 || is_hybrid_escalation {
+    parts.push(format!(
+        "当前步骤：第 {step}/{max_steps} 步；截图分辨率：{}x{}（右下角({},{})，真机 {}x{}）。",
+        sent.0,
+        sent.1,
+        sent.0.saturating_sub(1),
+        sent.1.saturating_sub(1),
+        native.0,
+        native.1
+    ));
+    if step == 1 && !is_hybrid_escalation && last_step.is_empty() {
+        parts.push(format!("【新任务】用户指令：{task}"));
+    } else if step == 1 || is_hybrid_escalation {
         parts.push(format!("用户指令：{task}"));
     }
     if !last_step.is_empty() {
@@ -570,9 +671,24 @@ pub fn cancel_current_step() {
     {
         let _ = tx.send(());
     }
+    if let Ok(mut g) = stream_slot().lock()
+        && let Some((_, ch)) = g.take()
+    {
+        ch.close();
+    }
 }
 
-/// Resets per-task conversation state (called when a new task begins or finishes).
+/// Starts a new task while preserving the active WS `previous_response_id` session if still warm.
+pub fn begin_new_task_session() {
+    if let Ok(mut s) = session_slot().lock() {
+        if s.last_activity_at.is_some_and(|t| t.elapsed() > SESSION_IDLE_RESET) {
+            s.reset_conversation();
+        }
+        s.reset_task_keep_conversation();
+    }
+}
+
+/// Resets per-task conversation state (called on manual stop, hybrid isolation, or fatal reset).
 pub fn reset_agent_session() {
     if let Ok(mut s) = session_slot().lock() {
         s.reset_task();
@@ -800,12 +916,9 @@ pub fn is_sensitive_action(reason: &str, target_text: &str) -> bool {
     true
 }
 
-fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32) -> String {
-    format!(
-        "你是 SayHand 安卓手机操作助手，正在替用户完成一项手机操作任务。\n\
-当前步骤：第 {step}/{max_steps} 步。\n\
-你看到的截图分辨率是 {sw}x{sh}（左上角为 (0,0)，右下角为 ({sw_m},{sh_m})），对应手机真实屏幕 {nw}x{nh}。\n\
-所有坐标 (x, y, x1, y1, x2, y2, x0, y0) 请严格按截图分辨率 {sw}x{sh} 填写，程序会自动换算到真实屏幕像素。\n\
+fn system_prompt() -> &'static str {
+    "你是 SayHand 安卓手机操作助手，正在替用户完成一项手机操作任务。\n\
+所有坐标 (x, y, x1, y1, x2, y2, x0, y0) 请严格按每条消息中给出的截图分辨率填写，程序会自动换算到真实屏幕像素。\n\
 如果同时提供了无障碍节点摘要，可用来辅助确认按钮文字与位置；但以截图画面为准。\n\
 \n\
 规则：\n\
@@ -819,14 +932,7 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
 8. 连续多次同区域点击无变化时，必须换策略（滑动查找、返回上一页或 fail 说明原因）。\n\
 9. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
 10. 涉及支付、转账、永久删除、注销、卸载、发送不可撤回消息时，必须停止并调用 fail 说明需要用户手动确认。\n\
-11. reason/summary/text/target 均用简短中文。",
-        sw = sent.0,
-        sh = sent.1,
-        sw_m = sent.0.saturating_sub(1),
-        sh_m = sent.1.saturating_sub(1),
-        nw = native.0,
-        nh = native.1,
-    )
+11. reason/summary/text/target 均用简短中文。"
 }
 
 fn responses_tools() -> Value {
@@ -1099,6 +1205,10 @@ fn chat_tools() -> Value {
 
 fn user_message_text(
     task: &str,
+    step: u32,
+    max_steps: u32,
+    sent: (u32, u32),
+    native: (u32, u32),
     history_json: &str,
     ui_tree_text: &str,
     meanwhile_note: &str,
@@ -1115,7 +1225,15 @@ fn user_message_text(
         }
         _ => String::from("\n已执行步骤：无（这是第一步）。\n"),
     };
-    let mut out = format!("用户指令：{task}\n{hist}");
+    let mut out = format!(
+        "当前步骤：第 {step}/{max_steps} 步；截图分辨率：{}x{}（左上角(0,0)，右下角({},{})，对应真机 {}x{}）。\n用户指令：{task}\n{hist}",
+        sent.0,
+        sent.1,
+        sent.0.saturating_sub(1),
+        sent.1.saturating_sub(1),
+        native.0,
+        native.1,
+    );
     let note = meanwhile_note.trim();
     if !note.is_empty() {
         out.push_str(&format!("\n【用户执行中补充】：{note}\n"));
@@ -1399,6 +1517,171 @@ pub fn parse_decision_or_steps(
     Ok((dec, steps))
 }
 
+fn decision_is_sensitive(d: &AndroidDecision) -> bool {
+    match d {
+        AndroidDecision::Tap { target, reason, .. } => is_sensitive_action(reason, target),
+        AndroidDecision::LongPress { reason, .. } => is_sensitive_action(reason, ""),
+        AndroidDecision::Swipe { reason, .. } => is_sensitive_action(reason, ""),
+        AndroidDecision::InputText { text, reason, .. } => is_sensitive_action(reason, text),
+        AndroidDecision::PressKey { key, reason } => {
+            key.eq_ignore_ascii_case("enter") && is_sensitive_action(reason, "")
+        }
+        _ => false,
+    }
+}
+
+fn parse_act_step_value(
+    item: &Value,
+    batch_reason: &str,
+    idx: usize,
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<AndroidDecision> {
+    let act_name = item
+        .get("action")
+        .or_else(|| item.get("name"))
+        .or_else(|| item.get("do"))
+        .and_then(Value::as_str)
+        .context(format!("act steps[{idx}] 缺少 action"))?;
+    let act_lower = act_name.trim().to_ascii_lowercase();
+    let allowed = matches!(
+        act_lower.as_str(),
+        "open_app"
+            | "launch_app"
+            | "tap"
+            | "click"
+            | "long_press"
+            | "longpress"
+            | "swipe"
+            | "scroll"
+            | "drag"
+            | "input_text"
+            | "input"
+            | "type_text"
+            | "type"
+            | "press_key"
+            | "key"
+            | "hotkey"
+            | "wait"
+            | "pause"
+    );
+    if !allowed {
+        bail!("act steps[{idx}] 不支持原子动作: {act_name}");
+    }
+    let mut sub_args = item.clone();
+    if let Some(obj) = sub_args.as_object_mut() {
+        let has_reason = obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_reason && !batch_reason.is_empty() {
+            obj.insert("reason".into(), json!(batch_reason));
+        }
+    }
+    parse_decision(act_name, &sub_args, sent, native)
+}
+
+/// Incrementally extracts completed top-level objects inside `"steps": [ ... ]` from a streaming
+/// `act` function_call JSON argument prefix, ignoring string-quoted delimiters and escaping.
+pub fn extract_complete_act_steps(partial_args: &str) -> Vec<Value> {
+    let bytes = partial_args.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut array_start: Option<usize> = None;
+    let mut depth: usize = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                // Only match top-level `"steps"` key inside the root object (`depth == 1`).
+                if depth == 1 && partial_args[i..].starts_with("\"steps\"") {
+                    let mut j = i + 7;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'[' {
+                            array_start = Some(j + 1);
+                            break;
+                        }
+                    }
+                }
+                in_str = true;
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(start_idx) = array_start else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut obj_start: Option<usize> = None;
+    let mut obj_depth: usize = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut k = start_idx;
+    while k < bytes.len() && out.len() < MAX_ACT_STEPS {
+        let b = bytes[k];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            k += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if obj_depth == 0 {
+                    obj_start = Some(k);
+                }
+                obj_depth += 1;
+            }
+            b'}' => {
+                if obj_depth > 0 {
+                    obj_depth -= 1;
+                    if obj_depth == 0
+                        && let Some(s) = obj_start.take()
+                        && let Ok(val) = serde_json::from_str::<Value>(&partial_args[s..=k])
+                    {
+                        out.push(val);
+                    }
+                }
+            }
+            b']' if obj_depth == 0 => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    out
+}
+
 fn parse_call_with_finish(
     name: &str,
     args: &Value,
@@ -1421,33 +1704,7 @@ fn parse_call_with_finish(
             .trim();
         let mut steps = Vec::new();
         for (idx, item) in arr.iter().take(MAX_ACT_STEPS).enumerate() {
-            let act_name = item
-                .get("action")
-                .or_else(|| item.get("name"))
-                .or_else(|| item.get("do"))
-                .and_then(Value::as_str)
-                .context(format!("act steps[{idx}] 缺少 action"))?;
-            let act_lower = act_name.trim().to_ascii_lowercase();
-            let allowed = matches!(
-                act_lower.as_str(),
-                "open_app" | "launch_app" | "tap" | "click" | "long_press" | "longpress" | "swipe" | "scroll" | "drag"
-                    | "input_text" | "input" | "type_text" | "type"
-                    | "press_key" | "key" | "hotkey" | "wait" | "pause"
-            );
-            if !allowed {
-                bail!("act steps[{idx}] 不支持原子动作: {act_name}");
-            }
-            let mut sub_args = item.clone();
-            if let Some(obj) = sub_args.as_object_mut() {
-                let has_reason = obj
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !has_reason && !batch_reason.is_empty() {
-                    obj.insert("reason".into(), json!(batch_reason));
-                }
-            }
-            steps.push(parse_decision(act_name, &sub_args, sent, native)?);
+            steps.push(parse_act_step_value(item, batch_reason, idx, sent, native)?);
         }
         let first = steps[0].clone();
         return Ok((first, steps, finish, finish_summary));
@@ -2008,6 +2265,7 @@ struct ModelCallResult {
     tier: String,
     conn: Option<u64>,
     lane: Option<String>,
+    first_step_ms: Option<u64>,
 }
 
 async fn ensure_ws_line(
@@ -2120,13 +2378,15 @@ async fn call_via_ws(
     sent: (u32, u32),
     native: (u32, u32),
     use_fast_tier: bool,
+    stream_tx: Option<Arc<StreamChannel>>,
+    t_model: Instant,
 ) -> Result<ModelCallResult> {
     let effort = if think { "low" } else { "none" };
     let mut input = Vec::new();
     let use_prev = match (prev_resp_id, prev_call_id) {
         (Some(prev), Some(cid)) if !prev.is_empty() && !cid.is_empty() => {
             let out_text = if prev_step_output.trim().is_empty() {
-                "step completed".to_string()
+                "previous task completed; starting new task".to_string()
             } else {
                 prev_step_output.to_string()
             };
@@ -2165,8 +2425,60 @@ async fn call_via_ws(
     let mut ans = line.ask(conn, body, use_prev.and(prev_lane))?;
     let mut completed: Option<Value> = None;
     let mut fallback_call: Option<(String, String, Option<String>)> = None;
+    let mut active_item_id = String::new();
+    let mut active_call_name = String::new();
+    let mut args_buf = String::new();
+    let mut emitted_count: usize = 0;
+    let mut aborted_early = false;
+    let mut first_step_ms: Option<u64> = None;
     while let Some(ev) = ans.events.recv().await {
         match ev["type"].as_str().unwrap_or("") {
+            "response.output_item.added" => {
+                if ev["item"]["type"] == "function_call" && active_item_id.is_empty() {
+                    active_item_id = ev["item"]["id"].as_str().unwrap_or("").to_string();
+                    active_call_name = ev["item"]["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    args_buf.clear();
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let item_id = ev["item_id"].as_str().unwrap_or("");
+                if !active_item_id.is_empty() && item_id == active_item_id {
+                    args_buf.push_str(ev["delta"].as_str().unwrap_or(""));
+                    if active_call_name == "act"
+                        && !aborted_early
+                        && let Some(ref tx) = stream_tx
+                    {
+                        let objs = extract_complete_act_steps(&args_buf);
+                        for (idx, item) in objs.iter().enumerate().skip(emitted_count) {
+                            let Ok(dec) = parse_act_step_value(item, "", idx, sent, native) else {
+                                aborted_early = true;
+                                break;
+                            };
+                            if decision_is_sensitive(&dec) {
+                                aborted_early = true;
+                                break;
+                            }
+                            if first_step_ms.is_none() {
+                                first_step_ms = Some(t_model.elapsed().as_millis() as u64);
+                            }
+                            tx.push_event(
+                                json!({
+                                    "type": "step",
+                                    "index": idx,
+                                    "decision": dec,
+                                })
+                                .to_string(),
+                                true,
+                            );
+                            emitted_count = idx + 1;
+                        }
+                    }
+                }
+            }
             "response.completed" | "response.incomplete" => {
                 completed = Some(ev["response"].clone());
                 break;
@@ -2183,6 +2495,34 @@ async fn call_via_ws(
                         .filter(|s| !s.is_empty())
                         .map(String::from);
                     fallback_call = Some((name.into(), args.into(), cid));
+                    if emitted_count == 0
+                        && !aborted_early
+                        && let Some(ref tx) = stream_tx
+                    {
+                        let lower = name.trim().to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "tap" | "long_press" | "swipe" | "input_text" | "press_key" | "open_app"
+                        ) && let Ok(val) = serde_json::from_str::<Value>(args)
+                            && let Ok(dec) = parse_decision(&lower, &val, sent, native)
+                        {
+                            if decision_is_sensitive(&dec) {
+                                aborted_early = true;
+                            } else {
+                                first_step_ms = Some(t_model.elapsed().as_millis() as u64);
+                                tx.push_event(
+                                    json!({
+                                        "type": "step",
+                                        "index": 0,
+                                        "decision": dec,
+                                    })
+                                    .to_string(),
+                                    true,
+                                );
+                                emitted_count = 1;
+                            }
+                        }
+                    }
                 }
             }
             "response.function_call_arguments.done" => {
@@ -2193,6 +2533,34 @@ async fn call_via_ws(
                         .map(String::from)
                         .or_else(|| fallback_call.as_ref().and_then(|f| f.2.clone()));
                     fallback_call = Some((name.into(), args.into(), cid));
+                    if emitted_count == 0
+                        && !aborted_early
+                        && let Some(ref tx) = stream_tx
+                    {
+                        let lower = name.trim().to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "tap" | "long_press" | "swipe" | "input_text" | "press_key" | "open_app"
+                        ) && let Ok(val) = serde_json::from_str::<Value>(args)
+                            && let Ok(dec) = parse_decision(&lower, &val, sent, native)
+                        {
+                            if decision_is_sensitive(&dec) {
+                                aborted_early = true;
+                            } else {
+                                first_step_ms = Some(t_model.elapsed().as_millis() as u64);
+                                tx.push_event(
+                                    json!({
+                                        "type": "step",
+                                        "index": 0,
+                                        "decision": dec,
+                                    })
+                                    .to_string(),
+                                    true,
+                                );
+                                emitted_count = 1;
+                            }
+                        }
+                    }
                 }
             }
             "response.failed" | "error" => {
@@ -2219,6 +2587,7 @@ async fn call_via_ws(
         tier,
         conn: Some(conn),
         lane: Some(ans.lane),
+        first_step_ms,
     })
 }
 
@@ -2299,6 +2668,7 @@ async fn call_model_http(
                             tier,
                             conn: None,
                             lane: None,
+                            first_step_ms: None,
                         });
                     }
                     let body_text = resp.text().await.unwrap_or_default();
@@ -2393,6 +2763,7 @@ async fn call_model_http(
         tier: "plain".into(),
         conn: None,
         lane: None,
+        first_step_ms: None,
     })
 }
 
@@ -2661,7 +3032,90 @@ pub fn plan_step_blocking_ext(
         false,
         None,
         None,
+        None,
+        None,
     )
+}
+
+/// Starts a non-hybrid planning step asynchronously, streaming completed `act` sub-steps
+/// (or immediate single actions) through `poll_step_event(step_gen, timeout_ms)` before
+/// pushing the final `{"type":"final","response":...}` event and closing the channel.
+#[allow(clippy::too_many_arguments)]
+pub fn start_step_async_ext(
+    task: &str,
+    step: u32,
+    max_steps: u32,
+    history_json: &str,
+    screen_w: u32,
+    screen_h: u32,
+    ui_tree_text: &str,
+    meanwhile_note: &str,
+    prev_unmoved: bool,
+) -> u64 {
+    let step_gen = STEP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let ch = StreamChannel::new();
+    if let Ok(mut g) = stream_slot().lock()
+        && let Some((_, prev)) = g.replace((step_gen, ch.clone()))
+    {
+        prev.close();
+    }
+    let task_s = task.to_string();
+    let hist_s = history_json.to_string();
+    let tree_s = ui_tree_text.to_string();
+    let note_s = meanwhile_note.to_string();
+    let ch_bg = ch.clone();
+    std::thread::Builder::new()
+        .name(format!("sayhand-step-{step_gen}"))
+        .spawn(move || {
+            let resp = plan_step_blocking_internal(
+                &task_s,
+                step,
+                max_steps,
+                &hist_s,
+                screen_w,
+                screen_h,
+                &tree_s,
+                &note_s,
+                prev_unmoved,
+                false,
+                false,
+                None,
+                None,
+                Some(step_gen),
+                Some(ch_bg.clone()),
+            );
+            let final_ev = json!({
+                "type": "final",
+                "response": resp,
+            })
+            .to_string();
+            ch_bg.push_event(final_ev, false);
+            ch_bg.close();
+        })
+        .ok();
+    step_gen
+}
+
+/// Polls the next streaming event (`"step"`, `"final"`, `"timeout"`, or `"closed"`)
+/// for an in-flight `start_step_async_ext` planning step.
+pub fn poll_step_event(step_gen: u64, timeout_ms: u64) -> String {
+    let ch_opt = stream_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(id, _)| *id == step_gen).map(|(_, c)| c.clone()));
+    match ch_opt {
+        Some(ch) => {
+            let ev = ch.poll(Duration::from_millis(timeout_ms.clamp(0, 5000)));
+            if ev == r#"{"type":"closed"}"#
+                && let Ok(mut g) = stream_slot().lock()
+                && g.as_ref().is_some_and(|(id, _)| *id == step_gen)
+            {
+                g.take();
+            }
+            ev
+        }
+        None => r#"{"type":"closed"}"#.into(),
+    }
 }
 
 /// Hybrid escalation entrypoint: encodes current screenshot at upstream default HD quality (`85`,
@@ -2719,6 +3173,8 @@ pub fn plan_hybrid_escalation_blocking(
         force_precise,
         pressed_override,
         crop_near_hint,
+        None,
+        None,
     )
 }
 
@@ -2737,6 +3193,8 @@ fn plan_step_blocking_internal(
     force_precise: bool,
     pressed_override: Option<(i32, i32)>,
     crop_near_hint: Option<(i32, i32)>,
+    preset_gen: Option<u64>,
+    stream_tx: Option<Arc<StreamChannel>>,
 ) -> StepResponse {
     voice::ensure_tls_provider();
     let task_trimmed = task.trim();
@@ -2782,7 +3240,7 @@ fn plan_step_blocking_internal(
         Err(e) => return StepResponse::err(format!("初始化账本/日志失败: {e:#}"), false),
     };
 
-    let step_gen = STEP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let step_gen = preset_gen.unwrap_or_else(|| STEP_GEN.fetch_add(1, Ordering::SeqCst) + 1);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     if let Ok(mut g) = cancel_slot().lock() {
         if let Some((_, prev)) = g.replace((step_gen, cancel_tx)) {
@@ -2817,6 +3275,9 @@ fn plan_step_blocking_internal(
             s.reset_conversation();
             s.pending_closer = None;
             s.not_there.clear();
+        }
+        if s.last_activity_at.is_some_and(|t| t.elapsed() > SESSION_IDLE_RESET) {
+            s.reset_conversation();
         }
         if s.config_sig != sig || s.tokens_used > keep_limit {
             let sig_changed = s.config_sig != sig;
@@ -2866,8 +3327,18 @@ fn plan_step_blocking_internal(
         return StepResponse::budget_err(msg);
     };
 
-    let sys = system_prompt(sent, native, step, max_steps);
-    let user_txt = user_message_text(task_trimmed, history_json, ui_tree_text, meanwhile_note, clearing_notice);
+    let sys = system_prompt();
+    let user_txt = user_message_text(
+        task_trimmed,
+        step,
+        max_steps,
+        sent,
+        native,
+        history_json,
+        ui_tree_text,
+        meanwhile_note,
+        clearing_notice,
+    );
     let last_step_output = latest_history_entry(history_json);
     let think_step = step_needs_think(
         task_trimmed,
@@ -2878,6 +3349,11 @@ fn plan_step_blocking_internal(
     );
 
     let want_twice = cfg.twice && !on_plan;
+    let enable_stream_tx = if !hd_escalation && !cfg.precise_click && !force_precise {
+        stream_tx
+    } else {
+        None
+    };
     let mut hedged_twice = false;
     let mut ws_reused = false;
     let mut off_lane_think = false;
@@ -2932,6 +3408,9 @@ fn plan_step_blocking_internal(
                         compact_ws_delta_text(
                             task_trimmed,
                             step,
+                            max_steps,
+                            sent,
+                            native,
                             hd_escalation,
                             history_json,
                             ui_tree_text,
@@ -2959,13 +3438,15 @@ fn plan_step_blocking_internal(
                                     &auth,
                                     &base_url,
                                     &model,
-                                    &sys,
+                                    sys,
                                     &ws_text,
                                     &main_data_url,
                                     &extras,
                                     sent,
                                     native,
                                     use_fast,
+                                    None,
+                                    t_model,
                                 )
                                 .await;
                                 match r {
@@ -2982,7 +3463,7 @@ fn plan_step_blocking_internal(
                                     &auth,
                                     &base_url,
                                     &model,
-                                    &sys,
+                                    sys,
                                     &user_txt,
                                     &main_data_url,
                                     &extras,
@@ -3013,13 +3494,15 @@ fn plan_step_blocking_internal(
                                 &auth,
                                 &base_url,
                                 &model,
-                                &sys,
+                                sys,
                                 &ws_text,
                                 &main_data_url,
                                 &extras,
                                 sent,
                                 native,
                                 use_fast,
+                                enable_stream_tx.clone(),
+                                t_model,
                             )
                             .await
                             .map(|r| (r, h1))
@@ -3037,20 +3520,27 @@ fn plan_step_blocking_internal(
                             &auth,
                             &base_url,
                             &model,
-                            &sys,
+                            sys,
                             &ws_text,
                             &main_data_url,
                             &extras,
                             sent,
                             native,
                             use_fast,
+                            enable_stream_tx.clone(),
+                            t_model,
                         )
                         .await;
                         match first_ws {
                             Ok(r) => Ok((r, h1)),
                             Err(e) => {
                                 let err_str = format!("{e:#}");
-                                if use_fast && is_service_tier_error(&err_str) {
+                                let already_emitted = enable_stream_tx
+                                    .as_ref()
+                                    .is_some_and(|tx| tx.has_emitted_step());
+                                if already_emitted {
+                                    Err(e)
+                                } else if use_fast && is_service_tier_error(&err_str) {
                                     mark_plain_tier();
                                     call_via_ws(
                                         &line,
@@ -3064,13 +3554,15 @@ fn plan_step_blocking_internal(
                                         &auth,
                                         &base_url,
                                         &model,
-                                        &sys,
+                                        sys,
                                         &ws_text,
                                         &main_data_url,
                                         &extras,
                                         sent,
                                         native,
                                         false,
+                                        enable_stream_tx.clone(),
+                                        t_model,
                                     )
                                     .await
                                     .map(|r| (r, h1))
@@ -3091,19 +3583,55 @@ fn plan_step_blocking_internal(
                                             &auth,
                                             &base_url,
                                             &model,
-                                            &sys,
+                                            sys,
                                             &user_txt,
                                             &main_data_url,
                                             &extras,
                                             sent,
                                             native,
                                             !is_deepseek(&base_url, &model) && !current_plain_tier(),
+                                            enable_stream_tx.clone(),
+                                            t_model,
                                         )
                                         .await
                                         .map(|r| (r, h1))
                                     } else {
                                         Err(e)
                                     }
+                                } else if prev_id.is_some() {
+                                    // Stale `previous_response_id`: reset conversation and retry ONCE on same WS lane.
+                                    ws_reused = false;
+                                    if let Ok(mut s) = session_slot().lock() {
+                                        s.reset_conversation();
+                                    }
+                                    log.ev(
+                                        "android_ws_prev_id_retry",
+                                        json!({"error": auth.redact(&err_str)}),
+                                    );
+                                    call_via_ws(
+                                        &line,
+                                        conn,
+                                        single_lane,
+                                        None,
+                                        None,
+                                        "",
+                                        None,
+                                        think_step,
+                                        &auth,
+                                        &base_url,
+                                        &model,
+                                        sys,
+                                        &user_txt,
+                                        &main_data_url,
+                                        &extras,
+                                        sent,
+                                        native,
+                                        !is_deepseek(&base_url, &model) && !current_plain_tier(),
+                                        enable_stream_tx.clone(),
+                                        t_model,
+                                    )
+                                    .await
+                                    .map(|r| (r, h1))
                                 } else {
                                     Err(e)
                                 }
@@ -3118,6 +3646,12 @@ fn plan_step_blocking_internal(
                             (v, h)
                         }
                         Err(e) => {
+                            if enable_stream_tx
+                                .as_ref()
+                                .is_some_and(|tx| tx.has_emitted_step())
+                            {
+                                return Err(e);
+                            }
                             ws_reused = false;
                             log.ev(
                                 "android_ws_fallback",
@@ -3333,6 +3867,7 @@ fn plan_step_blocking_internal(
                 call_res.outcome.call_id,
                 call_res.conn,
                 call_res.lane,
+                call_res.first_step_ms,
                 winning_hold,
             ))
         };
@@ -3360,7 +3895,7 @@ fn plan_step_blocking_internal(
     let ms = t0.elapsed().as_millis() as u64;
     match res {
         Ok(None) => StepResponse::err("已停止执行".into(), true),
-        Ok(Some((mut decision, mut steps, mut finish, mut finish_summary, api, transport, tier, usage, response_id, call_id, conn, lane, winning_hold))) => {
+        Ok(Some((mut decision, mut steps, mut finish, mut finish_summary, api, transport, tier, usage, response_id, call_id, conn, lane, first_step_ms_opt, winning_hold))) => {
             // Settle ledger cost.
             let step_tokens = usage["input_tokens"].as_u64()
                 .or_else(|| usage["prompt_tokens"].as_u64())
@@ -3368,6 +3903,10 @@ fn plan_step_blocking_internal(
                 + usage["output_tokens"].as_u64()
                     .or_else(|| usage["completion_tokens"].as_u64())
                     .unwrap_or(0);
+            let cached_tokens = usage["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            let first_step_ms = first_step_ms_opt.unwrap_or(model_ms);
             let worth = token_cost(&model, &Price::default(), "", &usage);
             let usd = if on_plan { 0.0 } else { worth };
             let mut settle_meta = json!({
@@ -3394,6 +3933,7 @@ fn plan_step_blocking_internal(
                     s.last_response_id = response_id;
                     s.last_call_id = call_id;
                     s.last_lane = lane;
+                    s.last_activity_at = Some(Instant::now());
                 }
                 s.tokens_used = s.tokens_used.saturating_add(step_tokens);
                 match &decision {
@@ -3415,20 +3955,26 @@ fn plan_step_blocking_internal(
 
             // Programmatic sensitive-action guard (Open-AutoGLM pattern) across single action and every sub-step of `act`.
             let mut needs_confirm = false;
-            let find_sensitive = |d: &AndroidDecision| -> Option<String> {
-                match d {
-                    AndroidDecision::Tap { target, reason, .. } if is_sensitive_action(reason, target) => Some(reason.clone()),
-                    AndroidDecision::LongPress { reason, .. } if is_sensitive_action(reason, "") => Some(reason.clone()),
-                    AndroidDecision::Swipe { reason, .. } if is_sensitive_action(reason, "") => Some(reason.clone()),
-                    AndroidDecision::InputText { text, reason, .. } if is_sensitive_action(reason, text) => Some(reason.clone()),
-                    AndroidDecision::PressKey { key, reason } if key.eq_ignore_ascii_case("enter") && is_sensitive_action(reason, "") => Some(reason.clone()),
-                    _ => None,
-                }
-            };
             let sensitive_hit = if steps.is_empty() {
-                find_sensitive(&decision)
+                decision_is_sensitive(&decision).then(|| match &decision {
+                    AndroidDecision::Tap { reason, .. }
+                    | AndroidDecision::LongPress { reason, .. }
+                    | AndroidDecision::Swipe { reason, .. }
+                    | AndroidDecision::InputText { reason, .. }
+                    | AndroidDecision::PressKey { reason, .. } => reason.clone(),
+                    _ => String::new(),
+                })
             } else {
-                steps.iter().find_map(find_sensitive)
+                steps.iter().find_map(|d| {
+                    decision_is_sensitive(d).then(|| match d {
+                        AndroidDecision::Tap { reason, .. }
+                        | AndroidDecision::LongPress { reason, .. }
+                        | AndroidDecision::Swipe { reason, .. }
+                        | AndroidDecision::InputText { reason, .. }
+                        | AndroidDecision::PressKey { reason, .. } => reason.clone(),
+                        _ => String::new(),
+                    })
+                })
             };
             if let Some(hit_reason) = sensitive_hit {
                 needs_confirm = true;
@@ -3463,10 +4009,13 @@ fn plan_step_blocking_internal(
                     "closer_attached": closer_attached,
                     "pressed_ring_attached": pressed_ring_attached,
                     "tokens_used": total_tokens,
+                    "cached_tokens": cached_tokens,
+                    "ws_reused": ws_reused,
                     "ms": ms,
                     "encode_ms": encode_ms,
                     "ws_wait_ms": ws_wait_ms,
                     "model_ms": model_ms,
+                    "first_step_ms": first_step_ms,
                     "kb": image_kb,
                     "steps_count": steps_count,
                     "sent": [sent.0, sent.1],
@@ -3489,6 +4038,7 @@ fn plan_step_blocking_internal(
                 encode_ms,
                 ws_wait_ms,
                 model_ms,
+                first_step_ms,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
@@ -3507,6 +4057,7 @@ fn plan_step_blocking_internal(
                 off_lane_think,
                 precise_moved,
                 tokens_used: total_tokens,
+                cached_tokens,
                 error: String::new(),
             }
         }
@@ -3542,6 +4093,7 @@ fn plan_step_blocking_internal(
                 encode_ms,
                 ws_wait_ms,
                 model_ms,
+                first_step_ms: 0,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
@@ -3560,6 +4112,7 @@ fn plan_step_blocking_internal(
                 off_lane_think,
                 precise_moved,
                 tokens_used: 0,
+                cached_tokens: 0,
                 error: settings::redact_text(&msg),
             }
         }
@@ -4005,6 +4558,8 @@ mod tests {
             (400, 800),
             (1200, 2400),
             true,
+            None,
+            Instant::now(),
         )
         .await
         .unwrap();
@@ -4125,17 +4680,22 @@ mod tests {
         assert_eq!(turn["turned_around"], true);
 
         let full_hist = json!(["第1步打开首页", "第2步点搜索", "第3步输入关键词", "第4步点回车"]).to_string();
-        let delta = compact_ws_delta_text("买苹果", 2, false, &full_hist, "", "改成搜苹果", false);
+        let delta = compact_ws_delta_text("买苹果", 2, 12, (470, 1024), (1220, 2656), false, &full_hist, "", "改成搜苹果", false);
         assert!(delta.contains("第4步点回车"));
         assert!(!delta.contains("第1步打开首页"));
         assert!(delta.contains("改成搜苹果"));
+        assert!(delta.contains("第 2/12 步"));
+        assert!(delta.contains("470x1024"));
         assert!(!delta.contains("用户指令：买苹果"));
 
-        let delta_esc = compact_ws_delta_text("买苹果", 2, true, &full_hist, "", "", false);
+        let delta_esc = compact_ws_delta_text("买苹果", 2, 12, (470, 1024), (1220, 2656), true, &full_hist, "", "", false);
         assert!(delta_esc.contains("用户指令：买苹果"));
 
+        let delta_new = compact_ws_delta_text("打开设置搜蓝牙", 1, 12, (470, 1024), (1220, 2656), false, "[]", "", "", false);
+        assert!(delta_new.contains("【新任务】用户指令：打开设置搜蓝牙"));
+
         let obj_hist = json!([{"action": "tap", "reason": "点搜索"}]).to_string();
-        let delta_obj = compact_ws_delta_text("买苹果", 1, false, &obj_hist, "", "", false);
+        let delta_obj = compact_ws_delta_text("买苹果", 1, 12, (470, 1024), (1220, 2656), false, &obj_hist, "", "", false);
         assert!(delta_obj.contains("用户指令：买苹果"));
         assert!(delta_obj.contains("点搜索"));
 
@@ -4146,5 +4706,68 @@ mod tests {
         assert!(!st.insists((300, 300)));
         st.not_there.push((500, 500));
         assert!(st.insists((300, 300)), "after NOT_THERE_MOST=2 allows insist");
+    }
+
+    #[test]
+    fn static_system_prompt_and_extract_complete_act_steps() {
+        let p1 = system_prompt();
+        let p2 = system_prompt();
+        assert_eq!(p1, p2);
+        assert!(!p1.contains("第 1/"));
+        assert!(!p1.contains("{step}"));
+        assert!(!p1.contains("{sw}"));
+
+        // Incremental JSON streaming extraction for `act`
+        assert!(extract_complete_act_steps(r#"{"steps":[{"action":"tap","x":10"#).is_empty());
+        let one = extract_complete_act_steps(
+            r#"{"reason":"搜索","steps":[{"action":"tap","x":120,"y":80},{"action":"input_text","text":"a\"b"#,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["action"], "tap");
+        assert_eq!(one[0]["x"], 120);
+
+        let two = extract_complete_act_steps(
+            r#"{"note":"\"steps\":[{\"action\":\"wait\"}]","steps":[{"action":"tap","x":1,"y":2},{"action":"input_text","text":"hello \"中文\" {x}","meta":{"k":1}},{"action":"press_key","key":"enter""#,
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0]["action"], "tap");
+        assert_eq!(two[1]["action"], "input_text");
+        assert_eq!(two[1]["text"], "hello \"中文\" {x}");
+
+        let three = extract_complete_act_steps(
+            r#"{"steps":[{"action":"tap","x":1,"y":2},{"action":"input_text","text":"谷歌"},{"action":"press_key","key":"enter"}],"finish":true}"#,
+        );
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[2]["key"], "enter");
+
+        // Session cross-task preservation
+        let mut s = SessionState::default();
+        s.last_response_id = Some("resp_1".into());
+        s.last_call_id = Some("call_1".into());
+        s.last_activity_at = Some(Instant::now());
+        s.pending_closer = Some([1, 2, 3, 4]);
+        s.not_there.push((50, 50));
+        s.reset_task_keep_conversation();
+        assert_eq!(s.last_response_id.as_deref(), Some("resp_1"));
+        assert_eq!(s.last_call_id.as_deref(), Some("call_1"));
+        assert!(s.pending_closer.is_none());
+        assert!(s.not_there.is_empty());
+
+        // StreamChannel must drain buffered final event even after close()
+        let ch = StreamChannel::new();
+        let test_gen = 999_999u64;
+        if let Ok(mut g) = stream_slot().lock() {
+            *g = Some((test_gen, ch.clone()));
+        }
+        ch.push_event(r#"{"type":"step","index":0}"#.into(), true);
+        ch.push_event(r#"{"type":"final","response":{"ok":true}}"#.into(), false);
+        ch.close();
+        assert_eq!(poll_step_event(test_gen, 50), r#"{"type":"step","index":0}"#);
+        assert_eq!(
+            poll_step_event(test_gen, 50),
+            r#"{"type":"final","response":{"ok":true}}"#
+        );
+        assert_eq!(poll_step_event(test_gen, 50), r#"{"type":"closed"}"#);
+        assert!(stream_slot().lock().unwrap().is_none());
     }
 }

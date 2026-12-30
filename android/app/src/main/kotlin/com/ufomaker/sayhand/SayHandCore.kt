@@ -86,6 +86,19 @@ object SayHandCore {
         meanwhileNote: String,
         prevUnmoved: Boolean,
     ): String
+    external fun nativeBeginAgentTask()
+    external fun nativeStartAgentStepExt(
+        task: String,
+        step: Int,
+        maxSteps: Int,
+        historyJson: String,
+        screenW: Int,
+        screenH: Int,
+        uiTreeText: String,
+        meanwhileNote: String,
+        prevUnmoved: Boolean,
+    ): Long
+    external fun nativePollAgentStepEvent(stepGen: Long, timeoutMs: Long): String
     external fun nativeResetAgentSession()
     external fun nativeMarkActionStart()
     external fun nativeWaitScreenSettle(firstMs: Long, quietMs: Long, maxMs: Long): Boolean

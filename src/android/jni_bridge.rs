@@ -515,6 +515,67 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeBeginAgentTask<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
+        agent_loop::begin_new_task_session();
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeStartAgentStepExt<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    task: JString<'caller>,
+    step: jint,
+    max_steps: jint,
+    history_json: JString<'caller>,
+    screen_w: jint,
+    screen_h: jint,
+    ui_tree_text: JString<'caller>,
+    meanwhile_note: JString<'caller>,
+    prev_unmoved: jboolean,
+) -> jlong {
+    let outcome = unowned_env.with_env(|env| -> Result<jlong, jni::errors::Error> {
+        let task_str = jstr_opt(env, &task)?;
+        let hist_str = jstr_opt(env, &history_json)?;
+        let tree_str = jstr_opt(env, &ui_tree_text)?;
+        let note_str = jstr_opt(env, &meanwhile_note)?;
+        let step_gen = agent_loop::start_step_async_ext(
+            &task_str,
+            step.max(1) as u32,
+            max_steps.max(1) as u32,
+            &hist_str,
+            screen_w.max(0) as u32,
+            screen_h.max(0) as u32,
+            &tree_str,
+            &note_str,
+            prev_unmoved,
+        );
+        Ok(step_gen as jlong)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePollAgentStepEvent<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    step_gen: jlong,
+    timeout_ms: jlong,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let json = agent_loop::poll_step_event(step_gen.max(0) as u64, timeout_ms.clamp(0, 5000) as u64);
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeResetAgentSession<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

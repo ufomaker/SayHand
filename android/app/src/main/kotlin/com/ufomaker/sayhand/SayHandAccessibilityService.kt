@@ -553,6 +553,10 @@ class SayHandAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /** Fast (<1ms) check for the package name of the currently active non-SayHand window. */
+    fun activeExternalPackageName(): String? =
+        collectExternalRoots().firstOrNull()?.packageName?.toString()
+
     /**
      * Compact semantic UI tree summary aligned to screenshot coordinates (hybrid perception,
      * inspired by droidrun/mobilerun Portal & MadeAgents/mobile-use).
@@ -565,6 +569,7 @@ class SayHandAccessibilityService : AccessibilityService() {
         screenH: Int,
         maxItems: Int = 36,
         maxChars: Int = 1000,
+        interactiveOnly: Boolean = false,
     ): String {
         val roots = collectExternalRoots()
         if (roots.isEmpty()) return ""
@@ -601,6 +606,15 @@ class SayHandAccessibilityService : AccessibilityService() {
                     }
                     val label = rawText.replace(Regex("\\s+"), " ").take(28)
                     val clsShort = node.className?.toString()?.substringAfterLast('.').orEmpty()
+                    val isInteractive = isEditable || isClickable || node.isCheckable ||
+                        clsShort.contains("Button", ignoreCase = true)
+                    if (interactiveOnly && !isInteractive) {
+                        for (i in 0 until node.childCount) {
+                            val child = node.getChild(i) ?: continue
+                            queue.add(child)
+                        }
+                        continue
+                    }
                     if (label.isNotEmpty() || isEditable) {
                         val cx = ((rect.exactCenterX()) * sx).roundToInt()
                         val cy = ((rect.exactCenterY()) * sy).roundToInt()
@@ -617,7 +631,11 @@ class SayHandAccessibilityService : AccessibilityService() {
                                 clsShort.contains("Switch", ignoreCase = true) || node.isCheckable -> "开关"
                                 else -> "文"
                             }
-                            val line = "[$count] $role \"${label.ifEmpty { clsShort }}\" 中心($cx,$cy) 框[$x0,$y0,$x1,$y1]\n"
+                            val line = if (interactiveOnly) {
+                                "[$count] $role \"${label.ifEmpty { clsShort }}\" ($cx,$cy)\n"
+                            } else {
+                                "[$count] $role \"${label.ifEmpty { clsShort }}\" 中心($cx,$cy) 框[$x0,$y0,$x1,$y1]\n"
+                            }
                             if (out.length + line.length <= maxChars) {
                                 out.append(line)
                                 count++

@@ -1,9 +1,11 @@
 package com.ufomaker.sayhand
 
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import java.net.URLEncoder
 
 /**
  * Direct local launcher for installed Android apps (fast 0-LLM path for pure "打开XXX"
@@ -88,6 +90,228 @@ object AppLauncher {
     private val OPEN_VERBS = listOf("打开一下", "启动一下", "进入一下", "打开", "启动", "开启", "进入", "open ", "launch ")
 
     private val TRAIL_FILLERS = listOf("吧", "一下", "啊", "呀", "呢", "哦", "。", "！", "!", ".", "?", "？")
+
+    private val POST_SEARCH_CHAIN_MARKERS = listOf(
+        "然后", "再去", "再点", "并且", "并点", "点击", "点开", "点第一", "打开第", "进入第",
+        "购买", "下单", "支付", "发给", "发送", "截屏", "截图", "复制", "下载",
+        " then ", " and click", " and open", " click ",
+    )
+
+    private val ZH_BROWSER_SEARCH_RE = Regex(
+        """^(?:打开|启动|开启|进入|用)(?:一下)?\s*(浏览器|谷歌浏览器|chrome|夸克浏览器|夸克|edge|firefox|火狐)\s*(?:然后|再|并|并且|去|来|，|,|\s)*(?:搜索一下|搜一下|搜索|搜|查一下|查询|查找|谷歌一下|百度一下)\s*(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val EN_BROWSER_SEARCH_RE = Regex(
+        """^(?:open|launch)\s+(?:the\s+)?(browser|chrome|edge|firefox)(?:\s+(?:and|then|to))?\s+search(?:\s+for)?\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val URL_SCHEME_RE = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE)
+    private val BARE_DOMAIN_RE = Regex(
+        """^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/\S*)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val COMMON_TLDS = setOf(
+        "com", "cn", "net", "org", "io", "dev", "ai", "app", "co", "me", "edu", "gov", "info", "tv", "hk", "tw",
+    )
+
+    data class BrowserSearchIntent(
+        val appQuery: String,
+        val searchQuery: String,
+    )
+
+    data class CompoundAppPrefix(
+        val appQuery: String,
+        val appLabel: String,
+        val appPkg: String,
+        val remainingTask: String,
+    )
+
+    private fun stripLeadAndTrail(utterance: String): String {
+        var s = utterance.trim()
+        if (s.isEmpty()) return ""
+        var changed = true
+        while (changed) {
+            changed = false
+            for (tail in TRAIL_FILLERS) {
+                if (s.endsWith(tail)) {
+                    s = s.removeSuffix(tail).trim()
+                    changed = true
+                }
+            }
+        }
+        changed = true
+        while (changed) {
+            changed = false
+            for (pre in LEAD_PREFIXES) {
+                if (s.startsWith(pre)) {
+                    s = s.removePrefix(pre).trim()
+                    changed = true
+                }
+            }
+        }
+        return s
+    }
+
+    /**
+     * Extracts a pure browser search command (0-LLM fast path), rejecting follow-up chained actions.
+     */
+    fun extractDirectBrowserSearch(utterance: String): BrowserSearchIntent? {
+        val s = stripLeadAndTrail(utterance)
+        if (s.isEmpty()) return null
+        val match = ZH_BROWSER_SEARCH_RE.matchEntire(s) ?: EN_BROWSER_SEARCH_RE.matchEntire(s) ?: return null
+        val appRaw = match.groupValues[1].trim()
+        val query = match.groupValues[2].trim().trim('"', '\'', '“', '”', '「', '」')
+        if (query.isEmpty() || query.length > 60) return null
+        val qLower = query.lowercase()
+        if (POST_SEARCH_CHAIN_MARKERS.any { qLower.contains(it) }) return null
+        val appQuery = when (appRaw.lowercase()) {
+            "谷歌浏览器" -> "chrome"
+            "夸克浏览器" -> "夸克"
+            "火狐" -> "firefox"
+            else -> appRaw
+        }
+        return BrowserSearchIntent(appQuery = appQuery, searchQuery = query)
+    }
+
+    private fun isUrlOrDomain(text: String): Boolean {
+        if (URL_SCHEME_RE.matches(text)) return true
+        if (!BARE_DOMAIN_RE.matches(text)) return false
+        val host = text.substringBefore('/')
+        val tld = host.substringAfterLast('.').lowercase()
+        return tld in COMMON_TLDS
+    }
+
+    private fun isGooglePreferredBrowser(pkg: String): Boolean {
+        val p = pkg.lowercase()
+        return p.contains("chrome") || p.contains("firefox") || p.contains("emmx") || p.contains("google")
+    }
+
+    fun launchBrowserSearch(context: Context, appQuery: String, searchQuery: String): Pair<Boolean, String> {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return false to "搜索词为空"
+        var apps = loadLaunchableApps(context, forceRefresh = false)
+        var target = findBestApp(context, appQuery, apps)
+        if (target == null) {
+            apps = loadLaunchableApps(context, forceRefresh = true)
+            target = findBestApp(context, appQuery, apps)
+        }
+        if (target == null) {
+            return false to "未找到浏览器「$appQuery」"
+        }
+        val uri = if (isUrlOrDomain(q)) {
+            val withScheme = if (URL_SCHEME_RE.matches(q)) q else "https://$q"
+            Uri.parse(withScheme)
+        } else {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val url = if (isGooglePreferredBrowser(target.pkg)) {
+                "https://www.google.com/search?q=$encoded"
+            } else {
+                "https://www.baidu.com/s?wd=$encoded"
+            }
+            Uri.parse(url)
+        }
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage(target.pkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(viewIntent)
+            val msg = if (isUrlOrDomain(q)) "已在${target.label}中打开 $q" else "已在${target.label}中搜索 $q"
+            true to msg
+        } catch (_: Throwable) {
+            // Fallback to ACTION_WEB_SEARCH scoped to the same browser package.
+            val searchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
+                putExtra(SearchManager.QUERY, q)
+                setPackage(target.pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(searchIntent)
+                true to "已在${target.label}中搜索 $q"
+            } catch (t: Throwable) {
+                false to "浏览器搜索启动失败：${t.javaClass.simpleName}"
+            }
+        }
+    }
+
+    private val ZH_BOUNDARY_WORDS = listOf(
+        "然后", "再去", "再", "并且", "并", "去", "里", "中", "，", ",", " ", "\t", "\n",
+        "搜", "查", "找", "看", "点", "发", "买",
+    )
+
+    private val EN_BOUNDARY_WORDS = listOf(" and ", " then ", " to ", " ")
+
+    private val PURE_CONNECTORS = listOf("然后", "并且", "并", "再", "，", ",", "and ", "then ")
+
+    /**
+     * Detects compound tasks starting with "打开<已安装App>..." so the app can be pre-launched
+     * locally in ~0.2s before Step 1 screenshot/VLM runs.
+     */
+    fun extractCompoundOpenAppPrefix(context: Context, utterance: String): CompoundAppPrefix? {
+        var s = utterance.trim()
+        if (s.isEmpty()) return null
+        var changed = true
+        while (changed) {
+            changed = false
+            for (pre in LEAD_PREFIXES) {
+                if (s.startsWith(pre)) {
+                    s = s.removePrefix(pre).trim()
+                    changed = true
+                }
+            }
+        }
+        val lower = s.lowercase()
+        val remainder = OPEN_VERBS.firstNotNullOfOrNull { verb ->
+            if (lower.startsWith(verb)) s.substring(verb.length).trim() else null
+        } ?: return null
+        if (remainder.length < 3) return null
+        val remLower = remainder.lowercase()
+
+        val apps = loadLaunchableApps(context, forceRefresh = false)
+        val candidates = buildSet {
+            addAll(ALIAS_PACKAGES.keys)
+            for (app in apps) {
+                if (app.labelLower.length >= 2) {
+                    add(app.labelLower)
+                }
+            }
+        }.sortedByDescending { it.length }
+
+        for (cand in candidates) {
+            if (!remLower.startsWith(cand)) continue
+            if (remLower.length == cand.length) continue
+            val after = remainder.substring(cand.length)
+            val afterLower = after.lowercase()
+            val validBoundary = ZH_BOUNDARY_WORDS.any { afterLower.startsWith(it) } ||
+                EN_BOUNDARY_WORDS.any { afterLower.startsWith(it) }
+            if (!validBoundary) continue
+
+            val target = findBestApp(context, cand, apps) ?: continue
+            var tail = after.trim()
+            var stripped = true
+            while (stripped) {
+                stripped = false
+                val tl = tail.lowercase()
+                for (conn in PURE_CONNECTORS) {
+                    if (tl.startsWith(conn)) {
+                        tail = tail.substring(conn.length).trim()
+                        stripped = true
+                        break
+                    }
+                }
+            }
+            if (tail.isEmpty()) continue
+            return CompoundAppPrefix(
+                appQuery = cand,
+                appLabel = target.label,
+                appPkg = target.pkg,
+                remainingTask = tail,
+            )
+        }
+        return null
+    }
 
     /**
      * Extracts an app name ONLY when [utterance] is a pure "打开XXX" command with no follow-up action.
@@ -193,8 +417,13 @@ object AppLauncher {
     }
 
     fun launchByName(context: Context, query: String): Pair<Boolean, String> {
+        val (ok, labelOrErr, _) = launchByNameWithPackage(context, query)
+        return ok to labelOrErr
+    }
+
+    fun launchByNameWithPackage(context: Context, query: String): Triple<Boolean, String, String> {
         val clean = query.trim()
-        if (clean.isEmpty()) return false to "应用名称为空"
+        if (clean.isEmpty()) return Triple(false, "应用名称为空", "")
         var apps = loadLaunchableApps(context, forceRefresh = false)
         var target = findBestApp(context, clean, apps)
         if (target == null) {
@@ -202,16 +431,16 @@ object AppLauncher {
             target = findBestApp(context, clean, apps)
         }
         if (target == null) {
-            return false to "未找到应用「$clean」"
+            return Triple(false, "未找到应用「$clean」", "")
         }
         val launch = context.packageManager.getLaunchIntentForPackage(target.pkg)
-            ?: return false to "应用「${target.label}」无法启动"
+            ?: return Triple(false, "应用「${target.label}」无法启动", target.pkg)
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             context.startActivity(launch)
-            true to target.label
+            Triple(true, target.label, target.pkg)
         } catch (t: Throwable) {
-            false to "启动「${target.label}」失败：${t.javaClass.simpleName}"
+            Triple(false, "启动「${target.label}」失败：${t.javaClass.simpleName}", target.pkg)
         }
     }
 }
