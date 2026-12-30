@@ -23,10 +23,15 @@ object AgentRunner {
     private const val TAG = "SayHandAgent"
     const val DEFAULT_MAX_STEPS = 12
     private const val MAX_TASK_DURATION_MS = 180_000L
-    private const val SETTLE_DELAY_MS = 700L
+    private const val SETTLE_INITIAL_MS = 260L
+    private const val SETTLE_POLL_MS = 180L
+    private const val SETTLE_MAX_MS = 1_260L
     private const val GESTURE_TIMEOUT_MS = 5_000L
     private const val SCREENSHOT_TIMEOUT_MS = 6_000L
-    private const val MAX_HISTORY_ITEMS = 8
+    private const val MAX_FULL_HISTORY_ITEMS = 6
+    private const val STUCK_TAP_RADIUS_PX = 48
+    private const val STUCK_REPEAT_THRESHOLD = 3
+    private const val MAX_UPLOAD_HEIGHT_EST = 960
 
     const val STATE_IDLE = "idle"
     const val STATE_RUNNING = "running"
@@ -60,6 +65,45 @@ object AgentRunner {
     private val watcherActive = AtomicBoolean(false)
     @Volatile
     private var workerThread: Thread? = null
+    @Volatile
+    private var pendingMeanwhileNote: String = ""
+
+    private fun isCancelPhrase(text: String): Boolean {
+        val t = text.trim().lowercase().replace(Regex("[，。！？!?,\\s]"), "")
+        return t in setOf(
+            "停", "停止", "停一下", "暂停", "别点了", "不要点了", "算了", "取消", "中止",
+            "stop", "cancel", "abort", "pause",
+        )
+    }
+
+    private fun isSensitiveNodeText(reason: String, nodeLabel: String): Boolean {
+        val combined = "$reason $nodeLabel".lowercase()
+        val negations = listOf("取消", "返回", "关闭", "不删", "不要删", "放弃", "cancel", "back", "dismiss")
+        if (negations.any { combined.contains(it) }) return false
+        val risky = listOf(
+            "确认支付", "立即支付", "确认付款", "立即付款", "确认转账", "立即转账",
+            "立即扣款", "免密支付", "提交订单并支付", "确认发送红包", "永久删除",
+            "彻底删除", "删除全部", "清空数据", "恢复出厂", "注销账号", "卸载",
+            "confirm payment", "pay now", "transfer now", "delete account", "factory reset", "uninstall",
+        )
+        return risky.any { combined.contains(it) }
+    }
+
+    private fun buildCompressedHistory(history: List<String>): String {
+        if (history.size <= MAX_FULL_HISTORY_ITEMS) {
+            return JSONArray(history).toString()
+        }
+        val oldCount = history.size - MAX_FULL_HISTORY_ITEMS
+        val compactOld = history.take(oldCount)
+            .mapIndexed { idx, line -> "${idx + 1}:${line.substringBefore(" · ").take(18)}" }
+            .joinToString(" -> ")
+        val arr = JSONArray()
+        arr.put("[前${oldCount}步摘要] ${compactOld.take(260)}")
+        for (item in history.takeLast(MAX_FULL_HISTORY_ITEMS)) {
+            arr.put(item)
+        }
+        return arr.toString()
+    }
 
     fun addListener(listener: () -> Unit) {
         synchronized(listeners) {
@@ -136,6 +180,17 @@ object AgentRunner {
             val prev = lastHandledTranscriptSeq.get()
             if (seq <= prev) return false
             if (lastHandledTranscriptSeq.compareAndSet(prev, seq)) {
+                if (isRunning) {
+                    if (isCancelPhrase(text)) {
+                        Log.i(TAG, "mid-task voice stop triggered seq=$seq")
+                        stop()
+                        return true
+                    }
+                    // Lightweight upstream `meanwhile` injection: pass spoken supplement to next step.
+                    pendingMeanwhileNote = text.take(120)
+                    Log.i(TAG, "mid-task meanwhile note queued seq=$seq len=${text.length}")
+                    return true
+                }
                 Log.i(TAG, "auto-executing transcript seq=$seq len=${text.length}")
                 return start(context, text)
             }
@@ -225,7 +280,9 @@ object AgentRunner {
         // Stop any previous run cleanly.
         val myRun = runSeq.incrementAndGet()
         cancelled.set(false)
+        pendingMeanwhileNote = ""
         SayHandCore.nativeCancelAgentStep()
+        SayHandCore.nativeResetAgentSession()
         workerThread?.interrupt()
 
         val appCtx = context.applicationContext
@@ -251,6 +308,8 @@ object AgentRunner {
         runSeq.incrementAndGet()
         cancelled.set(true)
         SayHandCore.nativeCancelAgentStep()
+        SayHandCore.nativeResetAgentSession()
+        pendingMeanwhileNote = ""
         PointerOverlay.active?.hideLater(250L)
         workerThread?.interrupt()
         if (status.state == STATE_RUNNING) {
@@ -267,6 +326,10 @@ object AgentRunner {
     private fun runLoop(context: Context, myRun: Long, task: String, maxSteps: Int) {
         val history = mutableListOf<String>()
         val startedMs = SystemClock.elapsedRealtime()
+        var prevUnmoved = false
+        var lastTapX = -1
+        var lastTapY = -1
+        var repeatUnmovedCount = 0
 
         fun isAlive(): Boolean =
             !cancelled.get() && runSeq.get() == myRun && !Thread.currentThread().isInterrupted
@@ -337,6 +400,13 @@ object AgentRunner {
 
             // Refresh display metrics every step so mid-task rotation never produces stale coordinates.
             val (screenW, screenH, _) = SayHandCore.getScreenMetrics(context)
+            val estSentH = screenH.coerceAtMost(MAX_UPLOAD_HEIGHT_EST)
+            val estSentW = ((screenW.toLong() * estSentH) / screenH.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+            val uiTreeText = try {
+                a11y.dumpCompactUiTree(estSentW, estSentH, screenW, screenH)
+            } catch (_: Throwable) {
+                ""
+            }
 
             // 2. Ask the main model for the next single action via Rust core.
             updateStatus(
@@ -349,15 +419,19 @@ object AgentRunner {
                     lastReason = "思考下一步 ($step/$maxSteps)…",
                 ),
             )
-            val histJson = JSONArray(history.takeLast(MAX_HISTORY_ITEMS)).toString()
+            val histJson = buildCompressedHistory(history)
+            val meanwhileNote = pendingMeanwhileNote.also { pendingMeanwhileNote = "" }
             val rawResp = try {
-                SayHandCore.nativePlanAgentStep(
+                SayHandCore.nativePlanAgentStepExt(
                     task = task,
                     step = step,
                     maxSteps = maxSteps,
                     historyJson = histJson,
                     screenW = screenW,
                     screenH = screenH,
+                    uiTreeText = uiTreeText,
+                    meanwhileNote = meanwhileNote,
+                    prevUnmoved = prevUnmoved,
                 )
             } catch (t: Throwable) {
                 updateStatus(
@@ -403,7 +477,8 @@ object AgentRunner {
 
             if (!resp.optBoolean("ok", false)) {
                 val err = resp.optString("error", "主模型决策失败")
-                Log.e(TAG, "step=$step model error: $err")
+                val budgetBlocked = resp.optBoolean("budget_blocked", false)
+                Log.e(TAG, "step=$step model error (budget=$budgetBlocked): $err")
                 SubtitleStore.append(SubtitleStore.Kind.ERROR, err)
                 updateStatus(
                     Status(
@@ -411,6 +486,7 @@ object AgentRunner {
                         task = task,
                         step = step,
                         maxSteps = maxSteps,
+                        lastAction = if (budgetBlocked) "达到预算上限" else "出错",
                         lastError = err,
                     ),
                 )
@@ -433,12 +509,21 @@ object AgentRunner {
 
             val action = dec.optString("action", "")
             val reason = dec.optString("reason", "")
+            val needsConfirmFromCore = resp.optBoolean("needs_confirm", false)
+            val refinedMiss = resp.optBoolean("refined_miss", false)
+            val transport = resp.optString("transport", resp.optString("api"))
+            val twice = resp.optBoolean("hedged_twice", false)
             Log.i(
                 TAG,
-                "step=$step/$maxSteps api=${resp.optString("api")} ms=${resp.optLong("ms")} kb=${resp.optInt("image_kb")} action=$action reason=$reason",
+                "step=$step/$maxSteps transport=$transport twice=$twice ms=${resp.optLong("ms")} kb=${resp.optInt("image_kb")} closer=${resp.optBoolean("closer_attached")} ring=${resp.optBoolean("pressed_ring_attached")} action=$action reason=$reason",
             )
 
             // 3. Execute decision via AccessibilityService.
+            var checkTapX = -1
+            var checkTapY = -1
+            var didMutatingGesture = false
+            prevUnmoved = false
+
             when (action) {
                 "done" -> {
                     val summary = dec.optString("summary", "").ifBlank { "已完成" }
@@ -462,7 +547,8 @@ object AgentRunner {
                 "fail" -> {
                     val failReason = reason.ifBlank { "模型判断无法继续" }
                     PointerOverlay.active?.hideLater()
-                    val needsConfirm = failReason.contains("确认") ||
+                    val needsConfirm = needsConfirmFromCore ||
+                        failReason.contains("确认") ||
                         failReason.contains("手动") ||
                         failReason.contains("支付") ||
                         failReason.contains("转账") ||
@@ -485,13 +571,38 @@ object AgentRunner {
                     )
                     return
                 }
+                "look_closer" -> {
+                    val desc = "放大查看区域"
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    history.add("$desc${if (reason.isNotBlank()) " · $reason" else ""}")
+                    continue
+                }
                 "tap" -> {
                     val x = dec.optInt("x", 0)
                     val y = dec.optInt("y", 0)
+                    val nodeLabel = runCatching { a11y.describeNodeAt(x, y) }.getOrDefault("")
+                    if (isSensitiveNodeText(reason, nodeLabel)) {
+                        val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reason }}"
+                        PointerOverlay.active?.hideLater()
+                        SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
+                        updateStatus(
+                            Status(
+                                state = STATE_ERROR,
+                                task = task,
+                                step = step,
+                                maxSteps = maxSteps,
+                                lastAction = "等待确认",
+                                lastError = confirmMsg,
+                            ),
+                        )
+                        return
+                    }
                     val desc = "点击 ($x, $y)"
-                    // Execution steps stay out of floating subtitles — only pointer feedback runs.
-                    // Never block gesture delivery waiting for pointer animation (Joyride principle).
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    SayHandCore.nativeSnapshotPreActionFrame(x, y)
+                    checkTapX = x
+                    checkTapY = y
+                    didMutatingGesture = true
                     PointerOverlay.active?.tapAt(x.toFloat(), y.toFloat())
                     val ok = execGestureSync { cb -> a11y.tap(x.toFloat(), y.toFloat(), cb) }
                     val note = "$desc ${if (ok) "成功" else "失败(${SayHandAccessibilityService.lastError})"}" +
@@ -501,9 +612,30 @@ object AgentRunner {
                 "long_press" -> {
                     val x = dec.optInt("x", 0)
                     val y = dec.optInt("y", 0)
+                    val nodeLabel = runCatching { a11y.describeNodeAt(x, y) }.getOrDefault("")
+                    if (isSensitiveNodeText(reason, nodeLabel)) {
+                        val confirmMsg = "高危操作需您手动确认：${nodeLabel.ifBlank { reason }}"
+                        PointerOverlay.active?.hideLater()
+                        SubtitleStore.append(SubtitleStore.Kind.CONFIRM, confirmMsg, isError = false)
+                        updateStatus(
+                            Status(
+                                state = STATE_ERROR,
+                                task = task,
+                                step = step,
+                                maxSteps = maxSteps,
+                                lastAction = "等待确认",
+                                lastError = confirmMsg,
+                            ),
+                        )
+                        return
+                    }
                     val dur = dec.optLong("duration_ms", 600L)
                     val desc = "长按 ($x, $y)"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    SayHandCore.nativeSnapshotPreActionFrame(x, y)
+                    checkTapX = x
+                    checkTapY = y
+                    didMutatingGesture = true
                     PointerOverlay.active?.longPressAt(x.toFloat(), y.toFloat(), dur)
                     val ok = execGestureSync { cb -> a11y.longPress(x.toFloat(), y.toFloat(), dur, cb) }
                     history.add("$desc ${if (ok) "成功" else "失败"}${if (reason.isNotBlank()) " · $reason" else ""}")
@@ -516,6 +648,8 @@ object AgentRunner {
                     val dur = dec.optLong("duration_ms", 350L)
                     val desc = "滑动 ($x1,$y1→$x2,$y2)"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    SayHandCore.nativeSnapshotPreActionFrame(-1, -1)
+                    didMutatingGesture = true
                     PointerOverlay.active?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
                     val ok = execGestureSync { cb ->
                         a11y.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, cb)
@@ -529,6 +663,8 @@ object AgentRunner {
                     val y = if (hasCoords) dec.optInt("y").toFloat() else null
                     val desc = "输入「${txt.take(16)}」"
                     updateStatus(Status(STATE_RUNNING, task, step, maxSteps, desc, reason))
+                    SayHandCore.nativeSnapshotPreActionFrame(x?.toInt() ?: -1, y?.toInt() ?: -1)
+                    didMutatingGesture = true
                     if (x != null && y != null) {
                         PointerOverlay.active?.tapAt(x, y)
                     }
@@ -606,9 +742,9 @@ object AgentRunner {
                 }
                 "wait" -> {
                     val ms = dec.optLong("ms", 900L).coerceIn(300L, 3000L)
-                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, "等待 ${ms}ms", reason))
+                    updateStatus(Status(STATE_RUNNING, task, step, maxSteps, if (refinedMiss) "点前核对未命中" else "等待 ${ms}ms", reason))
                     if (!sleepInterruptibly(ms)) return
-                    history.add("等待 ${ms}ms ${if (reason.isNotBlank()) "· $reason" else ""}")
+                    history.add("${if (refinedMiss) "【点前放大核对未找到目标，已跳过点击】" else "等待 ${ms}ms"} ${if (reason.isNotBlank()) "· $reason" else ""}")
                     continue
                 }
                 else -> {
@@ -627,8 +763,58 @@ object AgentRunner {
                 }
             }
 
-            // Give the target app time to animate/render before capturing the next screenshot.
-            if (!sleepInterruptibly(SETTLE_DELAY_MS)) return
+            // Adaptive UI settle + static-screen diffing (upstream FrameStore + Mobilerun stabilization).
+            if (didMutatingGesture) {
+                if (!sleepInterruptibly(SETTLE_INITIAL_MS)) return
+                var waitedMs = SETTLE_INITIAL_MS
+                var anyChanged = false
+                while (waitedMs <= SETTLE_MAX_MS && isAlive()) {
+                    val (shotOk2, _) = captureFreshFrame(a11y)
+                    if (shotOk2) {
+                        val diffJson = runCatching {
+                            JSONObject(SayHandCore.nativeCheckScreenChanged(checkTapX, checkTapY, 96))
+                        }.getOrNull()
+                        if (diffJson != null && diffJson.optBoolean("has_before", false)) {
+                            val sc = diffJson.optBoolean("screen_changed", false)
+                            val rc = diffJson.optBoolean("region_changed", false)
+                            if (sc || rc) {
+                                anyChanged = true
+                                break
+                            }
+                        } else {
+                            // No pre-action snapshot available; fall back to standard pause once.
+                            anyChanged = true
+                            break
+                        }
+                    }
+                    if (waitedMs >= SETTLE_MAX_MS) break
+                    if (!sleepInterruptibly(SETTLE_POLL_MS)) return
+                    waitedMs += SETTLE_POLL_MS
+                }
+                if (!anyChanged && history.isNotEmpty()) {
+                    prevUnmoved = true
+                    val lastIdx = history.lastIndex
+                    if (checkTapX >= 0 && checkTapY >= 0) {
+                        val nearPrev = lastTapX >= 0 &&
+                            kotlin.math.abs(checkTapX - lastTapX) <= STUCK_TAP_RADIUS_PX &&
+                            kotlin.math.abs(checkTapY - lastTapY) <= STUCK_TAP_RADIUS_PX
+                        repeatUnmovedCount = if (nearPrev) repeatUnmovedCount + 1 else 1
+                        lastTapX = checkTapX
+                        lastTapY = checkTapY
+                    }
+                    val warn = if (repeatUnmovedCount >= STUCK_REPEAT_THRESHOLD) {
+                        " 【未变化×$repeatUnmovedCount，请换位置/滑动/返回】"
+                    } else {
+                        " 【未变化】"
+                    }
+                    history[lastIdx] = history[lastIdx] + warn
+                } else {
+                    prevUnmoved = false
+                    repeatUnmovedCount = 0
+                }
+            } else {
+                if (!sleepInterruptibly(SETTLE_INITIAL_MS)) return
+            }
         }
 
         val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"

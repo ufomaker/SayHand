@@ -517,6 +517,117 @@ class SayHandAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * Compact semantic UI tree summary aligned to screenshot coordinates (hybrid perception,
+     * inspired by droidrun/mobilerun Portal & MadeAgents/mobile-use).
+     * Excludes SayHand's own windows and never exposes password text values.
+     */
+    fun dumpCompactUiTree(
+        sentW: Int,
+        sentH: Int,
+        screenW: Int,
+        screenH: Int,
+        maxItems: Int = 36,
+        maxChars: Int = 1600,
+    ): String {
+        val roots = collectExternalRoots()
+        if (roots.isEmpty()) return ""
+        val sw = screenW.coerceAtLeast(1).toFloat()
+        val sh = screenH.coerceAtLeast(1).toFloat()
+        val tw = sentW.coerceAtLeast(1).toFloat()
+        val th = sentH.coerceAtLeast(1).toFloat()
+        val sx = tw / sw
+        val sy = th / sh
+
+        val out = StringBuilder()
+        val rect = Rect()
+        val seen = HashSet<String>()
+        var count = 0
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        for (r in roots) queue.add(r)
+
+        while (queue.isNotEmpty() && count < maxItems && out.length < maxChars) {
+            val node = queue.removeFirst()
+            if (node.isVisibleToUser) {
+                node.getBoundsInScreen(rect)
+                val w = rect.width()
+                val h = rect.height()
+                if (w >= 8 && h >= 8 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
+                    val isEditable = isTextEditable(node)
+                    val isClickable = node.isClickable || node.isLongClickable
+                    val rawText = if (node.isPassword) {
+                        "[密码框]"
+                    } else {
+                        node.text?.toString()?.trim().orEmpty()
+                            .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+                    }
+                    val label = rawText.replace(Regex("\\s+"), " ").take(28)
+                    val clsShort = node.className?.toString()?.substringAfterLast('.').orEmpty()
+                    if (label.isNotEmpty() || isEditable) {
+                        val cx = ((rect.exactCenterX()) * sx).roundToInt()
+                        val cy = ((rect.exactCenterY()) * sy).roundToInt()
+                        val x0 = (rect.left * sx).roundToInt()
+                        val y0 = (rect.top * sy).roundToInt()
+                        val x1 = (rect.right * sx).roundToInt()
+                        val y1 = (rect.bottom * sy).roundToInt()
+                        val sig = "$label|$cx|$cy"
+                        if (seen.add(sig)) {
+                            val role = when {
+                                isEditable -> "输入"
+                                isClickable -> "点"
+                                clsShort.contains("Button", ignoreCase = true) -> "钮"
+                                clsShort.contains("Switch", ignoreCase = true) || node.isCheckable -> "开关"
+                                else -> "文"
+                            }
+                            val line = "[$count] $role \"${label.ifEmpty { clsShort }}\" 中心($cx,$cy) 框[$x0,$y0,$x1,$y1]\n"
+                            if (out.length + line.length <= maxChars) {
+                                out.append(line)
+                                count++
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                queue.add(child)
+            }
+        }
+        return out.toString().trimEnd()
+    }
+
+    /**
+     * Returns the visible label (`text` / `contentDescription`) of the smallest non-password node
+     * covering `(x, y)` in screen pixels, used by the client-side sensitive-action guard.
+     */
+    fun describeNodeAt(x: Int, y: Int): String {
+        val roots = collectExternalRoots()
+        if (roots.isEmpty()) return ""
+        val rect = Rect()
+        var bestLabel = ""
+        var bestArea = Long.MAX_VALUE
+        fun walk(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser || node.isPassword) return
+            node.getBoundsInScreen(rect)
+            if (!rect.contains(x, y)) return
+            val label = node.text?.toString()?.trim().orEmpty()
+                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            if (label.isNotEmpty()) {
+                val area = rect.width().toLong() * rect.height().toLong()
+                if (area in 1 until bestArea) {
+                    bestArea = area
+                    bestLabel = label.replace(Regex("\\s+"), " ").take(48)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+            }
+        }
+        for (r in roots) walk(r)
+        return bestLabel
+    }
+
     companion object {
         const val STATUS_ENABLED = "enabled"
         const val STATUS_ENABLED_NOT_BOUND = "enabled_not_bound"

@@ -457,6 +457,80 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStep
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativePlanAgentStepExt<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    task: JString<'caller>,
+    step: jint,
+    max_steps: jint,
+    history_json: JString<'caller>,
+    screen_w: jint,
+    screen_h: jint,
+    ui_tree_text: JString<'caller>,
+    meanwhile_note: JString<'caller>,
+    prev_unmoved: jboolean,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let task_str = task.to_string();
+        let hist_str = history_json.to_string();
+        let tree_str = ui_tree_text.to_string();
+        let note_str = meanwhile_note.to_string();
+        let resp = agent_loop::plan_step_blocking_ext(
+            &task_str,
+            step.max(1) as u32,
+            max_steps.max(1) as u32,
+            &hist_str,
+            screen_w.max(0) as u32,
+            screen_h.max(0) as u32,
+            &tree_str,
+            &note_str,
+            prev_unmoved,
+        );
+        let json = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeResetAgentSession<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    agent_loop::reset_agent_session();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSnapshotPreActionFrame<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    tap_x: jint,
+    tap_y: jint,
+) -> jboolean {
+    let tx = (tap_x >= 0).then_some(tap_x);
+    let ty = (tap_y >= 0).then_some(tap_y);
+    agent_loop::snapshot_pre_action_frame(tx, ty)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCheckScreenChanged<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    tap_x: jint,
+    tap_y: jint,
+    radius_px: jint,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let tx = (tap_x >= 0).then_some(tap_x);
+        let ty = (tap_y >= 0).then_some(tap_y);
+        let diff = agent_loop::check_frame_changed(tx, ty, radius_px);
+        let json = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".into());
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelAgentStep<'caller>(
     _unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

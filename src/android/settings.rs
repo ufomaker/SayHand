@@ -86,9 +86,12 @@ struct PersistedSettings {
     pub transcribe_model: String,
     /// Send screenshot requests twice concurrently and keep the quicker answer (costs ~2x).
     pub twice: bool,
+    /// Enlarge the target area and verify before every tap (upstream `dab3b09`, off by default).
+    pub precise_click: bool,
     pub voice_mode: String,
     pub sample_rate: u32,
     pub proxy: String,
+    pub budget_daily_usd: f64,
     pub budget_total_usd: f64,
     pub budget_since: String,
     pub budget_refresh_s: u64,
@@ -109,9 +112,11 @@ impl Default for PersistedSettings {
             transcribe_url: DEFAULT_TRANSCRIBE_URL.into(),
             transcribe_model: DEFAULT_TRANSCRIBE_MODEL.into(),
             twice: false,
+            precise_click: false,
             voice_mode: DEFAULT_VOICE_MODE.into(),
             sample_rate: DEFAULT_SAMPLE_RATE,
             proxy: String::new(),
+            budget_daily_usd: 0.0,
             budget_total_usd: 0.0,
             budget_since: String::new(),
             budget_refresh_s: DEFAULT_REFRESH_S,
@@ -140,9 +145,11 @@ pub struct AndroidSettings {
     pub minicpm_key: String,
     pub admin_key: String,
     pub twice: bool,
+    pub precise_click: bool,
     pub voice_mode: String,
     pub sample_rate: u32,
     pub proxy: String,
+    pub budget_daily_usd: f64,
     pub budget_total_usd: f64,
     pub budget_since: String,
     pub budget_refresh_s: u64,
@@ -171,9 +178,11 @@ impl Default for AndroidSettings {
             minicpm_key: String::new(),
             admin_key: String::new(),
             twice: p.twice,
+            precise_click: p.precise_click,
             voice_mode: p.voice_mode,
             sample_rate: p.sample_rate,
             proxy: p.proxy,
+            budget_daily_usd: p.budget_daily_usd,
             budget_total_usd: p.budget_total_usd,
             budget_since: p.budget_since,
             budget_refresh_s: p.budget_refresh_s,
@@ -195,9 +204,11 @@ impl AndroidSettings {
             transcribe_url: self.transcribe_url.clone(),
             transcribe_model: self.transcribe_model.clone(),
             twice: self.twice,
+            precise_click: self.precise_click,
             voice_mode: self.voice_mode.clone(),
             sample_rate: self.sample_rate,
             proxy: self.proxy.clone(),
+            budget_daily_usd: self.budget_daily_usd,
             budget_total_usd: self.budget_total_usd,
             budget_since: self.budget_since.clone(),
             budget_refresh_s: self.budget_refresh_s,
@@ -216,9 +227,11 @@ impl AndroidSettings {
         self.transcribe_url = p.transcribe_url;
         self.transcribe_model = p.transcribe_model;
         self.twice = p.twice;
+        self.precise_click = p.precise_click;
         self.voice_mode = p.voice_mode;
         self.sample_rate = p.sample_rate;
         self.proxy = p.proxy;
+        self.budget_daily_usd = p.budget_daily_usd;
         self.budget_total_usd = p.budget_total_usd;
         self.budget_since = p.budget_since;
         self.budget_refresh_s = p.budget_refresh_s;
@@ -580,6 +593,9 @@ fn normalize_and_validate(mut s: AndroidSettings) -> Result<AndroidSettings> {
     if s.sample_rate != 16000 && s.sample_rate != 48000 {
         bail!("采样率仅支持 16000 或 48000 Hz");
     }
+    if !s.budget_daily_usd.is_finite() || s.budget_daily_usd < 0.0 {
+        bail!("每日预算上限须为非负数");
+    }
     if !s.budget_total_usd.is_finite() || s.budget_total_usd < 0.0 {
         bail!("预算总金额须为非负数");
     }
@@ -893,6 +909,9 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     if let Some(v) = obj.get("twice").and_then(Value::as_bool) {
         next.twice = v;
     }
+    if let Some(v) = obj.get("precise_click").and_then(Value::as_bool) {
+        next.precise_click = v;
+    }
     if let Some(v) = obj.get("voice_mode").and_then(Value::as_str) {
         next.voice_mode = v.into();
     }
@@ -901,6 +920,17 @@ pub fn save_json(raw_json: &str) -> Result<AndroidSettings> {
     }
     if let Some(v) = obj.get("proxy").and_then(Value::as_str) {
         next.proxy = v.into();
+    }
+    if let Some(v) = obj.get("budget_daily_usd") {
+        if let Some(n) = v.as_f64() {
+            next.budget_daily_usd = n;
+        } else if let Some(s) = v.as_str() {
+            next.budget_daily_usd = if s.trim().is_empty() {
+                0.0
+            } else {
+                s.trim().parse::<f64>().context("每日预算上限格式无效")?
+            };
+        }
     }
     if let Some(v) = obj.get("budget_total_usd") {
         if let Some(n) = v.as_f64() {
@@ -1102,6 +1132,7 @@ pub fn redacted_json() -> String {
         "transcribe_url": s.transcribe_url,
         "transcribe_model": s.transcribe_model,
         "twice": s.twice,
+        "precise_click": s.precise_click,
         "active_voice_key_slot": voice_slot_used,
         "has_voice_key": !voice_key_raw.is_empty(),
         "voice_key_reused": voice_reused,
@@ -1114,6 +1145,7 @@ pub fn redacted_json() -> String {
         "voice_mode": s.voice_mode,
         "sample_rate": s.sample_rate,
         "proxy": s.proxy,
+        "budget_daily_usd": s.budget_daily_usd,
         "budget_total_usd": s.budget_total_usd,
         "budget_since": s.budget_since,
         "budget_refresh_s": s.budget_refresh_s,

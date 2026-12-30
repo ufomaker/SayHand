@@ -70,6 +70,7 @@ fn build_android_config(s: &settings::AndroidSettings) -> (Config, Provider) {
         AuthMode::ApiKey
     };
     cfg.provider.twice = s.twice;
+    cfg.budget.daily_usd = s.budget_daily_usd.max(0.0);
     cfg.budget.total_usd = s.budget_total_usd.max(0.0);
     cfg.budget.since = s.budget_since.clone();
     cfg.budget.refresh_s = s.budget_refresh_s;

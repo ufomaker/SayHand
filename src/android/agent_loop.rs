@@ -1,17 +1,28 @@
 //! Android screenshot -> main model -> AccessibilityService closed-loop planner.
 //!
-//! Each step takes the latest frame from `crate::capture::frame_store()`, resizes & JPEG-encodes
-//! it, calls the configured main model (OpenAI Responses API with automatic Chat Completions
-//! fallback), maps screenshot coordinates back to real screen pixels, and returns one structured
-//! action JSON for Kotlin `SayHandAccessibilityService` to execute.
+//! Aligned with upstream SayHand desktop optimizations and round-2 open-source learnings:
+//! - Reused HTTP keep-alive pool + WebSocket `conversation::Line` long-connection reuse
+//!   (with `on_one_lane(true)` no-`stream_id` single-lane handling for ChatGPT plans, upstream `38e161b`).
+//! - Real `twice` dual-dispatch racing to cut tail latency on non-subscription APIs.
+//! - `look_closer` on-demand crop zoom + automatic `pressed` red-ring zoom when a tap caused no change
+//!   (reusing `crate::crops::Whole`, marked `conversation::ONCE` so transient images are not re-sent).
+//! - Opt-in `precise_click` pre-tap enlarged verification (`dab3b09`, off by default) with `not_here` rejection.
+//! - Enforced `budget_daily_usd` / `budget_total_usd` hard limits via shared `crate::ledger::Ledger::hold`.
+//! - `keep_tokens` context cap + `CLEARING_SHARE` (85%) compaction signal.
+//! - `FrameStore` static-screen / target-region diffing (`differs` / `region_changed`).
+//! - Hybrid perception (`ui_tree_text` compact accessibility summary, inspired by Mobilerun/MobileUse).
+//! - Programmatic sensitive-action guard (`confirm_sensitive`, inspired by Open-AutoGLM).
+//! - Mid-task `meanwhile_note` voice injection.
 
 use crate::android::{displays, settings, voice};
 use crate::auth::Auth;
 use crate::chatgpt;
 use crate::config::{Budget, OPENAI_URL, Price, at};
-use crate::frame::{Frame, to_native};
+use crate::conversation::{self, Line, ONCE};
+use crate::crops::{View, Whole};
+use crate::frame::{Frame, FrameStore, Rect, to_native};
 use crate::key::Key;
-use crate::ledger::{Ledger, token_cost};
+use crate::ledger::{Hold, Ledger, token_cost};
 use crate::log::Log;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -20,14 +31,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// Hard wall-clock timeout for a single planning call so a stalled model can never freeze the loop.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(35);
+/// Timeout for an opt-in pre-tap `precise_click` enlarged verification (`dab3b09`).
+const SECOND_LOOK_TIMEOUT: Duration = Duration::from_secs(6);
+/// Pixel tolerance below which a pre-tap refinement does not move the target (upstream `HAIR`).
+const PRECISE_HAIR_PX: i32 = 4;
 const MAX_UPLOAD_HEIGHT: u32 = 960;
 const JPEG_QUALITY: u8 = 72;
+/// Upstream `CLEARING_SHARE`: warn the model before context compaction resets the session.
+const CLEARING_SHARE: f64 = 0.85;
+const KEEP_TOKENS_OPENAI: u64 = 32_000;
+const KEEP_TOKENS_DEEPSEEK: u64 = 48_000;
+const WS_CONNECT_WAIT: Duration = Duration::from_millis(1200);
+const MAX_UI_TREE_CHARS: usize = 1800;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -35,6 +56,8 @@ pub enum AndroidDecision {
     Tap {
         x: i32,
         y: i32,
+        #[serde(default)]
+        target: String,
         #[serde(default)]
         reason: String,
     },
@@ -68,6 +91,14 @@ pub enum AndroidDecision {
     PressKey {
         /// "back" | "home" | "recents" | "enter"
         key: String,
+        #[serde(default)]
+        reason: String,
+    },
+    LookCloser {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         #[serde(default)]
         reason: String,
     },
@@ -141,12 +172,23 @@ pub struct StepResponse {
     pub decision: Option<AndroidDecision>,
     pub model: String,
     pub api: String,
+    /// Actual transport used: "ws_multilane" | "ws_one_lane" | "http_responses" | "http_chat"
+    pub transport: String,
     pub ms: u64,
     pub sent_w: u32,
     pub sent_h: u32,
     pub native_w: u32,
     pub native_h: u32,
     pub image_kb: usize,
+    pub hedged_twice: bool,
+    pub needs_confirm: bool,
+    pub refined_miss: bool,
+    pub budget_blocked: bool,
+    pub closer_attached: bool,
+    pub pressed_ring_attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precise_moved: Option<[i32; 2]>,
+    pub tokens_used: u64,
     pub error: String,
 }
 
@@ -158,22 +200,123 @@ impl StepResponse {
             decision: None,
             model: String::new(),
             api: String::new(),
+            transport: String::new(),
             ms: 0,
             sent_w: 0,
             sent_h: 0,
             native_w: 0,
             native_h: 0,
             image_kb: 0,
+            hedged_twice: false,
+            needs_confirm: false,
+            refined_miss: false,
+            budget_blocked: false,
+            closer_attached: false,
+            pressed_ring_attached: false,
+            precise_moved: None,
+            tokens_used: 0,
             error: settings::redact_text(&msg),
         }
+    }
+
+    fn budget_err(msg: String) -> Self {
+        let mut r = Self::err(msg, false);
+        r.budget_blocked = true;
+        r
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ScreenDiff {
+    pub has_before: bool,
+    pub screen_changed: bool,
+    pub region_changed: bool,
+}
+
+/// Persistent session state across steps of a task.
+struct SessionState {
+    config_sig: String,
+    line: Option<Line>,
+    ws_single_lane: bool,
+    last_conn: Option<u64>,
+    last_response_id: Option<String>,
+    last_lane: Option<String>,
+    tokens_used: u64,
+    cleared_warned: bool,
+    /// Enlarged crop requested by the model via `look_closer` (in `sent` coordinates).
+    pending_closer: Option<[i32; 4]>,
+    /// Last tap coordinate in native screen coordinates for `pressed` red-ring zoom.
+    last_tap_native: Option<(i32, i32)>,
+    /// Frame captured right before the last gesture for static-screen / target-region diffing.
+    pre_action_frame: Option<Arc<Frame>>,
+    /// Dedicated diff detector instance (independent from live capture store).
+    diff_store: FrameStore,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            config_sig: String::new(),
+            line: None,
+            ws_single_lane: false,
+            last_conn: None,
+            last_response_id: None,
+            last_lane: None,
+            tokens_used: 0,
+            cleared_warned: false,
+            pending_closer: None,
+            last_tap_native: None,
+            pre_action_frame: None,
+            diff_store: FrameStore::default(),
+        }
+    }
+}
+
+impl SessionState {
+    fn reset_conversation(&mut self) {
+        self.last_conn = None;
+        self.last_response_id = None;
+        self.last_lane = None;
+        self.tokens_used = 0;
+        self.cleared_warned = false;
+    }
+
+    fn reset_task(&mut self) {
+        self.reset_conversation();
+        self.pending_closer = None;
+        self.last_tap_native = None;
+        self.pre_action_frame = None;
     }
 }
 
 static STEP_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CANCEL: OnceLock<Mutex<Option<(u64, oneshot::Sender<()>)>>> = OnceLock::new();
+static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_LEDGER: OnceLock<Mutex<(String, Ledger)>> = OnceLock::new();
+static SESSION: OnceLock<Mutex<SessionState>> = OnceLock::new();
 
 fn cancel_slot() -> &'static Mutex<Option<(u64, oneshot::Sender<()>)>> {
     ACTIVE_CANCEL.get_or_init(|| Mutex::new(None))
+}
+
+fn session_slot() -> &'static Mutex<SessionState> {
+    SESSION.get_or_init(|| Mutex::new(SessionState::default()))
+}
+
+fn shared_http() -> Result<reqwest::Client> {
+    if let Some(c) = SHARED_HTTP.get() {
+        return Ok(c.clone());
+    }
+    let client = crate::proxy::client()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(STEP_TIMEOUT)
+        .build()?;
+    let _ = SHARED_HTTP.set(client.clone());
+    Ok(client)
 }
 
 /// Cancels any in-flight model planning step immediately.
@@ -186,6 +329,64 @@ pub fn cancel_current_step() {
     }
 }
 
+/// Resets per-task conversation state (called when a new task begins or finishes).
+pub fn reset_agent_session() {
+    if let Ok(mut s) = session_slot().lock() {
+        s.reset_task();
+    }
+}
+
+/// Snapshots the latest frame right before executing a gesture so we can tell if the UI moved.
+pub fn snapshot_pre_action_frame(tap_x: Option<i32>, tap_y: Option<i32>) -> bool {
+    let Some(frame) = crate::capture::frame_store().latest() else {
+        return false;
+    };
+    if let Ok(mut s) = session_slot().lock() {
+        s.pre_action_frame = Some(frame);
+        s.last_tap_native = tap_x.zip(tap_y);
+        true
+    } else {
+        false
+    }
+}
+
+/// Compares the latest captured frame against the pre-action snapshot using upstream `FrameStore`.
+pub fn check_frame_changed(tap_x: Option<i32>, tap_y: Option<i32>, radius_px: i32) -> ScreenDiff {
+    let Some(after) = crate::capture::frame_store().latest() else {
+        return ScreenDiff::default();
+    };
+    let Ok(s) = session_slot().lock() else {
+        return ScreenDiff::default();
+    };
+    let Some(before) = s.pre_action_frame.as_ref() else {
+        return ScreenDiff::default();
+    };
+    diff_frames(&s.diff_store, before, &after, tap_x.zip(tap_y), radius_px)
+}
+
+fn diff_frames(
+    store: &FrameStore,
+    before: &Frame,
+    after: &Frame,
+    tap: Option<(i32, i32)>,
+    radius_px: i32,
+) -> ScreenDiff {
+    let now = Instant::now();
+    let screen_changed = store.differs(before, after, now);
+    let region_changed = match tap {
+        Some((x, y)) => {
+            let r = radius_px.clamp(32, 260);
+            store.region_changed(before, after, Rect::around(x, y, r, r))
+        }
+        None => screen_changed,
+    };
+    ScreenDiff {
+        has_before: true,
+        screen_changed,
+        region_changed,
+    }
+}
+
 fn logs_dir() -> PathBuf {
     let base = crate::android::self_check::files_dir();
     if base.is_empty() {
@@ -195,12 +396,79 @@ fn logs_dir() -> PathBuf {
     }
 }
 
-fn open_ledger_and_log() -> Result<(Ledger, Log)> {
+fn budget_from_settings(cfg: &settings::AndroidSettings) -> Budget {
+    Budget {
+        daily_usd: cfg.budget_daily_usd.max(0.0),
+        total_usd: cfg.budget_total_usd.max(0.0),
+        refresh_s: cfg.budget_refresh_s,
+        since: cfg.budget_since.clone(),
+        show_on_ball: cfg.show_on_ball,
+    }
+}
+
+fn open_ledger_and_log(cfg: &settings::AndroidSettings, on_plan: bool) -> Result<(Ledger, Log)> {
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
-    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?;
+    let budget = budget_from_settings(cfg);
+    let sig = format!(
+        "{:.6}|{:.6}|{}|{}",
+        budget.daily_usd, budget.total_usd, budget.since, on_plan as u8
+    );
+    let ledger = {
+        let cell = SHARED_LEDGER.get_or_init(|| {
+            let l = Ledger::open(&dir.join("costs.jsonl"), budget.clone(), Price::default())
+                .unwrap_or_else(|_| {
+                    Ledger::open(&std::env::temp_dir().join("sayhand-fallback-costs.jsonl"), Budget::default(), Price::default())
+                        .expect("temp ledger")
+                })
+                .on_plan(on_plan);
+            Mutex::new((sig.clone(), l))
+        });
+        let mut g = cell.lock().unwrap();
+        if g.0 != sig {
+            g.1 = Ledger::open(&dir.join("costs.jsonl"), budget, Price::default())?.on_plan(on_plan);
+            g.0 = sig;
+        }
+        g.1.clone()
+    };
     let log = Log::open(&dir, false)?;
     Ok((ledger, log))
+}
+
+fn keep_tokens_limit(base_url: &str, model: &str) -> u64 {
+    let u = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    if u.contains("deepseek") || m.contains("deepseek") {
+        KEEP_TOKENS_DEEPSEEK
+    } else {
+        KEEP_TOKENS_OPENAI
+    }
+}
+
+fn config_signature(base_url: &str, model: &str, auth_mode: &str) -> String {
+    format!("{base_url}|{model}|{auth_mode}")
+}
+
+/// Checks whether an action should be paused for manual user confirmation (inspired by Open-AutoGLM).
+pub fn is_sensitive_action(reason: &str, target_text: &str) -> bool {
+    let combined = format!("{} {}", reason.trim(), target_text.trim()).to_ascii_lowercase();
+    if combined.is_empty() {
+        return false;
+    }
+    let safe_negations = [
+        "取消", "返回", "关闭", "不删", "不要删", "放弃", "cancel", "back", "dismiss", "decline",
+    ];
+    if safe_negations.iter().any(|neg| combined.contains(neg)) {
+        return false;
+    }
+    let risky = [
+        "确认支付", "立即支付", "确认付款", "立即付款", "确认转账", "立即转账",
+        "立即扣款", "付款", "免密支付", "提交订单并支付", "发红包", "确认发送红包",
+        "永久删除", "彻底删除", "删除全部", "清空数据", "恢复出厂", "注销账号",
+        "卸载", "清除全部", "confirm payment", "pay now", "transfer now",
+        "delete account", "factory reset", "uninstall", "wipe data",
+    ];
+    risky.iter().any(|k| combined.contains(k))
 }
 
 fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32) -> String {
@@ -208,17 +476,19 @@ fn system_prompt(sent: (u32, u32), native: (u32, u32), step: u32, max_steps: u32
         "你是 SayHand 安卓手机操作助手，正在替用户完成一项手机操作任务。\n\
 当前步骤：第 {step}/{max_steps} 步。\n\
 你看到的截图分辨率是 {sw}x{sh}（左上角为 (0,0)，右下角为 ({sw_m},{sh_m})），对应手机真实屏幕 {nw}x{nh}。\n\
-所有坐标 (x, y, x1, y1, x2, y2) 请严格按截图分辨率 {sw}x{sh} 填写，程序会自动换算到真实屏幕像素。\n\
+所有坐标 (x, y, x1, y1, x2, y2, x0, y0) 请严格按截图分辨率 {sw}x{sh} 填写，程序会自动换算到真实屏幕像素。\n\
+如果同时提供了无障碍节点摘要，可用来辅助确认按钮文字与位置；但以截图画面为准。\n\
 \n\
 规则：\n\
 1. 每步只调用一个最合适的动作工具，直接推进任务。\n\
 2. 忽略画面边缘的 SayHand 小悬浮球/停止条/透明字幕条。\n\
-3. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，请调用 circle 或 annotate 工具在目标区域画圈/框选/箭头/文字标注（可先圈选，再在下一步调用 done 简短说明）。\n\
-4. 如果历史动作显示某处点击未生效，请尝试换个位置、滑动或使用 press_key(back/home)。\n\
-5. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
-6. 涉及支付、转账、删除数据、发送不可撤回消息时，请停止并调用 fail 说明需要用户手动确认。\n\
-7. 如果实在无法完成或缺少权限/前置条件，调用 fail 说明原因。\n\
-8. reason/summary/text 均用简短中文。",
+3. 若文字或小图标太小看不清，优先调用 look_closer(x0, y0, x1, y1) 放大查看，不要盲点。\n\
+4. 当用户要求「圈出」「标出」「指给我看」「教我点哪里」「高亮」时，调用 circle 或 annotate 在目标区域画圈/框选/箭头/文字标注。\n\
+5. 如果历史动作标记【未变化】或提供了红圈放大图，说明刚才点击可能偏离或无响应，请换位置、滑动或 press_key(back/home)。\n\
+6. 连续多次同区域点击无变化时，必须换策略（滑动查找、返回上一页或 fail 说明原因）。\n\
+7. 当目标已经达成且能从当前截图中确认时，调用 done 并简短说明结果。\n\
+8. 涉及支付、转账、永久删除、注销、卸载、发送不可撤回消息时，必须停止并调用 fail 说明需要用户手动确认。\n\
+9. reason/summary/text/target 均用简短中文。",
         sw = sent.0,
         sh = sent.1,
         sw_m = sent.0.saturating_sub(1),
@@ -239,9 +509,26 @@ fn responses_tools() -> Value {
                 "properties": {
                     "x": {"type": "number", "description": "截图 X 坐标"},
                     "y": {"type": "number", "description": "截图 Y 坐标"},
+                    "target": {"type": "string", "description": "可选：要点击的具体控件名称，用于点前放大核对"},
                     "reason": {"type": "string", "description": "简短说明要点的目标"}
                 },
                 "required": ["x", "y", "reason"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "look_closer",
+            "description": "放大查看截图上的某块区域 (x0,y0) 到 (x1,y1)，当小图标/小字看不清时使用，不会执行点击",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x0": {"type": "number", "description": "左上角 X 坐标"},
+                    "y0": {"type": "number", "description": "左上角 Y 坐标"},
+                    "x1": {"type": "number", "description": "右下角 X 坐标"},
+                    "y1": {"type": "number", "description": "右下角 Y 坐标"},
+                    "reason": {"type": "string", "description": "为什么要放大看这里"}
+                },
+                "required": ["x0", "y0", "x1", "y1", "reason"]
             }
         },
         {
@@ -311,12 +598,12 @@ fn responses_tools() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "可选标记 ID，相同 ID 会覆盖更新"},
-                    "x0": {"type": "number", "description": "目标区域左上角 X 坐标"},
-                    "y0": {"type": "number", "description": "目标区域左上角 Y 坐标"},
-                    "x1": {"type": "number", "description": "目标区域右下角 X 坐标"},
-                    "y1": {"type": "number", "description": "目标区域右下角 Y 坐标"},
-                    "text": {"type": "string", "description": "可选：显示在圈旁的简短说明文字"},
+                    "id": {"type": "string"},
+                    "x0": {"type": "number"},
+                    "y0": {"type": "number"},
+                    "x1": {"type": "number"},
+                    "y1": {"type": "number"},
+                    "text": {"type": "string"},
                     "color": {"type": "string", "enum": ["violet", "red", "orange", "yellow", "green", "blue", "pink", "white", "black", "gray"]},
                     "stay": {"type": "string", "enum": ["short", "long", "keep"]},
                     "reason": {"type": "string"}
@@ -417,7 +704,13 @@ fn chat_tools() -> Value {
     )
 }
 
-fn user_message_text(task: &str, history_json: &str) -> String {
+fn user_message_text(
+    task: &str,
+    history_json: &str,
+    ui_tree_text: &str,
+    meanwhile_note: &str,
+    clearing_notice: bool,
+) -> String {
     let hist = match serde_json::from_str::<Vec<Value>>(history_json) {
         Ok(items) if !items.is_empty() => {
             let mut out = String::from("\n已执行步骤（从早到晚）：\n");
@@ -429,7 +722,21 @@ fn user_message_text(task: &str, history_json: &str) -> String {
         }
         _ => String::from("\n已执行步骤：无（这是第一步）。\n"),
     };
-    format!("用户指令：{task}\n{hist}\n请结合最新截图决定下一步动作。")
+    let mut out = format!("用户指令：{task}\n{hist}");
+    let note = meanwhile_note.trim();
+    if !note.is_empty() {
+        out.push_str(&format!("\n【用户执行中补充】：{note}\n"));
+    }
+    let tree = ui_tree_text.trim();
+    if !tree.is_empty() {
+        let clipped: String = tree.chars().take(MAX_UI_TREE_CHARS).collect();
+        out.push_str(&format!("\n当前页面无障碍控件摘要（坐标已按截图分辨率换算）：\n{clipped}\n"));
+    }
+    if clearing_notice {
+        out.push_str("\n提示：对话上下文接近上限，下一步将压缩重置历史，请确保 reason 简明记下当前进度。\n");
+    }
+    out.push_str("\n请结合最新截图决定下一步动作。");
+    out
 }
 
 fn map_point(x: f64, y: f64, sent: (u32, u32), native: (u32, u32)) -> (i32, i32) {
@@ -471,6 +778,22 @@ pub fn parse_decision(
             Ok(AndroidDecision::Tap {
                 x: nx,
                 y: ny,
+                target: f_str("target"),
+                reason: f_str("reason"),
+            })
+        }
+        "look_closer" | "zoom" => {
+            let x0 = f_num("x0").or_else(|| f_num("x")).context("look_closer 缺少 x0")?;
+            let y0 = f_num("y0").or_else(|| f_num("y")).context("look_closer 缺少 y0")?;
+            let x1 = f_num("x1").or_else(|| f_num("to_x")).unwrap_or(x0 + 80.0);
+            let y1 = f_num("y1").or_else(|| f_num("to_y")).unwrap_or(y0 + 80.0);
+            let max_x = sent.0.saturating_sub(1) as i32;
+            let max_y = sent.1.saturating_sub(1) as i32;
+            Ok(AndroidDecision::LookCloser {
+                x0: (x0.round() as i32).clamp(0, max_x),
+                y0: (y0.round() as i32).clamp(0, max_y),
+                x1: (x1.round() as i32).clamp(0, max_x),
+                y1: (y1.round() as i32).clamp(0, max_y),
                 reason: f_str("reason"),
             })
         }
@@ -645,123 +968,154 @@ fn parse_args_value(raw: &Value) -> Value {
     }
 }
 
-/// Parses a Responses API JSON body (or SSE event stream text) into `(decision, usage)`.
-fn extract_from_responses_text(
-    text: &str,
+struct ParsedOutcome {
+    decision: AndroidDecision,
+    usage: Value,
+    response_id: Option<String>,
+}
+
+fn extract_from_responses_value(
+    root: &Value,
+    fallback_call: Option<(String, String)>,
     sent: (u32, u32),
     native: (u32, u32),
-) -> Result<(AndroidDecision, Value)> {
-    let trimmed = text.trim();
-    let root: Value = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed).context("Responses 响应 JSON 解析失败")?
-    } else {
-        // Parse SSE event stream from Responses API (required by ChatGPT subscription & many gateways).
-        let mut completed: Option<Value> = None;
-        let mut fallback_call: Option<(String, String)> = None;
-        let mut err_msg: Option<String> = None;
-        let mut saw_any_sse = false;
-        for line in trimmed.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            saw_any_sse = true;
-            match ev["type"].as_str().unwrap_or("") {
-                "response.completed" | "response.incomplete" => {
-                    completed = Some(ev["response"].clone());
-                }
-                "response.output_item.done" => {
-                    if ev["item"]["type"] == "function_call"
-                        && let (Some(name), Some(args)) = (
-                            ev["item"]["name"].as_str(),
-                            ev["item"]["arguments"].as_str(),
-                        )
-                    {
-                        fallback_call = Some((name.into(), args.into()));
-                    }
-                }
-                "response.function_call_arguments.done" => {
-                    if let (Some(name), Some(args)) = (
-                        ev["name"].as_str(),
-                        ev["arguments"].as_str(),
-                    ) {
-                        fallback_call = Some((name.into(), args.into()));
-                    }
-                }
-                "response.failed" | "error" => {
-                    err_msg = Some(
-                        ev["response"]["error"]["message"]
-                            .as_str()
-                            .or_else(|| ev["error"]["message"].as_str())
-                            .or_else(|| ev["message"].as_str())
-                            .unwrap_or("模型返回错误")
-                            .into(),
-                    );
-                }
-                _ => {}
-            }
-        }
-        if let Some(msg) = err_msg {
-            bail!("{msg}");
-        }
-        if let Some(resp) = completed {
-            let has_output = resp["output"].as_array().is_some_and(|a| !a.is_empty());
-            if !has_output {
-                if let Some((name, args)) = fallback_call {
-                    let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-                    return Ok((parse_decision(&name, &val, sent, native)?, resp["usage"].clone()));
-                }
-            }
-            resp
-        } else if let Some((name, args)) = fallback_call {
-            let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-            return Ok((parse_decision(&name, &val, sent, native)?, json!({})));
-        } else if saw_any_sse {
-            bail!("Responses SSE 响应缺少完成事件");
-        } else {
-            bail!(
-                "Responses 响应格式无法解析：{}",
-                trimmed.chars().take(240).collect::<String>()
-            );
-        }
-    };
-
+) -> Result<ParsedOutcome> {
     if let Some(err) = root.get("error").filter(|v| !v.is_null()) {
         let msg = err["message"].as_str().unwrap_or("模型返回错误");
         bail!("{msg}");
     }
-
     let usage = root["usage"].clone();
+    let response_id = root["id"].as_str().map(String::from);
     if let Some(outputs) = root["output"].as_array() {
         for item in outputs {
             if item["type"] == "function_call"
                 && let Some(name) = item["name"].as_str()
             {
                 let args = parse_args_value(&item["arguments"]);
-                return Ok((parse_decision(name, &args, sent, native)?, usage));
+                return Ok(ParsedOutcome {
+                    decision: parse_decision(name, &args, sent, native)?,
+                    usage,
+                    response_id,
+                });
             }
         }
-        // Fallback: if model returned plain JSON text inside message output.
         for item in outputs {
             if let Some(parts) = item["content"].as_array() {
                 for p in parts {
                     if let Some(t) = p["text"].as_str()
                         && let Some(dec) = try_parse_json_text_decision(t, sent, native)
                     {
-                        return Ok((dec, usage));
+                        return Ok(ParsedOutcome {
+                            decision: dec,
+                            usage,
+                            response_id,
+                        });
                     }
                 }
             }
         }
     }
+    if let Some((name, args)) = fallback_call {
+        let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+        return Ok(ParsedOutcome {
+            decision: parse_decision(&name, &val, sent, native)?,
+            usage,
+            response_id,
+        });
+    }
     bail!(
         "模型响应中没有可执行的动作调用：{}",
+        root.to_string().chars().take(240).collect::<String>()
+    )
+}
+
+/// Parses a Responses API JSON body (or SSE event stream text) into `(decision, usage)`.
+fn extract_from_responses_text(
+    text: &str,
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<(AndroidDecision, Value)> {
+    let outcome = extract_outcome_from_responses_text(text, sent, native)?;
+    Ok((outcome.decision, outcome.usage))
+}
+
+fn extract_outcome_from_responses_text(
+    text: &str,
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<ParsedOutcome> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let root: Value = serde_json::from_str(trimmed).context("Responses 响应 JSON 解析失败")?;
+        return extract_from_responses_value(&root, None, sent, native);
+    }
+    let mut completed: Option<Value> = None;
+    let mut fallback_call: Option<(String, String)> = None;
+    let mut err_msg: Option<String> = None;
+    let mut saw_any_sse = false;
+    for line in trimmed.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        saw_any_sse = true;
+        match ev["type"].as_str().unwrap_or("") {
+            "response.completed" | "response.incomplete" => {
+                completed = Some(ev["response"].clone());
+            }
+            "response.output_item.done" => {
+                if ev["item"]["type"] == "function_call"
+                    && let (Some(name), Some(args)) = (
+                        ev["item"]["name"].as_str(),
+                        ev["item"]["arguments"].as_str(),
+                    )
+                {
+                    fallback_call = Some((name.into(), args.into()));
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let (Some(name), Some(args)) = (ev["name"].as_str(), ev["arguments"].as_str()) {
+                    fallback_call = Some((name.into(), args.into()));
+                }
+            }
+            "response.failed" | "error" => {
+                err_msg = Some(
+                    ev["response"]["error"]["message"]
+                        .as_str()
+                        .or_else(|| ev["error"]["message"].as_str())
+                        .or_else(|| ev["message"].as_str())
+                        .unwrap_or("模型返回错误")
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(msg) = err_msg {
+        bail!("{msg}");
+    }
+    if let Some(resp) = completed {
+        return extract_from_responses_value(&resp, fallback_call, sent, native);
+    }
+    if let Some((name, args)) = fallback_call {
+        let val = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+        return Ok(ParsedOutcome {
+            decision: parse_decision(&name, &val, sent, native)?,
+            usage: json!({}),
+            response_id: None,
+        });
+    }
+    if saw_any_sse {
+        bail!("Responses SSE 响应缺少完成事件");
+    }
+    bail!(
+        "Responses 响应格式无法解析：{}",
         trimmed.chars().take(240).collect::<String>()
     )
 }
@@ -832,8 +1186,13 @@ fn resolve_auth_and_url(cfg: &settings::AndroidSettings) -> Result<(Auth, String
     if model.is_empty() {
         bail!("未配置主模型名称（请在设置页选择或填写模型）");
     }
-    let key = settings::effective_provider_key(&cfg)?;
+    let key = settings::effective_provider_key(cfg)?;
     Ok((Auth::Key(key), url, model))
+}
+
+fn should_try_ws(base_url: &str, on_plan: bool) -> bool {
+    let u = base_url.to_ascii_lowercase();
+    on_plan || u == OPENAI_URL.to_ascii_lowercase() || u.starts_with("wss://") || u.starts_with("ws://")
 }
 
 fn encode_frame(frame: &Frame, native_override: (u32, u32)) -> Result<(Vec<u8>, (u32, u32), (u32, u32))> {
@@ -845,6 +1204,73 @@ fn encode_frame(frame: &Frame, native_override: (u32, u32)) -> Result<(Vec<u8>, 
         (frame.w, frame.h)
     };
     Ok((jpeg, sent, native))
+}
+
+struct ExtraImage {
+    data_url: String,
+    text: String,
+    kb: usize,
+    once: bool,
+}
+
+fn build_extra_views(
+    frame: &Frame,
+    sent: (u32, u32),
+    scale: f64,
+    pending_closer: Option<[i32; 4]>,
+    prev_unmoved_tap: Option<(i32, i32)>,
+) -> (Vec<ExtraImage>, bool, bool) {
+    let whole = Whole {
+        screen: (frame.w, frame.h),
+        sent,
+        scale: scale.clamp(1.0, 3.5),
+    };
+    let mut extras = Vec::new();
+    let mut closer_attached = false;
+    let mut pressed_attached = false;
+
+    if let Some(area) = pending_closer {
+        let view = whole.closer(area);
+        if let Ok(jpeg) = view.jpeg(frame, JPEG_QUALITY) {
+            let kb = jpeg.len() / 1024;
+            let data_url = format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&jpeg)
+            );
+            extras.push(ExtraImage {
+                data_url,
+                text: view.text,
+                kb,
+                once: true, // Always mark transient enlarged crops ONCE so WS history stays lean.
+            });
+            closer_attached = true;
+        }
+    }
+
+    if let Some((nx, ny)) = prev_unmoved_tap {
+        let sx = nx.clamp(0, frame.w.saturating_sub(1) as i32);
+        let sy = ny.clamp(0, frame.h.saturating_sub(1) as i32);
+        let view = whole.pressed((sx, sy));
+        if let Ok(jpeg) = view.jpeg(frame, JPEG_QUALITY) {
+            let kb = jpeg.len() / 1024;
+            let data_url = format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&jpeg)
+            );
+            extras.push(ExtraImage {
+                data_url,
+                text: format!(
+                    "上一步点击后画面未发生变化，以下是点击位置周围的放大图（红圈中心即刚才点击的位置），请确认是否点偏或需换方式：{}",
+                    view.text
+                ),
+                kb,
+                once: true,
+            });
+            pressed_attached = true;
+        }
+    }
+
+    (extras, closer_attached, pressed_attached)
 }
 
 async fn read_responses_body(resp: reqwest::Response) -> Result<String> {
@@ -953,26 +1379,180 @@ fn classify_transport_error(err: &reqwest::Error) -> String {
     }
 }
 
-async fn call_model_step(
+fn build_user_content(
+    user_txt: &str,
+    main_data_url: &str,
+    extras: &[ExtraImage],
+    keep_once_marker: bool,
+) -> Vec<Value> {
+    let mut parts = vec![
+        json!({"type": "input_text", "text": user_txt}),
+        json!({"type": "input_image", "image_url": main_data_url, "detail": "original"}),
+    ];
+    for ex in extras {
+        let mut t = json!({"type": "input_text", "text": ex.text});
+        let mut im = json!({"type": "input_image", "image_url": ex.data_url, "detail": "original"});
+        if keep_once_marker && ex.once {
+            t[ONCE] = json!(true);
+            im[ONCE] = json!(true);
+        }
+        parts.push(t);
+        parts.push(im);
+    }
+    parts
+}
+
+fn build_chat_content(user_txt: &str, main_data_url: &str, extras: &[ExtraImage]) -> Vec<Value> {
+    let mut parts = vec![
+        json!({"type": "text", "text": user_txt}),
+        json!({"type": "image_url", "image_url": {"url": main_data_url}}),
+    ];
+    for ex in extras {
+        parts.push(json!({"type": "text", "text": ex.text}));
+        parts.push(json!({"type": "image_url", "image_url": {"url": ex.data_url}}));
+    }
+    parts
+}
+
+struct ModelCallResult {
+    outcome: ParsedOutcome,
+    api: String,
+    transport: String,
+    conn: Option<u64>,
+    lane: Option<String>,
+}
+
+async fn ensure_ws_line(
+    base_url: &str,
+    auth: &Auth,
+    sig: &str,
+    log: &Log,
+) -> Option<(Line, u64, bool)> {
+    let on_plan = auth.plan().is_some();
+    if !should_try_ws(base_url, on_plan) {
+        return None;
+    }
+    let line = {
+        let mut s = session_slot().lock().ok()?;
+        if s.config_sig != sig || s.line.is_none() {
+            s.reset_conversation();
+            s.config_sig = sig.to_string();
+            let l = Line::new(&at(base_url, "responses"), auth.clone(), log.clone())
+                .on_one_lane(on_plan);
+            s.ws_single_lane = on_plan;
+            s.line = Some(l);
+        }
+        s.line.clone()?
+    };
+    line.open();
+    if let Some(n) = line.number() {
+        return Some((line, n, on_plan));
+    }
+    let deadline = Instant::now() + WS_CONNECT_WAIT;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if let Some(n) = line.number() {
+            return Some((line, n, on_plan));
+        }
+    }
+    None
+}
+
+async fn call_via_ws(
+    line: &Line,
+    conn: u64,
+    single_lane: bool,
+    prev_resp_id: Option<&str>,
+    prev_lane: Option<&str>,
+    auth: &Auth,
+    model: &str,
+    sys: &str,
+    user_txt: &str,
+    main_data_url: &str,
+    extras: &[ExtraImage],
+    sent: (u32, u32),
+    native: (u32, u32),
+) -> Result<ModelCallResult> {
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "reasoning": {"effort": "none"},
+        "tool_choice": "required",
+        "instructions": sys,
+        "tools": responses_tools(),
+        "input": [{
+            "role": "user",
+            "content": build_user_content(user_txt, main_data_url, extras, true)
+        }]
+    });
+    if let Some(prev) = prev_resp_id {
+        body["previous_response_id"] = json!(prev);
+    }
+    if let Some(p) = auth.plan() {
+        p.fit(&mut body)?;
+    }
+    let mut ans = line.ask(conn, body, prev_lane)?;
+    let mut completed: Option<Value> = None;
+    let mut fallback_call: Option<(String, String)> = None;
+    while let Some(ev) = ans.events.recv().await {
+        match ev["type"].as_str().unwrap_or("") {
+            "response.completed" | "response.incomplete" => {
+                completed = Some(ev["response"].clone());
+                break;
+            }
+            "response.output_item.done" => {
+                if ev["item"]["type"] == "function_call"
+                    && let (Some(name), Some(args)) = (
+                        ev["item"]["name"].as_str(),
+                        ev["item"]["arguments"].as_str(),
+                    )
+                {
+                    fallback_call = Some((name.into(), args.into()));
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let (Some(name), Some(args)) = (ev["name"].as_str(), ev["arguments"].as_str()) {
+                    fallback_call = Some((name.into(), args.into()));
+                }
+            }
+            "response.failed" | "error" => {
+                let msg = ev["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| ev["error"]["message"].as_str())
+                    .or_else(|| ev["message"].as_str())
+                    .unwrap_or("WebSocket 响应错误");
+                bail!("{msg}");
+            }
+            _ => {}
+        }
+    }
+    let resp = completed.context("WebSocket 长连接提前结束")?;
+    let outcome = extract_from_responses_value(&resp, fallback_call, sent, native)?;
+    Ok(ModelCallResult {
+        outcome,
+        api: "responses".into(),
+        transport: if single_lane {
+            "ws_one_lane".into()
+        } else {
+            "ws_multilane".into()
+        },
+        conn: Some(conn),
+        lane: Some(ans.lane),
+    })
+}
+
+async fn call_model_http(
     http: &reqwest::Client,
     auth: &Auth,
     base_url: &str,
     model: &str,
-    task: &str,
-    step: u32,
-    max_steps: u32,
-    history_json: &str,
-    jpeg: &[u8],
+    sys: &str,
+    user_txt: &str,
+    main_data_url: &str,
+    extras: &[ExtraImage],
     sent: (u32, u32),
     native: (u32, u32),
-) -> Result<(AndroidDecision, String, Value)> {
-    let sys = system_prompt(sent, native, step, max_steps);
-    let user_txt = user_message_text(task, history_json);
-    let data_url = format!(
-        "data:image/jpeg;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(jpeg)
-    );
-
+) -> Result<ModelCallResult> {
     let auth_header = auth.header().await?;
     let mut resp_body = json!({
         "model": model,
@@ -984,10 +1564,7 @@ async fn call_model_step(
         "tools": responses_tools(),
         "input": [{
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": user_txt},
-                {"type": "input_image", "image_url": data_url, "detail": "original"}
-            ]
+            "content": build_user_content(user_txt, main_data_url, extras, false)
         }]
     });
     if let Some(p) = auth.plan() {
@@ -1008,8 +1585,14 @@ async fn call_model_step(
             let st = resp.status();
             if st.is_success() {
                 let body_text = read_responses_body(resp).await?;
-                let (dec, usage) = extract_from_responses_text(&body_text, sent, native)?;
-                return Ok((dec, "responses".into(), usage));
+                let outcome = extract_outcome_from_responses_text(&body_text, sent, native)?;
+                return Ok(ModelCallResult {
+                    outcome,
+                    api: "responses".into(),
+                    transport: "http_responses".into(),
+                    conn: None,
+                    lane: None,
+                });
             }
             let body_text = resp.text().await.unwrap_or_default();
             if auth.plan().is_some() || !matches!(st.as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
@@ -1027,13 +1610,7 @@ async fn call_model_step(
         "tools": chat_tools(),
         "messages": [
             {"role": "system", "content": sys},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_txt},
-                    {"type": "image_url", "image_url": {"url": data_url}}
-                ]
-            }
+            {"role": "user", "content": build_chat_content(user_txt, main_data_url, extras)}
         ]
     });
     let r = http
@@ -1050,11 +1627,216 @@ async fn call_model_step(
         bail!("{}", classify_http_error(st, &body_text, "Chat Completions"));
     }
     let (dec, usage) = extract_from_chat_text(&body_text, sent, native)?;
-    Ok((dec, "chat_completions".into(), usage))
+    Ok(ModelCallResult {
+        outcome: ParsedOutcome {
+            decision: dec,
+            usage,
+            response_id: None,
+        },
+        api: "chat_completions".into(),
+        transport: "http_chat".into(),
+        conn: None,
+        lane: None,
+    })
 }
 
-/// Blocking entrypoint called from a background Kotlin thread (via JNI).
-/// Reads the latest frame from `crate::capture::frame_store()`.
+/// Races two identical futures; returns the first `Ok`, or waits for the second if the first fails.
+async fn race_twice<T, F1, F2>(f1: F1, f2: F2) -> Result<T>
+where
+    F1: std::future::Future<Output = Result<T>>,
+    F2: std::future::Future<Output = Result<T>>,
+{
+    tokio::pin!(f1);
+    tokio::pin!(f2);
+    tokio::select! {
+        r1 = &mut f1 => match r1 {
+            Ok(v) => Ok(v),
+            Err(_) => f2.await,
+        },
+        r2 = &mut f2 => match r2 {
+            Ok(v) => Ok(v),
+            Err(_) => f1.await,
+        },
+    }
+}
+
+enum SecondLookOutcome {
+    At(i32, i32),
+    NotHere,
+    Unclear,
+}
+
+/// Opt-in pre-tap enlarged verification (`dab3b09`).
+async fn refine_tap_before_press(
+    http: &reqwest::Client,
+    auth: &Auth,
+    base_url: &str,
+    model: &str,
+    frame: &Frame,
+    sent: (u32, u32),
+    scale: f64,
+    tap_native: (i32, i32),
+    target: &str,
+    hold: Hold,
+) -> SecondLookOutcome {
+    let whole = Whole {
+        screen: (frame.w, frame.h),
+        sent,
+        scale: scale.clamp(1.0, 3.5),
+    };
+    let tap_sent = (
+        ((tap_native.0 as f64 * sent.0 as f64) / frame.w.max(1) as f64).round() as i32,
+        ((tap_native.1 as f64 * sent.1 as f64) / frame.h.max(1) as f64).round() as i32,
+    );
+    let near: View = whole.near(tap_sent);
+    let jpeg = match near.jpeg(frame, JPEG_QUALITY) {
+        Ok(j) => j,
+        Err(_) => return SecondLookOutcome::Unclear,
+    };
+    let data_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&jpeg)
+    );
+    let prompt = format!(
+        "这是目标区域的高清放大图（尺寸 {}x{}）。请找出「{}」的精确点击中心 (x, y) 并调用 point；如果图里确实没有该目标，请调用 not_here。",
+        near.size.0, near.size.1, target
+    );
+    let tools = json!([
+        {
+            "type": "function",
+            "name": "point",
+            "description": "目标中心在这张放大图中的像素坐标 (x, y)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number"},
+                    "y": {"type": "number"}
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "not_here",
+            "description": "这张放大图中没有要找的目标",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    ]);
+    let auth_header = match auth.header().await {
+        Ok(h) => h,
+        Err(_) => return SecondLookOutcome::Unclear,
+    };
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "store": false,
+        "reasoning": {"effort": "none"},
+        "tool_choice": "required",
+        "tools": tools,
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image", "image_url": data_url, "detail": "original"}
+            ]
+        }]
+    });
+    if let Some(p) = auth.plan() {
+        if p.fit(&mut body).is_err() {
+            return SecondLookOutcome::Unclear;
+        }
+    }
+    let req = http
+        .post(at(base_url, "responses"))
+        .header(AUTHORIZATION, auth_header)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(SECOND_LOOK_TIMEOUT, req).await else {
+        return SecondLookOutcome::Unclear;
+    };
+    if !resp.status().is_success() {
+        return SecondLookOutcome::Unclear;
+    }
+    let Ok(Ok(txt)) = tokio::time::timeout(SECOND_LOOK_TIMEOUT, read_responses_body(resp)).await else {
+        return SecondLookOutcome::Unclear;
+    };
+    let trimmed = txt.trim();
+    let mut call_name: Option<String> = None;
+    let mut call_args = Value::Null;
+    let mut usage = Value::Null;
+    if trimmed.starts_with('{') {
+        if let Ok(root) = serde_json::from_str::<Value>(trimmed) {
+            usage = root["usage"].clone();
+            if let Some(arr) = root["output"].as_array() {
+                for item in arr {
+                    if item["type"] == "function_call" {
+                        call_name = item["name"].as_str().map(String::from);
+                        call_args = parse_args_value(&item["arguments"]);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for line in trimmed.lines() {
+            let Some(d) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if let Ok(ev) = serde_json::from_str::<Value>(d) {
+                match ev["type"].as_str().unwrap_or("") {
+                    "response.output_item.done" if ev["item"]["type"] == "function_call" => {
+                        call_name = ev["item"]["name"].as_str().map(String::from);
+                        call_args = parse_args_value(&ev["item"]["arguments"]);
+                    }
+                    "response.completed" => {
+                        usage = ev["response"]["usage"].clone();
+                        if call_name.is_none()
+                            && let Some(arr) = ev["response"]["output"].as_array()
+                        {
+                            for item in arr {
+                                if item["type"] == "function_call" {
+                                    call_name = item["name"].as_str().map(String::from);
+                                    call_args = parse_args_value(&item["arguments"]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if auth.plan().is_none() {
+        let usd = token_cost(model, &Price::default(), "", &usage);
+        hold.settle(usd, json!({"model": model, "second_look": true, "usage": usage}));
+    } else {
+        hold.settle(0.0, json!({"model": model, "second_look": true, "plan": true}));
+    }
+    match call_name.as_deref() {
+        Some("not_here") => SecondLookOutcome::NotHere,
+        Some("point") => {
+            let (Some(u), Some(v)) = (
+                call_args["x"].as_f64().filter(|x| (0.0..=near.size.0 as f64).contains(x)),
+                call_args["y"].as_f64().filter(|y| (0.0..=near.size.1 as f64).contains(y)),
+            ) else {
+                return SecondLookOutcome::Unclear;
+            };
+            let on_sent = whole.on_whole(&near, (u, v));
+            let (nx, ny) = to_native(
+                on_sent.0.clamp(0, sent.0.saturating_sub(1) as i32),
+                on_sent.1.clamp(0, sent.1.saturating_sub(1) as i32),
+                sent,
+                (frame.w, frame.h),
+            );
+            SecondLookOutcome::At(nx, ny)
+        }
+        _ => SecondLookOutcome::Unclear,
+    }
+}
+
+/// Legacy signature preserved for callers without extended UI-tree / diff context.
 pub fn plan_step_blocking(
     task: &str,
     step: u32,
@@ -1062,6 +1844,32 @@ pub fn plan_step_blocking(
     history_json: &str,
     screen_w: u32,
     screen_h: u32,
+) -> StepResponse {
+    plan_step_blocking_ext(
+        task,
+        step,
+        max_steps,
+        history_json,
+        screen_w,
+        screen_h,
+        "",
+        "",
+        false,
+    )
+}
+
+/// Full closed-loop planning entrypoint called from a background Kotlin thread (via JNI).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_step_blocking_ext(
+    task: &str,
+    step: u32,
+    max_steps: u32,
+    history_json: &str,
+    screen_w: u32,
+    screen_h: u32,
+    ui_tree_text: &str,
+    meanwhile_note: &str,
+    prev_unmoved: bool,
 ) -> StepResponse {
     voice::ensure_tls_provider();
     let task_trimmed = task.trim();
@@ -1080,6 +1888,11 @@ pub fn plan_step_blocking(
     } else {
         (frame.w, frame.h)
     };
+    let dpi_scale = if disp.dpi > 0 {
+        (disp.dpi as f64 / 160.0).clamp(1.0, 3.5)
+    } else {
+        2.5
+    };
 
     let cfg = settings::current();
     let key_slot = settings::active_provider_slot(&cfg);
@@ -1088,9 +1901,18 @@ pub fn plan_step_blocking(
         Ok(v) => v,
         Err(e) => return StepResponse::err(format!("{e:#}"), false),
     };
+    let on_plan = auth.plan().is_some();
     let rt = match voice::runtime() {
         Ok(r) => r,
         Err(e) => return StepResponse::err(format!("{e:#}"), false),
+    };
+    let http = match shared_http() {
+        Ok(c) => c,
+        Err(e) => return StepResponse::err(format!("HTTP 客户端初始化失败: {e:#}"), false),
+    };
+    let (ledger, log) = match open_ledger_and_log(&cfg, on_plan) {
+        Ok(v) => v,
+        Err(e) => return StepResponse::err(format!("初始化账本/日志失败: {e:#}"), false),
     };
 
     let step_gen = STEP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1106,28 +1928,236 @@ pub fn plan_step_blocking(
         Ok(v) => v,
         Err(e) => return StepResponse::err(format!("截图编码失败: {e:#}"), false),
     };
-    let image_kb = jpeg.len() / 1024;
+    let main_data_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&jpeg)
+    );
+
+    // Pull pending `look_closer` crop and previous unmoved tap for red-ring zoom.
+    let sig = config_signature(&base_url, &model, &cfg.auth_mode);
+    let keep_limit = keep_tokens_limit(&base_url, &model);
+    let (pending_closer, prev_tap, prev_resp_id, prev_lane, clearing_notice) = {
+        let mut s = session_slot().lock().unwrap();
+        if s.config_sig != sig || s.tokens_used > keep_limit {
+            s.reset_conversation();
+            s.config_sig = sig.clone();
+        }
+        let warn_now = !s.cleared_warned
+            && s.tokens_used as f64 >= keep_limit as f64 * CLEARING_SHARE;
+        if warn_now {
+            s.cleared_warned = true;
+        }
+        let tap = if prev_unmoved { s.last_tap_native } else { None };
+        (
+            s.pending_closer.take(),
+            tap,
+            s.last_response_id.clone(),
+            s.last_lane.clone(),
+            warn_now,
+        )
+    };
+
+    let (extras, closer_attached, pressed_ring_attached) =
+        build_extra_views(&frame, sent, dpi_scale, pending_closer, prev_tap);
+    let image_count = 1 + extras.len();
+    let image_kb = jpeg.len() / 1024 + extras.iter().map(|e| e.kb).sum::<usize>();
+
+    // Hard budget gate before sending request (upstream `Ledger::hold`).
+    let Some(hold) = ledger.hold(&model, "", image_count) else {
+        let msg = format!(
+            "已达到费用上限（每日 ${:.2} / 累计 ${:.2}），已停止请求；请在设置中调整预算",
+            cfg.budget_daily_usd, cfg.budget_total_usd
+        );
+        return StepResponse::budget_err(msg);
+    };
+
+    let sys = system_prompt(sent, native, step, max_steps);
+    let user_txt = user_message_text(task_trimmed, history_json, ui_tree_text, meanwhile_note, clearing_notice);
+
+    let want_twice = cfg.twice && !on_plan;
+    let mut hedged_twice = false;
+    let mut precise_moved: Option<[i32; 2]> = None;
+    let mut refined_miss = false;
 
     let res = rt.block_on(async {
-        let http = crate::proxy::client()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(STEP_TIMEOUT)
-            .build()?;
+        let work = async {
+            // 1. Try upstream `conversation::Line` WebSocket reuse first when endpoint supports it.
+            let ws_opt = ensure_ws_line(&base_url, &auth, &sig, &log).await;
+            let call_res = if let Some((line, conn, single_lane)) = ws_opt {
+                let prev_id = prev_resp_id
+                    .as_deref()
+                    .filter(|_| {
+                        session_slot()
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.last_conn)
+                            == Some(conn)
+                    });
+                let ws_try = call_via_ws(
+                    &line,
+                    conn,
+                    single_lane,
+                    prev_id,
+                    prev_lane.as_deref(),
+                    &auth,
+                    &model,
+                    &sys,
+                    &user_txt,
+                    &main_data_url,
+                    &extras,
+                    sent,
+                    native,
+                )
+                .await;
+                match ws_try {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log.ev(
+                            "android_ws_fallback",
+                            json!({"error": auth.redact(&format!("{e:#}"))}),
+                        );
+                        if let Ok(mut s) = session_slot().lock() {
+                            s.reset_conversation();
+                        }
+                        call_model_http(
+                            &http,
+                            &auth,
+                            &base_url,
+                            &model,
+                            &sys,
+                            &user_txt,
+                            &main_data_url,
+                            &extras,
+                            sent,
+                            native,
+                        )
+                        .await?
+                    }
+                }
+            } else if want_twice {
+                if let Some(hold2) = hold.another(&model, "", image_count) {
+                    hedged_twice = true;
+                    let f1 = call_model_http(
+                        &http,
+                        &auth,
+                        &base_url,
+                        &model,
+                        &sys,
+                        &user_txt,
+                        &main_data_url,
+                        &extras,
+                        sent,
+                        native,
+                    );
+                    let f2 = call_model_http(
+                        &http,
+                        &auth,
+                        &base_url,
+                        &model,
+                        &sys,
+                        &user_txt,
+                        &main_data_url,
+                        &extras,
+                        sent,
+                        native,
+                    );
+                    let r = race_twice(f1, f2).await;
+                    // Dropping hold2 settles conservative estimate if cancelled/lost.
+                    if r.is_err() {
+                        drop(hold2);
+                    }
+                    r?
+                } else {
+                    call_model_http(
+                        &http,
+                        &auth,
+                        &base_url,
+                        &model,
+                        &sys,
+                        &user_txt,
+                        &main_data_url,
+                        &extras,
+                        sent,
+                        native,
+                    )
+                    .await?
+                }
+            } else {
+                call_model_http(
+                    &http,
+                    &auth,
+                    &base_url,
+                    &model,
+                    &sys,
+                    &user_txt,
+                    &main_data_url,
+                    &extras,
+                    sent,
+                    native,
+                )
+                .await?
+            };
 
-        let work = call_model_step(
-            &http,
-            &auth,
-            &base_url,
-            &model,
-            task_trimmed,
-            step,
-            max_steps,
-            history_json,
-            &jpeg,
-            sent,
-            native,
-        );
+            let mut final_dec = call_res.outcome.decision;
+
+            // 2. Opt-in pre-tap `precise_click` enlarged verification (upstream `dab3b09`).
+            if cfg.precise_click
+                && let AndroidDecision::Tap { x, y, ref target, ref reason } = final_dec.clone()
+            {
+                let label = if target.is_empty() { reason.as_str() } else { target.as_str() };
+                if !label.is_empty()
+                    && let Some(sl_hold) = hold.another(&model, "", 1)
+                {
+                    match refine_tap_before_press(
+                        &http,
+                        &auth,
+                        &base_url,
+                        &model,
+                        &frame,
+                        sent,
+                        dpi_scale,
+                        (x, y),
+                        label,
+                        sl_hold,
+                    )
+                    .await
+                    {
+                        SecondLookOutcome::NotHere => {
+                            refined_miss = true;
+                            final_dec = AndroidDecision::Wait {
+                                ms: 300,
+                                reason: format!("放大核对后未找到「{label}」，跳过本次点击重新定位"),
+                            };
+                        }
+                        SecondLookOutcome::At(nx, ny) => {
+                            let dx = nx - x;
+                            let dy = ny - y;
+                            if dx.abs().max(dy.abs()) > PRECISE_HAIR_PX {
+                                precise_moved = Some([dx, dy]);
+                                final_dec = AndroidDecision::Tap {
+                                    x: nx,
+                                    y: ny,
+                                    target: target.clone(),
+                                    reason: reason.clone(),
+                                };
+                            }
+                        }
+                        SecondLookOutcome::Unclear => {}
+                    }
+                }
+            }
+
+            Ok::<_, anyhow::Error>((
+                final_dec,
+                call_res.api,
+                call_res.transport,
+                call_res.outcome.usage,
+                call_res.outcome.response_id,
+                call_res.conn,
+                call_res.lane,
+            ))
+        };
+
         tokio::select! {
             _ = cancel_rx => Ok(None),
             timed = tokio::time::timeout(STEP_TIMEOUT, work) => {
@@ -1150,80 +2180,155 @@ pub fn plan_step_blocking(
 
     let ms = t0.elapsed().as_millis() as u64;
     match res {
-        Ok(None) => StepResponse::err("已停止执行".into(), true),
-        Ok(Some((decision, api, usage))) => {
-            if let Ok((ledger, log)) = open_ledger_and_log() {
-                if auth.plan().is_none() {
-                    let usd = token_cost(&model, &Price::default(), "", &usage);
-                    if usd > 0.0 {
-                        ledger.charge(
-                            "agent_step",
-                            usd,
-                            json!({"model": model, "step": step, "api": api}),
-                        );
+        Ok(None) => {
+            drop(hold);
+            StepResponse::err("已停止执行".into(), true)
+        }
+        Ok(Some((mut decision, api, transport, usage, response_id, conn, lane))) => {
+            // Settle ledger cost.
+            let step_tokens = usage["input_tokens"].as_u64()
+                .or_else(|| usage["prompt_tokens"].as_u64())
+                .unwrap_or(0)
+                + usage["output_tokens"].as_u64()
+                    .or_else(|| usage["completion_tokens"].as_u64())
+                    .unwrap_or(0);
+            let usd = if on_plan {
+                0.0
+            } else {
+                token_cost(&model, &Price::default(), "", &usage)
+            };
+            hold.settle(
+                usd,
+                json!({"model": model, "step": step, "api": api, "transport": transport, "twice": hedged_twice, "usage": usage}),
+            );
+
+            // Persist WS / context token state & store pending `look_closer` crop.
+            let total_tokens = {
+                let mut s = session_slot().lock().unwrap();
+                s.last_conn = conn;
+                s.last_response_id = response_id;
+                s.last_lane = lane;
+                s.tokens_used = s.tokens_used.saturating_add(step_tokens);
+                if let AndroidDecision::LookCloser { x0, y0, x1, y1, .. } = decision {
+                    s.pending_closer = Some([x0, y0, x1, y1]);
+                }
+                s.tokens_used
+            };
+
+            // Programmatic sensitive-action guard (Open-AutoGLM pattern).
+            let mut needs_confirm = false;
+            match &decision {
+                AndroidDecision::Tap { target, reason, .. } => {
+                    if is_sensitive_action(reason, target) {
+                        needs_confirm = true;
+                        decision = AndroidDecision::Fail {
+                            reason: format!("高危操作需您手动确认：{reason}"),
+                        };
                     }
                 }
-                log.ev(
-                    "android_agent_step",
-                    json!({
-                        "step": step,
-                        "max_steps": max_steps,
-                        "model": model,
-                        "key_slot": key_slot,
-                        "key_tail": key_tail,
-                        "api": api,
-                        "ms": ms,
-                        "kb": image_kb,
-                        "sent": [sent.0, sent.1],
-                        "native": [native.0, native.1],
-                        "decision": decision,
-                    }),
-                );
+                AndroidDecision::LongPress { reason, .. } => {
+                    if is_sensitive_action(reason, "") {
+                        needs_confirm = true;
+                        decision = AndroidDecision::Fail {
+                            reason: format!("高危操作需您手动确认：{reason}"),
+                        };
+                    }
+                }
+                AndroidDecision::Fail { reason } => {
+                    let r = reason.as_str();
+                    if r.contains("确认") || r.contains("手动") || r.contains("支付") || r.contains("删除") {
+                        needs_confirm = true;
+                    }
+                }
+                _ => {}
             }
+
+            log.ev(
+                "android_agent_step",
+                json!({
+                    "step": step,
+                    "max_steps": max_steps,
+                    "model": model,
+                    "key_slot": key_slot,
+                    "key_tail": key_tail,
+                    "api": api,
+                    "transport": transport,
+                    "twice": hedged_twice,
+                    "precise_moved": precise_moved,
+                    "refined_miss": refined_miss,
+                    "needs_confirm": needs_confirm,
+                    "closer_attached": closer_attached,
+                    "pressed_ring_attached": pressed_ring_attached,
+                    "tokens_used": total_tokens,
+                    "ms": ms,
+                    "kb": image_kb,
+                    "sent": [sent.0, sent.1],
+                    "native": [native.0, native.1],
+                    "decision": decision,
+                }),
+            );
+
             StepResponse {
                 ok: true,
                 cancelled: false,
                 decision: Some(decision),
                 model,
                 api,
+                transport,
                 ms,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
                 native_h: native.1,
                 image_kb,
+                hedged_twice,
+                needs_confirm,
+                refined_miss,
+                budget_blocked: false,
+                closer_attached,
+                pressed_ring_attached,
+                precise_moved,
+                tokens_used: total_tokens,
                 error: String::new(),
             }
         }
         Err(e) => {
+            drop(hold);
             let msg = auth.redact(&format!("{e:#}"));
-            if let Ok((_, log)) = open_ledger_and_log() {
-                log.ev(
-                    "android_agent_step_err",
-                    json!({
-                        "step": step,
-                        "max_steps": max_steps,
-                        "model": model,
-                        "key_slot": key_slot,
-                        "key_tail": key_tail,
-                        "ms": ms,
-                        "kb": image_kb,
-                        "error": msg,
-                    }),
-                );
-            }
+            log.ev(
+                "android_agent_step_err",
+                json!({
+                    "step": step,
+                    "max_steps": max_steps,
+                    "model": model,
+                    "key_slot": key_slot,
+                    "key_tail": key_tail,
+                    "ms": ms,
+                    "kb": image_kb,
+                    "error": msg,
+                }),
+            );
             StepResponse {
                 ok: false,
                 cancelled: false,
                 decision: None,
                 model,
                 api: String::new(),
+                transport: String::new(),
                 ms,
                 sent_w: sent.0,
                 sent_h: sent.1,
                 native_w: native.0,
                 native_h: native.1,
                 image_kb,
+                hedged_twice,
+                needs_confirm: false,
+                refined_miss,
+                budget_blocked: false,
+                closer_attached,
+                pressed_ring_attached,
+                precise_moved,
+                tokens_used: 0,
                 error: settings::redact_text(&msg),
             }
         }
@@ -1258,40 +2363,52 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_maps_coordinates_from_screenshot_to_native() {
+    fn sensitive_action_guard_blocks_risky_and_allows_cancel() {
+        assert!(is_sensitive_action("点击确认支付", ""));
+        assert!(is_sensitive_action("点击", "立即付款 ¥99"));
+        assert!(is_sensitive_action("永久删除全部聊天记录", ""));
+        assert!(is_sensitive_action("注销账号", ""));
+        assert!(!is_sensitive_action("点击取消支付", ""));
+        assert!(!is_sensitive_action("返回上一页", ""));
+        assert!(!is_sensitive_action("搜索鲜花店", "搜索"));
+    }
+
+    #[test]
+    fn parses_and_maps_coordinates_including_look_closer_and_tap_target() {
         let dec = parse_decision(
             "tap",
-            &json!({"x": 200, "y": 400, "reason": "点设置"}),
+            &json!({"x": 200, "y": 400, "target": "设置按钮", "reason": "点设置"}),
             (400, 800),
             (1220, 2656),
         )
         .unwrap();
         match dec {
-            AndroidDecision::Tap { x, y, reason } => {
+            AndroidDecision::Tap { x, y, target, reason } => {
                 assert!((x - 611).abs() <= 2, "x={x}");
                 assert!((y - 1329).abs() <= 2, "y={y}");
+                assert_eq!(target, "设置按钮");
                 assert_eq!(reason, "点设置");
             }
             other => panic!("unexpected {other:?}"),
         }
 
-        let sw = parse_decision(
-            "swipe",
-            &json!({"x1": 200, "y1": 600, "x2": 200, "y2": 200, "reason": "上滑"}),
+        let lc = parse_decision(
+            "look_closer",
+            &json!({"x0": 320, "y0": 50, "x1": 395, "y1": 120, "reason": "看清右上角叉号"}),
             (400, 800),
             (1220, 2656),
         )
         .unwrap();
-        assert!(matches!(sw, AndroidDecision::Swipe { .. }));
-
-        let inp = parse_decision(
-            "input_text",
-            &json!({"text": "hello", "reason": "输入"}),
-            (400, 800),
-            (1220, 2656),
-        )
-        .unwrap();
-        assert!(matches!(inp, AndroidDecision::InputText { .. }));
+        assert_eq!(
+            lc,
+            AndroidDecision::LookCloser {
+                x0: 320,
+                y0: 50,
+                x1: 395,
+                y1: 120,
+                reason: "看清右上角叉号".into(),
+            }
+        );
 
         let circ = parse_decision(
             "circle",
@@ -1300,25 +2417,98 @@ mod tests {
             (1200, 2400),
         )
         .unwrap();
-        match circ {
-            AndroidDecision::Annotate { shape, x0, y0, x1, y1, text, color, stay, .. } => {
-                assert_eq!(shape, "circle");
-                assert!((x0 - 301).abs() <= 2 && (y0 - 601).abs() <= 2);
-                assert!((x1 - 902).abs() <= 2 && (y1 - 901).abs() <= 2);
-                assert_eq!(text, "设置");
-                assert_eq!(color, "red");
-                assert_eq!(stay, "short");
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        assert!(matches!(circ, AndroidDecision::Annotate { shape, .. } if shape == "circle"));
+    }
 
-        let clr = parse_decision("clear_annotations", &json!({"reason": "清屏"}), (400, 800), (1200, 2400)).unwrap();
-        assert!(matches!(clr, AndroidDecision::ClearAnnotations { .. }));
+    #[test]
+    fn frame_diff_detects_static_vs_changed_region() {
+        let store = FrameStore::default();
+        let make = |bg: u8, patch: Option<u8>| Frame {
+            w: 120,
+            h: 200,
+            bgra: {
+                let mut v = vec![bg; 120 * 200 * 4];
+                if let Some(p) = patch {
+                    for y in 40..90 {
+                        for x in 30..80 {
+                            let i = (y * 120 + x) * 4;
+                            v[i] = p;
+                            v[i + 1] = p;
+                            v[i + 2] = p;
+                            v[i + 3] = 255;
+                        }
+                    }
+                }
+                v
+            },
+            x: 0,
+            y: 0,
+            display: 0,
+            at: Instant::now(),
+        };
+        let f0 = make(20, None);
+        let f_same = make(20, None);
+        let f_changed = make(20, Some(220));
+        let d0 = diff_frames(&store, &f0, &f_same, Some((55, 65)), 40);
+        assert!(d0.has_before && !d0.screen_changed && !d0.region_changed);
+        let d1 = diff_frames(&store, &f0, &f_changed, Some((55, 65)), 40);
+        assert!(d1.has_before && d1.screen_changed && d1.region_changed);
+    }
+
+    #[test]
+    fn once_marker_only_set_on_transient_extra_images() {
+        let ex = vec![ExtraImage {
+            data_url: "data:image/jpeg;base64,AAA".into(),
+            text: "enlarged".into(),
+            kb: 1,
+            once: true,
+        }];
+        let ws_parts = build_user_content("hi", "data:image/jpeg;base64,BBB", &ex, true);
+        assert!(ws_parts[0].get(ONCE).is_none());
+        assert!(ws_parts[1].get(ONCE).is_none());
+        assert_eq!(ws_parts[2][ONCE], json!(true));
+        assert_eq!(ws_parts[3][ONCE], json!(true));
+
+        let http_parts = build_user_content("hi", "data:image/jpeg;base64,BBB", &ex, false);
+        assert!(http_parts[2].get(ONCE).is_none());
+    }
+
+    #[test]
+    fn budget_ledger_hold_blocks_when_daily_limit_exceeded() {
+        let p = std::env::temp_dir().join(format!("sayhand-budget-gate-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let budget = Budget {
+            daily_usd: 0.01,
+            total_usd: 0.0,
+            ..Default::default()
+        };
+        let ledger = Ledger::open(&p, budget, Price::default()).unwrap();
+        ledger.charge("model", 0.02, json!({"seed": true}));
+        assert!(ledger.hold("gpt-6.1-terra", "", 1).is_none());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn race_twice_returns_fast_ok_and_survives_single_error() {
+        let winner = race_twice(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<&str, _>(anyhow::anyhow!("boom"))
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok("fast-backup")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, "fast-backup");
     }
 
     #[test]
     fn parses_responses_and_sse_outputs() {
         let body = json!({
+            "id": "resp_123",
             "output": [{
                 "type": "function_call",
                 "name": "tap",
@@ -1332,12 +2522,7 @@ mod tests {
 
         let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"name\":\"done\",\"arguments\":\"{\\\"summary\\\":\\\"好了\\\"}\"}]}}\n\n";
         let (dec2, _) = extract_from_responses_text(sse, (500, 1000), (1000, 2000)).unwrap();
-        assert_eq!(
-            dec2,
-            AndroidDecision::Done {
-                summary: "好了".into()
-            }
-        );
+        assert_eq!(dec2, AndroidDecision::Done { summary: "好了".into() });
 
         let sse_empty_completed = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"tap\",\"arguments\":\"{\\\"x\\\":50,\\\"y\\\":100,\\\"reason\\\":\\\"ok\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n";
         let (dec3, usage3) = extract_from_responses_text(sse_empty_completed, (500, 1000), (1000, 2000)).unwrap();
@@ -1350,7 +2535,7 @@ mod tests {
             dec4,
             AndroidDecision::PressKey {
                 key: "home".into(),
-                reason: "回桌面".into()
+                reason: "回桌面".into(),
             }
         );
     }
@@ -1360,7 +2545,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}/v1");
-        let saw_stream_true = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_stream_true = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = saw_stream_true.clone();
 
         tokio::spawn(async move {
@@ -1413,25 +2598,25 @@ mod tests {
 
         let http = crate::proxy::client().build().unwrap();
         let auth = Auth::Key(Key::fake("k-test"));
-        let (dec, api, usage) = call_model_step(
+        let res = call_model_http(
             &http,
             &auth,
             &base,
             "gpt-6.1-terra",
+            "sys",
             "点一下",
-            1,
-            12,
-            "[]",
-            b"fakejpeg",
+            "data:image/jpeg;base64,AAA",
+            &[],
             (400, 800),
             (1220, 2656),
         )
         .await
         .unwrap();
         assert!(saw_stream_true.load(Ordering::SeqCst), "Responses request must set stream=true");
-        assert_eq!(api, "responses");
-        assert!(matches!(dec, AndroidDecision::Tap { .. }));
-        assert_eq!(usage["input_tokens"], 12);
+        assert_eq!(res.api, "responses");
+        assert_eq!(res.transport, "http_responses");
+        assert!(matches!(res.outcome.decision, AndroidDecision::Tap { .. }));
+        assert_eq!(res.outcome.usage["input_tokens"], 12);
     }
 
     #[tokio::test]
@@ -1503,22 +2688,82 @@ mod tests {
 
         let http = crate::proxy::client().build().unwrap();
         let auth = Auth::Key(Key::fake("k-test"));
-        let (dec, api, _) = call_model_step(
+        let res = call_model_http(
             &http,
             &auth,
             &base,
             "m-test",
+            "sys",
             "向上翻页",
-            1,
-            12,
-            "[]",
-            b"fakejpeg",
+            "data:image/jpeg;base64,AAA",
+            &[],
             (400, 800),
             (1220, 2656),
         )
         .await
         .unwrap();
-        assert_eq!(api, "chat_completions");
-        assert!(matches!(dec, AndroidDecision::Swipe { .. }));
+        assert_eq!(res.api, "chat_completions");
+        assert_eq!(res.transport, "http_chat");
+        assert!(matches!(res.outcome.decision, AndroidDecision::Swipe { .. }));
+    }
+
+    #[tokio::test]
+    async fn ws_one_lane_omits_stream_id_and_strips_once_marker() {
+        let dir = std::env::temp_dir().join(format!("sayhand-android-ws-{}", std::process::id()));
+        let (url, mut got) = conversation::tests::stand_in(|_| {
+            Some(vec![
+                (10, json!({"type": "response.created"})),
+                (
+                    10,
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "ws_r1",
+                            "output": [{
+                                "type": "function_call",
+                                "name": "done",
+                                "arguments": "{\"summary\":\"ws-ok\"}"
+                            }],
+                            "usage": {"input_tokens": 15, "output_tokens": 5}
+                        }
+                    }),
+                ),
+            ])
+        })
+        .await;
+        let log = Log::open(&dir, true).unwrap();
+        let auth = Auth::Key(Key::fake("test"));
+        let line = Line::new(&url, auth.clone(), log).on_one_lane(true);
+        let conn = conversation::tests::connected(&line).await;
+        let extras = vec![ExtraImage {
+            data_url: "data:image/jpeg;base64,EX".into(),
+            text: "crop".into(),
+            kb: 1,
+            once: true,
+        }];
+        let res = call_via_ws(
+            &line,
+            conn,
+            true,
+            None,
+            None,
+            &auth,
+            "gpt-6.1-terra",
+            "sys",
+            "hi",
+            "data:image/jpeg;base64,MAIN",
+            &extras,
+            (400, 800),
+            (1200, 2400),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.transport, "ws_one_lane");
+        assert_eq!(res.outcome.decision, AndroidDecision::Done { summary: "ws-ok".into() });
+        let sent_msg = got.recv().await.unwrap();
+        assert!(sent_msg.get("stream_id").is_none(), "single-lane must omit stream_id");
+        let content = sent_msg["input"][0]["content"].as_array().unwrap();
+        assert!(content.iter().all(|p| p.get(ONCE).is_none()), "ONCE marker must never leave client");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

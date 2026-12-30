@@ -75,6 +75,20 @@ object SayHandCore {
         screenW: Int,
         screenH: Int,
     ): String
+    external fun nativePlanAgentStepExt(
+        task: String,
+        step: Int,
+        maxSteps: Int,
+        historyJson: String,
+        screenW: Int,
+        screenH: Int,
+        uiTreeText: String,
+        meanwhileNote: String,
+        prevUnmoved: Boolean,
+    ): String
+    external fun nativeResetAgentSession()
+    external fun nativeSnapshotPreActionFrame(tapX: Int, tapY: Int): Boolean
+    external fun nativeCheckScreenChanged(tapX: Int, tapY: Int, radiusPx: Int): String
     external fun nativeCancelAgentStep()
     external fun nativeLoadSettings(): String
     external fun nativeLoadSettingsForEdit(): String

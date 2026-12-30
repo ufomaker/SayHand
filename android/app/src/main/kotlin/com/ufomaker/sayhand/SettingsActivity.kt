@@ -97,6 +97,7 @@ class SettingsActivity : Activity() {
     private lateinit var modePttBtn: Button
     private lateinit var modeOpenBtn: Button
     private lateinit var twiceSwitch: Switch
+    private lateinit var preciseClickSwitch: Switch
     private lateinit var proxyInput: EditText
 
     // Collapsible sections
@@ -124,6 +125,7 @@ class SettingsActivity : Activity() {
     private lateinit var quotaBreakdownText: TextView
     private lateinit var quotaNoticeText: TextView
     private lateinit var quotaRefreshBtn: Button
+    private lateinit var budgetDailyInput: EditText
     private lateinit var budgetTotalInput: EditText
     private lateinit var budgetSinceInput: EditText
     private lateinit var budgetRefreshInput: EditText
@@ -676,7 +678,14 @@ class SettingsActivity : Activity() {
         twiceSwitch = switchRow(
             audioCard,
             "双发竞速 (twice)",
-            "同时发两次取先返回（花费约 2 倍）",
+            "同时发两次取先返回（花费约 2 倍，非订阅有效）",
+            false,
+        )
+        audioCard.addView(spacer(6))
+        preciseClickSwitch = switchRow(
+            audioCard,
+            "点前再看一眼 (precise_click)",
+            "每次点击前裁剪放大目标核对坐标（默认关，多 1 次请求）",
             false,
         )
         audioCard.addView(spacer(10))
@@ -859,6 +868,7 @@ class SettingsActivity : Activity() {
         quotaBody.addView(qBtnRow)
         quotaBody.addView(spacer(10))
 
+        budgetDailyInput = labeledInput(quotaBody, "每日上限 (USD，0=不限)", "例如 3.00", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         budgetTotalInput = labeledInput(quotaBody, "总预算 (USD，0=不限)", "例如 20.00", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         quotaBody.addView(fieldLabel("起始日期 (YYYY-MM-DD)"))
         val sinceRow = LinearLayout(this).apply {
@@ -988,6 +998,7 @@ class SettingsActivity : Activity() {
         selectedModelPreset = ModelPresets.detectModelPreset(pUrl, pModel, selectedAuthMode)
         selectedVoicePreset = ModelPresets.detectVoicePreset(lUrl, lModel, tUrl, tModel)
         twiceSwitch.isChecked = obj.optBoolean("twice", false)
+        preciseClickSwitch.isChecked = obj.optBoolean("precise_click", false)
         if (::minicpmOmniSwitch.isInitialized) {
             minicpmOmniSwitch.isChecked = obj.optBoolean("minicpm_omni_enabled", false) || selectedVoicePreset == "minicpm_omni"
         }
@@ -995,6 +1006,8 @@ class SettingsActivity : Activity() {
         selectedRate = if (obj.optInt("sample_rate", 16000) == 48000) 48000 else 16000
         selectedMode = if (obj.optString("voice_mode", "ptt") == "open_mic") "open_mic" else "ptt"
 
+        val dailyUsd = obj.optDouble("budget_daily_usd", 0.0)
+        budgetDailyInput.setText(if (dailyUsd > 0.0) String.format(Locale.US, "%.2f", dailyUsd) else "")
         val totalUsd = obj.optDouble("budget_total_usd", 0.0)
         budgetTotalInput.setText(if (totalUsd > 0.0) String.format(Locale.US, "%.2f", totalUsd) else "")
         budgetSinceInput.setText(obj.optString("budget_since", ""))
@@ -1369,6 +1382,15 @@ class SettingsActivity : Activity() {
             showStatus("Rust 核心未加载，无法保存设置", isError = true)
             return
         }
+        val dailyStr = budgetDailyInput.text.toString().trim()
+        val dailyVal = if (dailyStr.isEmpty()) 0.0 else {
+            val parsed = dailyStr.toDoubleOrNull()
+            if (parsed == null || !parsed.isFinite() || parsed < 0.0) {
+                showStatus("每日上限金额无效，请输入非负数字或留空", isError = true)
+                return
+            }
+            parsed
+        }
         val totalStr = budgetTotalInput.text.toString().trim()
         val totalVal = if (totalStr.isEmpty()) 0.0 else {
             val parsed = totalStr.toDoubleOrNull()
@@ -1431,6 +1453,7 @@ class SettingsActivity : Activity() {
             }
             put("auth_mode", resolvedAuthMode)
             put("twice", twiceSwitch.isChecked)
+            put("precise_click", preciseClickSwitch.isChecked)
             put("live_url", resolvedLiveUrl)
             put("live_model", resolvedLiveModel)
             put("transcribe_url", resolvedTranscribeUrl)
@@ -1438,6 +1461,7 @@ class SettingsActivity : Activity() {
             put("sample_rate", selectedRate)
             put("voice_mode", selectedMode)
             put("proxy", proxyInput.text.toString().trim())
+            put("budget_daily_usd", dailyVal)
             put("budget_total_usd", totalVal)
             put("budget_since", budgetSinceInput.text.toString().trim())
             put("budget_refresh_s", refreshVal)
@@ -1733,6 +1757,7 @@ class SettingsActivity : Activity() {
         transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
         transcribeModelInput.setText("gpt-transcribe")
         twiceSwitch.isChecked = false
+        preciseClickSwitch.isChecked = false
         proxyInput.setText("")
         selectedRate = 16000
         selectedMode = "ptt"
