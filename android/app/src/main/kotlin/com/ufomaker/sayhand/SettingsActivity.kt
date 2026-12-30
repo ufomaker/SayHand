@@ -1105,6 +1105,24 @@ class SettingsActivity : Activity() {
         val voice = ModelPresets.voiceById(id)
         voiceNoticeText.visibility = View.GONE
         when (id) {
+            "gemini_live_hybrid" -> {
+                liveUrlInput.setText(ModelPresets.GEMINI_LIVE_URL)
+                liveModelInput.setText(ModelPresets.GEMINI_LIVE_HYBRID_MODEL)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText("gpt-transcribe")
+                selectedMode = "open_mic"
+                voiceNoticeText.text = "提示：Gemini Live + GPT 混合模式（需 Gemini API Key + 无障碍权限），日常操作 0.5~1.2s 实时看屏直执，遇密集/小按钮或无变化自动升级 GPT 高清精修。"
+                voiceNoticeText.visibility = View.VISIBLE
+            }
+            "gemini_live" -> {
+                liveUrlInput.setText(ModelPresets.GEMINI_LIVE_URL)
+                liveModelInput.setText(ModelPresets.GEMINI_LIVE_MODEL)
+                transcribeUrlInput.setText(ModelPresets.OPENAI_URL)
+                transcribeModelInput.setText("gpt-transcribe")
+                selectedMode = "open_mic"
+                voiceNoticeText.text = "提示：Gemini Live 实时看屏模式（需 Gemini API Key + 无障碍权限），直接通过 BidiGenerateContent 推送音频与 1fps 屏幕帧执行。"
+                voiceNoticeText.visibility = View.VISIBLE
+            }
             "minicpm" -> {
                 liveUrlInput.setText(ModelPresets.MINICPM_URL)
                 liveModelInput.setText(ModelPresets.MINICPM_MODEL)
@@ -1228,6 +1246,14 @@ class SettingsActivity : Activity() {
             styleRadioCard(voiceCardMap[preset.id], voiceRadioMap[preset.id], active)
             val badge = voiceBadgeMap[preset.id] ?: continue
             val (bText, bBg, bFg) = when (preset.id) {
+                "gemini_live", "gemini_live_hybrid" -> {
+                    val dedicated = keySlotMap["gemini_key"]
+                    when {
+                        dedicated?.has == true -> Triple("已存 ${dedicated.tail}", COLOR_PASS_BG, COLOR_ACCENT)
+                        active -> Triple("待填 Key", COLOR_WARN_BG, COLOR_WARN)
+                        else -> Triple("未存", COLOR_CHIP_BG, COLOR_TEXT_DIM)
+                    }
+                }
                 "minicpm", "minicpm_omni", "minicpm_hybrid" -> {
                     val dedicated = keySlotMap["minicpm_key"]
                     when {
@@ -1454,6 +1480,7 @@ class SettingsActivity : Activity() {
             savedXiaomaUrl
         }
         val resolvedLiveUrl = when (selectedVoicePreset) {
+            "gemini_live", "gemini_live_hybrid" -> ModelPresets.GEMINI_LIVE_URL
             "minicpm", "minicpm_omni", "minicpm_hybrid" -> ModelPresets.MINICPM_URL
             "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
@@ -1461,7 +1488,7 @@ class SettingsActivity : Activity() {
             else -> liveUrlInput.text.toString().trim()
         }
         val resolvedTranscribeUrl = when (selectedVoicePreset) {
-            "minicpm", "minicpm_omni", "minicpm_hybrid", "gpt_live" -> ModelPresets.OPENAI_URL
+            "gemini_live", "gemini_live_hybrid", "minicpm", "minicpm_omni", "minicpm_hybrid", "gpt_live" -> ModelPresets.OPENAI_URL
             "deepseek_open" -> ModelPresets.DEEPSEEK_URL
             "ptt_xiaoma" -> xiaomaEndpoint.ifEmpty { ModelPresets.OPENAI_URL }
             else -> transcribeUrlInput.text.toString().trim()
@@ -1857,6 +1884,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun voiceKeySlot(voiceId: String): String? = when (voiceId) {
+        "gemini_live", "gemini_live_hybrid" -> "gemini_key"
         "minicpm", "minicpm_omni", "minicpm_hybrid" -> "minicpm_key"
         "gpt_live" -> "voice_openai_key"
         "deepseek_open" -> "voice_deepseek_key"
@@ -1871,6 +1899,7 @@ class SettingsActivity : Activity() {
         "voice_openai_key" -> "官方 OpenAI 语音 Key"
         "voice_deepseek_key" -> "官方 DeepSeek 语音 Key"
         "minicpm_key" -> "面壁 MiniCPM-o 5.5 API Key"
+        "gemini_key" -> "Gemini API Key"
         "admin_key" -> "OpenAI Admin Key"
         else -> "API Key"
     }

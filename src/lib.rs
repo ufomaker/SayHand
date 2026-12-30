@@ -48,6 +48,8 @@ mod frame;
 #[cfg(target_os = "android")]
 mod frame_history;
 #[cfg(target_os = "android")]
+mod gemini_live;
+#[cfg(target_os = "android")]
 mod input;
 #[cfg(target_os = "android")]
 mod input_hook;

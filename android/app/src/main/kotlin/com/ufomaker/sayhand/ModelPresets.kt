@@ -13,6 +13,9 @@ object ModelPresets {
     const val MINICPM_MODEL = "minicpm-o-5.5"
     const val MINICPM_OMNI_MODEL = "minicpm-o-5.5-omni"
     const val MINICPM_HYBRID_MODEL = "minicpm-o-5.5-hybrid"
+    const val GEMINI_LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    const val GEMINI_LIVE_MODEL = "gemini-live"
+    const val GEMINI_LIVE_HYBRID_MODEL = "gemini-live-hybrid"
     const val XIAOMA_DEFAULT_HINT = "http://192.168.x.x:3425/v1"
 
     data class ModelPreset(
@@ -88,6 +91,28 @@ object ModelPresets {
     )
 
     val VOICES = listOf(
+        VoicePreset(
+            id = "gemini_live_hybrid",
+            label = "Gemini Live + GPT 混合（极速推荐）",
+            shortLabel = "Gemini+GPT混合",
+            defaultLiveUrl = GEMINI_LIVE_URL,
+            defaultLiveModel = GEMINI_LIVE_HYBRID_MODEL,
+            defaultTranscribeUrl = OPENAI_URL,
+            defaultTranscribeModel = "gpt-transcribe",
+            defaultVoiceMode = "open_mic",
+            subtitle = "0.5–1.2s 全双工实时看屏直执，难处/小目标升级 GPT 高清精修 · Gemini API Key",
+        ),
+        VoicePreset(
+            id = "gemini_live",
+            label = "Gemini Live 实时看屏",
+            shortLabel = "Gemini Live",
+            defaultLiveUrl = GEMINI_LIVE_URL,
+            defaultLiveModel = GEMINI_LIVE_MODEL,
+            defaultTranscribeUrl = OPENAI_URL,
+            defaultTranscribeModel = "gpt-transcribe",
+            defaultVoiceMode = "open_mic",
+            subtitle = "0.5–1.2s 全双工音视频直执（不经 GPT）· Gemini API Key",
+        ),
         VoicePreset(
             id = "minicpm",
             label = "MiniCPM-o 5.5 音频",
@@ -195,6 +220,10 @@ object ModelPresets {
         val lm = liveModel.trim()
         val tm = transcribeModel.trim()
         return when {
+            lm.equals(GEMINI_LIVE_HYBRID_MODEL, ignoreCase = true) ||
+                (lm.startsWith("gemini-", ignoreCase = true) && lm.contains("-hybrid", ignoreCase = true)) -> "gemini_live_hybrid"
+            lm.equals(GEMINI_LIVE_MODEL, ignoreCase = true) ||
+                liveUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) -> "gemini_live"
             lm.equals(MINICPM_HYBRID_MODEL, ignoreCase = true) -> "minicpm_hybrid"
             lm.equals(MINICPM_OMNI_MODEL, ignoreCase = true) -> "minicpm_omni"
             lm.equals(MINICPM_MODEL, ignoreCase = true) || liveUrl.contains("modelbest", ignoreCase = true) -> "minicpm"

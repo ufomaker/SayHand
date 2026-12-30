@@ -1,11 +1,27 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` 阶段 1 `v1.0.24` / `versionCode=31` 已完成，阶段 2 `v1.0.25` 进行中）
-- **阶段 1（`v1.0.24`, `versionCode=31`，零额外费用 Plan B）**：
-  - **帧预编码缓存**（`src/android/agent_loop.rs`）：新增基于 `Arc<Frame>` + `Arc::ptr_eq` 的 `PRE_ENCODED` 单帧缓存（防 ABA），新增异步 `preencode_latest_frame()`；
-  - **边听边开 App + 说话尾段预热**（`src/android/voice.rs`, `jni_bridge.rs`, `SayHandCore.kt`, `AppLauncher.kt`, `VoiceForegroundService.kt`）：将本机可启动 App 列表（默认常见 App 兜底）传入 `Live.apps`，处理 `ListenEv::App`（`addressed >= 0.6`, `sure >= 0.72`, 3s 同应用去重）在常开语音中提前本地拉起目标 App；在 `App`/`Decision`/`Handed`/PTT 停止时异步预热 WS 连接与预编码最新帧。
-  - **验证**：ARM64 真机（`cd9fbfc4`）单元测试 `27 passed; 0 failed`（新增 `preencode_cache_reuses_same_frame_and_invalidates_new_frame`、`early_open_app_threshold_and_cooldown_dedup`）。
-- **下一步（阶段 2 `v1.0.25`, `versionCode=32`）**：接入 **Gemini Live (`BidiGenerateContent`)** 全双工看屏 + 语音 + Function Calling + **GPT HD Hybrid 混合升级**模式，复用现有 `omni` / `hybrid` 管线。
+## 当前状态（Android `android-port` 阶段 1 `v1.0.24` + 阶段 2 `v1.0.25` / `versionCode=32` 已全部完成，未推送）
+- **阶段 2（`v1.0.25`, `versionCode=32`，Gemini Live 全双工看屏 + 语音 + GPT HD Hybrid 模式）**：
+  - **新增 `src/gemini_live.rs`**（挂在 `src/lib.rs` Android 目标下）：实现 Google Gemini Live API (`BidiGenerateContent`) 全双工 WebSocket 客户端，复用 `minicpm_duplex::{DuplexCmd, DuplexEvent, ToolCallRequest}`：
+    - `setup` 配置 `AUDIO` 输出 + 输入/输出转写 + 大写 Schema 工具声明（`open_app`/`click`/`long_press`/`swipe`/`input_text`/`press_key`/`stop` + Hybrid 模式 `escalate_to_gpt`）；
+    - `resample_i16_to_16k` 线性重采样 + 100ms PCM16 分片推流 + `image/jpeg` 实时屏幕帧 + `toolResponse` 回传 + `clientContent` 接续 GPT 后援进度 + 60s 静默保活（防 120s 断开）+ 指数退避重连 + `?key=` URL 脱敏；
+  - **独立 Keystore 槽位与预设接线**（`KeystoreHelper.kt`, `src/android/settings.rs`, `src/android/voice.rs`, `ModelPresets.kt`, `SettingsActivity.kt`, `android/app/build.gradle.kts`）：
+    - 新增第 9 个独立加密槽位 `gemini_key`（`sayhand_key_gemini_v1`）；
+    - `src/android/voice.rs` 抽离共享 `handle_duplex_event(...)`，同时服务 MiniCPM 与 Gemini Live（含音频播报、打断清空、1fps 截屏推流、直接无障碍执行与 GPT HD 升级）；
+    - 设置页新增 **Gemini Live + GPT 混合（极速推荐）** 与 **Gemini Live 实时看屏** 两个预设卡片，默认仍保持现有 `订阅 · ChatGPT · 实时 GPT`。
+  - **验证与产物**：
+    - ARM64 真机（`cd9fbfc4`）单元测试：**`37 passed; 0 failed`**（含 `gemini_live::tests` 3 项、`settings::tests` 7 项、`agent_loop::tests` 16 项、`voice::tests` 11 项）；
+    - Release APK：`dist/SayHand-1.0.25-android-arm64-release.apk`（22M，SHA-256 `a288b0f6972656a6318d6607010bb609ba4af4f33ecbcf75f3937c80d429b89f`，`versionCode=32`）；
+    - 已覆盖安装至小米 `cd9fbfc4`，无障碍与悬浮窗权限正常绑定，`MainActivity` 显示 `v1.0.25` / `● 已就绪` 无崩溃；设置页两张 Gemini Live 新卡片渲染正常。
+- **待用户后续操作**：
+  - 如需实测 0.5–1.2s Gemini Live 全双工看屏体验，请在设置页填入 **Gemini API Key** 并切换至「Gemini Live + GPT 混合（极速推荐）」后开启常开语音；
+  - 是否将 `android-port`（`3ec3161` + 本次 `v1.0.25` 提交）推送到 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.24` / `versionCode=31`，本地提交 `3ec3161`）
+- **帧预编码缓存**（`src/android/agent_loop.rs`）：新增基于 `Arc<Frame>` + `Arc::ptr_eq` 的 `PRE_ENCODED` 单帧缓存（防 ABA）及异步 `preencode_latest_frame()`；
+- **边听边开 App + 说话尾段预热**（`src/android/voice.rs`, `jni_bridge.rs`, `SayHandCore.kt`, `AppLauncher.kt`, `VoiceForegroundService.kt`）：处理 `ListenEv::App`（`addressed >= 0.6`, `sure >= 0.72`, 3s 去重）提前本地启动目标 App，并在 `App`/`Decision`/`Handed`/PTT 停止时预热 WS 与预编码帧。
 
 ---
 

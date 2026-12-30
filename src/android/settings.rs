@@ -27,6 +27,9 @@ pub const MINICPM_URL: &str = "wss://api.modelbest.cn/v1/realtime";
 pub const MINICPM_MODEL: &str = "minicpm-o-5.5";
 pub const MINICPM_OMNI_MODEL: &str = "minicpm-o-5.5-omni";
 pub const MINICPM_HYBRID_MODEL: &str = "minicpm-o-5.5-hybrid";
+pub const GEMINI_LIVE_URL: &str = crate::gemini_live::GEMINI_LIVE_WS_URL;
+pub const GEMINI_LIVE_MODEL: &str = crate::gemini_live::GEMINI_LIVE_ID;
+pub const GEMINI_LIVE_HYBRID_MODEL: &str = crate::gemini_live::GEMINI_LIVE_HYBRID_ID;
 
 pub fn is_minicpm_model(model: &str) -> bool {
     crate::minicpm_duplex::is_minicpm_model(model)
@@ -38,6 +41,14 @@ pub fn is_minicpm_omni_model(model: &str) -> bool {
 
 pub fn is_minicpm_hybrid_model(model: &str) -> bool {
     crate::minicpm_duplex::is_hybrid_model(model)
+}
+
+pub fn is_gemini_live_model(model: &str) -> bool {
+    crate::gemini_live::is_gemini_live_model(model)
+}
+
+pub fn is_gemini_hybrid_model(model: &str) -> bool {
+    crate::gemini_live::is_gemini_hybrid_model(model)
 }
 
 pub const DEFAULT_PROVIDER_URL: &str = ""; // Xiaoma gateway URL is user-configured (not hardcoded in repo)
@@ -59,13 +70,14 @@ pub const KEY_CUSTOM: &str = "custom_key";
 pub const KEY_VOICE_OPENAI: &str = "voice_openai_key";
 pub const KEY_VOICE_DEEPSEEK: &str = "voice_deepseek_key";
 pub const KEY_MINICPM: &str = "minicpm_key";
+pub const KEY_GEMINI: &str = "gemini_key";
 pub const KEY_ADMIN: &str = "admin_key";
 
 /// Legacy shared key field/file names kept strictly for one-time migration and backward-compat input.
 pub const KEY_PROVIDER: &str = "provider_key";
 pub const KEY_VOICE: &str = "voice_key";
 
-pub const ALL_KEY_SLOTS: [&str; 8] = [
+pub const ALL_KEY_SLOTS: [&str; 9] = [
     KEY_XIAOMA,
     KEY_OFFICIAL_OPENAI,
     KEY_OFFICIAL_DEEPSEEK,
@@ -73,6 +85,7 @@ pub const ALL_KEY_SLOTS: [&str; 8] = [
     KEY_VOICE_OPENAI,
     KEY_VOICE_DEEPSEEK,
     KEY_MINICPM,
+    KEY_GEMINI,
     KEY_ADMIN,
 ];
 
@@ -148,6 +161,7 @@ pub struct AndroidSettings {
     pub voice_openai_key: String,
     pub voice_deepseek_key: String,
     pub minicpm_key: String,
+    pub gemini_key: String,
     pub admin_key: String,
     pub twice: bool,
     pub precise_click: bool,
@@ -181,6 +195,7 @@ impl Default for AndroidSettings {
             voice_openai_key: String::new(),
             voice_deepseek_key: String::new(),
             minicpm_key: String::new(),
+            gemini_key: String::new(),
             admin_key: String::new(),
             twice: p.twice,
             precise_click: p.precise_click,
@@ -253,6 +268,7 @@ impl AndroidSettings {
             KEY_VOICE_OPENAI => &self.voice_openai_key,
             KEY_VOICE_DEEPSEEK => &self.voice_deepseek_key,
             KEY_MINICPM => &self.minicpm_key,
+            KEY_GEMINI => &self.gemini_key,
             KEY_ADMIN => &self.admin_key,
             _ => "",
         }
@@ -267,6 +283,7 @@ impl AndroidSettings {
             KEY_VOICE_OPENAI => Some(&mut self.voice_openai_key),
             KEY_VOICE_DEEPSEEK => Some(&mut self.voice_deepseek_key),
             KEY_MINICPM => Some(&mut self.minicpm_key),
+            KEY_GEMINI => Some(&mut self.gemini_key),
             KEY_ADMIN => Some(&mut self.admin_key),
             _ => None,
         }
@@ -323,6 +340,7 @@ pub fn slot_display_label(slot: &str) -> &'static str {
         KEY_VOICE_OPENAI => "官方 OpenAI 语音 Key",
         KEY_VOICE_DEEPSEEK => "官方 DeepSeek 语音 Key",
         KEY_MINICPM => "面壁 MiniCPM-o 5.5 API Key",
+        KEY_GEMINI => "Gemini API Key",
         KEY_ADMIN => "OpenAI Admin Key",
         _ => "API Key",
     }
@@ -348,8 +366,15 @@ pub fn is_modelbest_url(url: &str) -> bool {
     lower.contains("api.modelbest.cn") || lower.contains("api.modelbest.ai")
 }
 
+pub fn is_gemini_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("generativelanguage.googleapis.com")
+}
+
 pub fn active_voice_slot_for_url(url: &str) -> Option<&'static str> {
-    if is_modelbest_url(url) {
+    if is_gemini_url(url) {
+        Some(KEY_GEMINI)
+    } else if is_modelbest_url(url) {
         Some(KEY_MINICPM)
     } else if same_url(url, OPENAI_URL) {
         Some(KEY_VOICE_OPENAI)
@@ -369,6 +394,13 @@ fn active_voice_target_url(s: &AndroidSettings) -> &str {
 }
 
 fn effective_voice_key_raw<'a>(s: &'a AndroidSettings, target_url: &str) -> Option<(&'static str, &'a str, bool)> {
+    if is_gemini_url(target_url) {
+        let dedicated = s.gemini_key.trim();
+        if !dedicated.is_empty() {
+            return Some((KEY_GEMINI, dedicated, false));
+        }
+        return None;
+    }
     if is_modelbest_url(target_url) {
         let dedicated = s.minicpm_key.trim();
         if !dedicated.is_empty() {
@@ -1289,6 +1321,8 @@ pub fn redacted_json() -> String {
         "show_on_ball": s.show_on_ball,
         "minicpm_omni_enabled": s.minicpm_omni_enabled || is_minicpm_omni_model(&s.live_model),
         "minicpm_hybrid_enabled": is_minicpm_hybrid_model(&s.live_model),
+        "gemini_live_enabled": is_gemini_live_model(&s.live_model) || is_gemini_url(&s.live_url),
+        "gemini_live_hybrid_enabled": is_gemini_hybrid_model(&s.live_model),
         "storage": mode,
         "migrated_from_a2": migrated,
         "migration_note": note,
@@ -1307,6 +1341,9 @@ pub fn editable_json() -> String {
 pub fn effective_voice_key(s: &AndroidSettings, target_url: &str) -> Result<Key> {
     if let Some((slot, raw, _)) = effective_voice_key_raw(s, target_url) {
         return Key::from(slot, raw);
+    }
+    if is_gemini_url(target_url) {
+        bail!("未填写 Gemini API Key（请在设置页 Gemini Live 语音选项下填写）");
     }
     if is_modelbest_url(target_url) {
         bail!("未填写面壁 MiniCPM-o 5.5 API Key（请在设置页 MiniCPM 语音选项下填写）");
