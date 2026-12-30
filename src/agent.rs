@@ -8,7 +8,7 @@ use crate::vision::{Ask, Target as Pressed, Vision, Link, ModelEv, Place as From
 use crate::frame::{FULL, Frame, FrameStore, Rect, Settle};
 use crate::displays::{self, View};
 use crate::input_hook::{GuardEv, Touch};
-use crate::executor::{ANY_WINDOW, Basis, Job, Kind, Next, OUT_OF_REACH, Outcome, TARGET_CHANGED};
+use crate::executor::{ANY_WINDOW, Basis, Job, Kind, NOT_SEEN, Next, OUT_OF_REACH, Outcome, TARGET_CHANGED};
 use crate::annotate::{self, Cmd, Effect, How, Ink, Look, P, Place, Seen, Shape, Stay};
 use crate::ledger::{Hold, Ledger};
 use crate::level_meter::{Hint, Monitor, db};
@@ -182,6 +182,16 @@ pub enum Ev {
 const WHAT: usize = 40;
 /// Results of steps that were carried out begin with this.
 const DONE: &str = "done";
+/// Upstream `9abd531` / `dab3b09`: reject pressing where an enlarged look did not find the target.
+const NOT_THERE: &str = "not carried out: enlarged, that place does not show";
+const SAME_PLACE: i32 = 12;
+const UNNAMED: &str = "not carried out: just before it is pressed the place is looked at enlarged, and for that its \"target\" is needed";
+const UNNAMED_MOST: usize = 2;
+const NOT_THERE_MOST: usize = 2;
+/// Upstream `aa41d57`: how many user takeover actions are told/kept (never which key).
+const TOUCHES_TOLD: usize = 4;
+const TOUCHES_KEPT: usize = 12;
+type Touched = (Touch, Option<(i32, i32)>);
 
 struct Step {
     id: usize,
@@ -208,6 +218,8 @@ struct Step {
     /// What was to be done to the computer, with the places on the virtual desktop. `text` has them as they are on the picture that is
     /// uploaded along with it, or the model would press where its picture has something else.
     acts: Vec<Action>,
+    /// Upstream `aa41d57`: what the user did themselves while paused (never which key), and where on the desktop.
+    theirs: Option<Vec<Touched>>,
 }
 
 /// One line of the log, and the last step it is about.
@@ -231,7 +243,7 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, words: None, acts: vec![] }
+        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, words: None, acts: vec![], theirs: None }
     }
 
     /// From now on it is told with the places as they are on this picture.
@@ -239,6 +251,35 @@ impl Step {
         if self.acts.iter().any(|a| a.point().is_some()) {
             let on = |a: &Action| a.clone().with_points(|p| frame.from_desktop(p.0 as f32, p.1 as f32, sent)).describe();
             self.text = self.acts.iter().map(on).collect::<Vec<_>>().join(THEN);
+        }
+        let Some(all) = self.theirs.as_ref().filter(|t| !t.is_empty()) else { return };
+        let place = |p: (i32, i32)| {
+            let (x, y) = frame.from_desktop(p.0 as f32, p.1 as f32, sent);
+            if x >= 0 && y >= 0 && x < sent.0 as i32 && y < sent.1 as i32 { format!("at ({x}, {y})") } else { "on another screen".into() }
+        };
+        let mut did: Vec<String> = all.iter().map(|&(touch, at)| match (touch, at.map(place)) {
+            (Touch::Key, _) => "typed something".into(),
+            (Touch::Button, Some(p)) => format!("clicked {p}"),
+            (Touch::Button, None) => "clicked, but that reached no program".into(),
+            (Touch::Wheel, Some(p)) => format!("scrolled {p}"),
+            (Touch::Wheel, None) => "scrolled, but that reached no program".into(),
+        }).collect();
+        did.dedup();
+        let left = did.len().saturating_sub(TOUCHES_TOLD);
+        let more = if left > 0 { "... " } else { "" };
+        self.result = format!("{more}they {}; the screen may be different now", did[left..].join(", then "));
+    }
+
+    /// Record another user action while paused; collapse consecutive scroll/key events (`aa41d57`).
+    fn also(&mut self, t: Touched) {
+        if let Some(all) = &mut self.theirs {
+            if all.last().is_some_and(|last| last.0 == t.0 && t.0 != Touch::Button) {
+                all.pop();
+            }
+            all.push(t);
+            if all.len() > TOUCHES_KEPT {
+                all.remove(0);
+            }
         }
     }
 
@@ -321,9 +362,19 @@ struct Task {
     told: bool,
     /// The last name the model gave it.
     called: Option<String>,
+    /// Where an enlarged look did not find the target since the last press (`9abd531`).
+    not_there: Vec<(i32, i32)>,
+    /// How many presses in a row lacked a `target` description while `precise` is enabled (`dab3b09`).
+    unnamed: usize,
 }
 
 impl Task {
+    /// Whether the model has already been told `NOT_THERE` at roughly this place enough times to insist.
+    fn insists(&self, p: (i32, i32)) -> bool {
+        let near = |q: &(i32, i32)| (q.0 - p.0).abs().max((q.1 - p.1).abs()) <= SAME_PLACE;
+        self.not_there.iter().any(near) || self.not_there.len() >= NOT_THERE_MOST
+    }
+
     fn new(id: u64, whole: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -370,6 +421,8 @@ impl Task {
             answers: 0,
             told: false,
             called: None,
+            not_there: vec![],
+            unnamed: 0,
         }
     }
 
@@ -1511,13 +1564,12 @@ impl Agent {
             ListenEv::Decision { source, addressed, actionable, think } => {
                 let Some(end) = self.live_decisions.covered(source.as_deref(), self.task.id, self.task.heard.len()) else { return };
                 self.live_decisions.applied(source.as_deref());
-                self.task.judged = self.task.judged.max(end);
-                // A prefix must not authorize work on the later words, or overwrite their meaning.
-                if end < self.task.heard.len() { return; }
                 if !self.task.dealt_with() {
                     self.task.think = think;
                 }
-                self.on_decision(addressed, actionable)
+                // Upstream `b2937e4`: while the user keeps talking, start early on the words so far; newer words remain unjudged.
+                self.on_decision(addressed, actionable);
+                self.task.judged = self.task.judged.min(end);
             }
             ListenEv::App { source, name, sure, addressed } => {
                 if self.live_decisions.covered(source.as_deref(), self.task.id, self.task.heard.len()) == Some(self.task.heard.len()) {
@@ -1730,6 +1782,9 @@ impl Agent {
         self.paused = None;
         self.log.ev("resume", json!({}));
         say!("▶ 继续");
+        // Upstream `aa41d57`: answers based on frames before resume may duplicate what the user already did.
+        let draws = self.marking.is_some();
+        self.drop_flights(|f| !draws && !f.quick && !f.looks() && f.known.asked < since);
         true
     }
 
@@ -2493,6 +2548,52 @@ impl Agent {
                     let _ = self.jobs.send(Job::Aim { gen_: a.generation, x, y, basis: a.basis.clone() });
                 }
             }
+            // Upstream `9abd531` / `dab3b09`: reject pressing where an enlarged look did not find the target,
+            // or where `precise` mode requires a target description.
+            ModelEv::Call { action, call, target: Some(t) }
+                if t.gone && !only_marks && !f.quick && action.point().is_some_and(|p| !self.task.insists(frame.to_desktop(p.0, p.1, size))) && self.acting.as_ref().is_none_or(|a| a.flight == id && !a.closed) =>
+            {
+                (f.got, f.won, f.misread) = (true, true, true);
+                if let Some(p) = action.point() {
+                    self.task.not_there.push(frame.to_desktop(p.0, p.1, size));
+                }
+                self.log.ev("not_there", json!({"id": id, "ms": ms, "action": action.name(), "on": self.log.private(&t.what)}));
+                say!("→ 放大后没找到要点的目标，已退回模型重新看");
+                let result = format!("{NOT_THERE} \"{}\". Find it on the new screenshot and press it where it is; if you are certain that it is this place, press it again", clip(&t.what, WHAT));
+                self.counter += 1;
+                self.task.steps.push(Step { flight: id, private: true, mark: true, ..Step::plain(self.counter as usize, &action.describe(), "", &result) });
+                self.fates.push((id, call, action.name(), result));
+                if let Some(a) = self.acting.as_mut() {
+                    a.closed = true;
+                    if a.idle.is_some() {
+                        self.go_on_in_the_row();
+                    } else {
+                        self.announce();
+                    }
+                }
+                return;
+            }
+            ModelEv::Call { action: action @ (Action::Click { .. } | Action::DoubleClick { .. } | Action::RightClick { .. }), call, target: None }
+                if self.cfg.provider.precise && !only_marks && !f.quick && self.task.unnamed < UNNAMED_MOST && self.acting.as_ref().is_none_or(|a| a.flight == id && !a.closed) =>
+            {
+                (f.got, f.won, f.misread) = (true, true, true);
+                self.task.unnamed += 1;
+                self.log.ev("unnamed", json!({"id": id, "ms": ms, "action": action.name()}));
+                say!("→ 没写明要点的是什么，已退回模型重写");
+                let result = format!("{UNNAMED} — {}", self.vision.how_to_write(&action.name()));
+                self.counter += 1;
+                self.task.steps.push(Step { flight: id, private: true, mark: true, ..Step::plain(self.counter as usize, &action.describe(), "", &result) });
+                self.fates.push((id, call, action.name(), result));
+                if let Some(a) = self.acting.as_mut() {
+                    a.closed = true;
+                    if a.idle.is_some() {
+                        self.go_on_in_the_row();
+                    } else {
+                        self.announce();
+                    }
+                }
+                return;
+            }
             ModelEv::Coming => f.alive = Instant::now(),
             ModelEv::Alive => {}
             ModelEv::Thought(t) => f.thoughts += &t,
@@ -2514,6 +2615,9 @@ impl Agent {
             }
             ModelEv::Call { action, call, target } => {
                 f.got = true;
+                if target.is_some() {
+                    self.task.unnamed = 0;
+                }
                 let shown = if action.private() { self.log.private_step(&action.describe()) } else { json!(action.describe()) };
                 let newer = !self.task.nothing_new(self.task.since(f.known.heard));
                 // when everybody goes on talking there are always newer words; those that are not for us do not keep a task going
@@ -3244,7 +3348,10 @@ impl Agent {
         }
         let (flight, point) = (a.flight, action.point());
         a.idle = None;
-        let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row };
+        let goes_down = action.presses() || action.grabs();
+        let sure = point.or_else(|| self.tip.last()).is_some_and(|p| self.task.insists(p));
+        let look = target.as_ref().filter(|_| self.cfg.provider.precise && goes_down && !sure).map(|t| t.what.clone());
+        let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look };
         a.pressed.extend(point);
         self.task.steps.push(Step { flight, point, call, what: target.map(|t| clip(&t.what, WHAT)), private: action.private(), acts: vec![action.clone()], ..Step::plain(id, &action.describe(), &action.label(), STARTED) });
         self.announce();
@@ -3264,7 +3371,27 @@ impl Agent {
         }
         let Some(mut a) = self.acting.take_if(|a| a.running == Some(o.step)) else { return };
         let times = self.pressed_here(o.step);
+        let by = if self.paused.is_some() { ", because the user took over" } else { "" };
+        let mut refined_moved = false;
         let Some(st) = self.task.steps.iter_mut().find(|s| s.id == o.step) else { return };
+        let named = st.point.or_else(|| self.tip.last());
+        match (&o.kind, o.pressed) {
+            (Kind::Stale(why), _) if *why == NOT_SEEN => {
+                if let Some(p) = named {
+                    self.task.not_there.push(p);
+                }
+            }
+            (Kind::Done { .. }, _) => {
+                self.task.not_there.clear();
+                if let (Some(orig), Some(actual)) = (st.point, o.pressed)
+                    && (actual.0 - orig.0).abs().max((actual.1 - orig.1).abs()) > 4
+                {
+                    st.point = Some(actual);
+                    refined_moved = true;
+                }
+            }
+            _ => {}
+        }
         // what was done, and nothing about whether it helped: that is for the model to see on the next picture
         st.result = match &o.kind {
             Kind::Done { .. } if self.practice => "practice run, not really carried out; treat it as done".into(),
@@ -3274,10 +3401,13 @@ impl Agent {
             Kind::Done { .. } => "done".into(),
             Kind::Stale((why, _)) => format!("skipped, nothing was pressed: {why}"),
             Kind::Covered(id) => format!("skipped, nothing was pressed: your own mark {id:?} lies over the target"),
-            Kind::Aborted { typed: 0 } => "stopped before it took effect".into(),
-            Kind::Aborted { typed } => format!("stopped after {typed} characters"),
+            Kind::Aborted { typed: 0 } => format!("stopped before it took effect{by}"),
+            Kind::Aborted { typed } => format!("stopped after {typed} characters{by}"),
             Kind::Failed((why, _)) => format!("failed: {why}"),
         };
+        if refined_moved && st.result.starts_with(DONE) {
+            st.result += "; enlarged, it was found a little beside the place you gave, and pressed there";
+        }
         st.unmoved = o.kind == Kind::Done { changed: false } && ["click(", "double_click(", "right_click("].iter().any(|k| st.text.starts_with(k));
         let text = st.acts.first().map_or_else(|| st.text.clone(), Action::describe);
         let shown = if st.private { self.log.private_step(&text) } else { json!(text) };
@@ -3552,11 +3682,17 @@ impl Agent {
                     self.task.taken += 1;
                     self.counter += 1;
                     let id = self.counter as usize;
-                    self.task.steps.push(Step::plain(id, "the user took over mouse and keyboard", "", "the screen may be different now"));
+                    self.task.steps.push(Step { theirs: Some(vec![]), ..Step::plain(id, "the user took over mouse and keyboard", "", "the screen may be different now") });
                     self.log.ev("takeover", json!({"what": format!("{touch:?}")}));
                     let how = if self.whole() { format!("{}继续", self.how_to_talk()) } else { "说话继续".into() };
                     let alone = self.pause().map_or(String::new(), |p| format!("停手 {} 秒后接着做，或", p.as_secs_f64()));
                     say!("‖ 已暂停（{touch}），{alone}{how}");
+                }
+                if self.paused.is_some()
+                    && let Some(s) = self.task.steps.iter_mut().rfind(|s| s.theirs.is_some())
+                {
+                    let at = if cfg!(test) { None } else { Some(crate::input::real_pointer().0) };
+                    s.also((touch, at));
                 }
                 self.on_user_touch(touch);
             }

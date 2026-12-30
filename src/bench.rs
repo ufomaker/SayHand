@@ -23,7 +23,7 @@ pub async fn run(cfg: Config, auth: Auth, prompts: Prompts, meta: &Path, dir: &P
     let logs = Path::new(&cfg.log.dir);
     let log = Log::open(logs, true)?;
     let ledger = Ledger::open(&logs.join("costs.jsonl"), cfg.budget.for_tests(), cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
-    let vision = Vision { http: client()?, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api == Api::DeepSeek, twice: cfg.provider.second_look, ..Case::default() }, line: None };
+    let vision = Vision { http: client()?, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api == Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ..Case::default() }, line: None };
     let mut sent = (0, 0);
     let mut closer = 0;
     vision.warm().await;

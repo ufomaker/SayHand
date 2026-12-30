@@ -12,7 +12,7 @@ use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Half size of the area around a click target that must still look like the picture the model saw.
@@ -66,6 +66,9 @@ const SMALL_CHANGE: u32 = 24;
 const OTHER_WINDOW: Why = ("another window came to the front after your screenshot", "前台窗口已切换");
 const OTHER_DISPLAY: Why = ("the view moved to another screen after your screenshot", "画面已切换到另一块屏幕");
 pub const TARGET_CHANGED: Why = ("the target area changed after your screenshot", "目标区域已变化");
+pub const NOT_SEEN: Why = ("enlarged, the target was not there just before pressing", "放大核对未找到目标，未点击");
+/// Pixel tolerance below which a pre-tap refinement does not move the pointer (upstream `HAIR`).
+const HAIR: i32 = 4;
 const MARKS_CHANGED: Why = ("your marks on the screen changed after your screenshot; look at a fresh one before clicking", "标注已变化，需要新截图");
 const KEY_HELD: Why = ("the user is holding a modifier key", "用户按住了修饰键");
 const MOUSE_BUSY: Why = ("the user kept using the mouse", "用户正在使用鼠标");
@@ -102,9 +105,21 @@ pub struct Basis {
 pub enum Job {
     /// Start moving; the click itself follows in `Do` with the same point.
     Aim { gen_: u64, x: i32, y: i32, basis: Basis },
-    /// `follows`: right after another step of the same answer.
-    Do { gen_: u64, step: usize, action: Action, basis: Basis, follows: bool },
+    /// `follows`: right after another step of the same answer. `look`: just before pressing, enlarge around the target and verify `what` (`dab3b09`).
+    Do { gen_: u64, step: usize, action: Action, basis: Basis, follows: bool, look: Option<String> },
 }
+
+/// What a pre-tap enlarged verification (`dab3b09`) says about the place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    At(Point),
+    NotThere,
+    /// No answer, or none that can be used.
+    Unclear,
+}
+
+/// Asks for a pre-tap enlarged verification: current frame, desktop point, target description.
+pub type Closer = Box<dyn Fn(Arc<Frame>, Point, String) -> Receiver<Seen> + Send>;
 
 /// What the agent has in store after the step being done, from the same answer of the model. It may turn up while that step still waits
 /// for the screen.
@@ -177,6 +192,8 @@ pub struct Outcome {
     pub started: Option<Instant>,
     /// Last input event of this step.
     pub acted: Instant,
+    /// Where the click actually landed if a pre-tap enlarged look refined it (`dab3b09`).
+    pub pressed: Option<Point>,
 }
 
 /// What stays down from one step to the next, also while the model looks and thinks.
@@ -256,6 +273,12 @@ pub struct Executor {
     pub search: bool,
     /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here.
     pub eager: bool,
+    /// Every press is preceded by an enlarged verification at the place right before clicking (`dab3b09`). None: disabled.
+    pub closer: Option<Closer>,
+    /// Target description for the current step's pre-tap enlarged check.
+    pub look: Option<String>,
+    /// Actual press location if `closer` refined it.
+    pub pressed: Option<Point>,
 }
 
 /// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
@@ -329,8 +352,10 @@ impl Executor {
                     let r = self.check(&basis, None).and_then(|_| self.travel(gen_, x, y));
                     self.aimed = Some((gen_, x, y, r, t));
                 }
-                Job::Do { gen_, step, action, basis, follows } => {
+                Job::Do { gen_, step, action, basis, follows, look } => {
                     let mut started = None;
+                    self.look = look;
+                    self.pressed = None;
                     (self.hurried, self.rested, self.drifted, self.follows) = (false, false, false, follows);
                     if self.grip.gen_ != gen_ {
                         self.drop_everything(BROKEN_OFF, &on);
@@ -349,7 +374,7 @@ impl Executor {
                         Kind::Failed(TAKEN_BACK) => self.let_go(),
                         _ => {}
                     }
-                    on(Outcome { step, kind, hurried: self.hurried, rested: self.rested, drifted: self.drifted, started, acted });
+                    on(Outcome { step, kind, hurried: self.hurried, rested: self.rested, drifted: self.drifted, started, acted, pressed: self.pressed });
                 }
             }
         }
@@ -380,7 +405,7 @@ impl Executor {
     fn drop_everything(&mut self, why: Why, on: &impl Fn(Outcome)) {
         if self.grip.holds() {
             self.let_go();
-            on(Outcome { step: 0, kind: Kind::Failed(why), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+            on(Outcome { step: 0, kind: Kind::Failed(why), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
         }
     }
 
@@ -646,6 +671,51 @@ impl Executor {
         Ok(())
     }
 
+    /// Pre-tap enlarged verification (`dab3b09`). Returns `Some((refined_pt, basis))` when moved > `HAIR`,
+    /// `Err(Kind::Stale(NOT_SEEN))` when target is missing, or `Ok(None)` to press at the original point.
+    fn confirm(&mut self, gen_: u64, at: Point, basis: &Basis, before: Instant) -> Result<Option<(Point, Basis)>, Kind> {
+        let Some(what) = self.look.take().filter(|_| self.closer.is_some() && !self.practice) else {
+            return Ok(None);
+        };
+        if self.follows {
+            let ms = Duration::from_millis;
+            let s = Settle { first: self.settle.first.min(ms(150)), quiet: self.settle.quiet.min(ms(50)), max: self.settle.max.min(ms(400)) };
+            self.store.settle(before, s, || self.generation.load(Ordering::Relaxed) != gen_);
+        }
+        for _ in 0..2 {
+            self.wait_for_mouse(gen_)?;
+            self.check(basis, None)?;
+            let (Some(frame), Some(closer), t0) = (self.store.latest(), &self.closer, Instant::now()) else {
+                return Ok(None);
+            };
+            let answer = closer(frame.clone(), at, what.clone());
+            let seen = loop {
+                if self.lease.in_use(t0.elapsed()) {
+                    break None;
+                }
+                match answer.try_recv() {
+                    Ok(s) => break Some(s),
+                    Err(TryRecvError::Disconnected) => break Some(Seen::Unclear),
+                    Err(TryRecvError::Empty) => self.pass(gen_, Instant::now() + Duration::from_millis(5))?,
+                }
+            };
+            let to = match seen {
+                None => continue,
+                Some(Seen::NotThere) => return Err(Kind::Stale(NOT_SEEN)),
+                Some(Seen::Unclear) => return Ok(None),
+                Some(Seen::At(p)) => p,
+            };
+            if (to.0 - at.0).abs().max((to.1 - at.1).abs()) <= HAIR {
+                self.pressed = Some(at);
+                return Ok(None);
+            }
+            self.pressed = Some(to);
+            let next_basis = Basis { frame, foreground: basis.foreground, marks: basis.marks, insist: true };
+            return Ok(Some((to, next_basis)));
+        }
+        Ok(None)
+    }
+
     /// Bring the user's pointer to the target, do something there, and put it back whatever happened.
     /// With `park` it stays there until the user moves the mouse or the next step begins.
     fn borrow(&mut self, gen_: u64, to: Point, basis: &Basis, park: bool, f: impl FnOnce(&mut Self) -> Result<(), Kind>) -> Result<(), Kind> {
@@ -862,6 +932,13 @@ impl Executor {
                 _ => {
                     *started = Some(Instant::now());
                     self.travel(gen_, x, y)?;
+                }
+            }
+            if a.presses() || a.grabs() {
+                if let Some((to, next_basis)) = self.confirm(gen_, (x, y), basis, self.last_press)? {
+                    self.travel(gen_, to.0, to.1)?;
+                    let moved = a.clone().moved_to(to);
+                    return self.borrow(gen_, to, &next_basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, &moved));
                 }
             }
             return self.borrow(gen_, (x, y), basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
@@ -1108,6 +1185,9 @@ mod tests {
             grip: Grip::default(),
             search: false,
             eager: false,
+            closer: None,
+            look: None,
+            pressed: None,
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
@@ -1120,7 +1200,7 @@ mod tests {
             self.outcome(action).kind
         }
         fn outcome(&self, action: Action) -> Outcome {
-            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: false }).unwrap();
+            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: false, look: None }).unwrap();
             self.rx.recv_timeout(Duration::from_secs(3)).unwrap()
         }
         /// A picture like the first one with a small dark patch, once the body has done something.
@@ -1150,7 +1230,7 @@ mod tests {
             assert_eq!(r.go(a), FINE);
         }
         r.events();
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Pause { ms: 10_000 }, basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Pause { ms: 10_000 }, basis: r.basis.clone(), follows: true, look: None }).unwrap();
         r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
         nap(100);
         let (s, t, tx) = (r.s.clone(), Instant::now(), r.tx);
@@ -1182,7 +1262,7 @@ mod tests {
     #[test]
     fn a_pause_counts_from_the_step_before_and_can_be_cut_short() {
         let r = rig(Speed::Fast);
-        let then = |action| r.tx.send(Job::Do { gen_: 1, step: 0, action, basis: r.basis.clone(), follows: true }).unwrap();
+        let then = |action| r.tx.send(Job::Do { gen_: 1, step: 0, action, basis: r.basis.clone(), follows: true, look: None }).unwrap();
         let done = || r.rx.recv_timeout(Duration::from_secs(3)).unwrap();
         r.next.set(Some(&Action::Pause { ms: 300 }), false);
         let (_, t) = (r.outcome(Action::Click { x: 400, y: 300 }), Instant::now());
@@ -1202,7 +1282,7 @@ mod tests {
         /// The next step of the same answer; how long it took, and whether it went by the screen.
         fn then(&self, action: Action) -> (Kind, bool, u128) {
             let t = Instant::now();
-            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: true }).unwrap();
+            self.tx.send(Job::Do { gen_: 1, step: 0, action, basis: self.basis.clone(), follows: true, look: None }).unwrap();
             let o = self.rx.recv_timeout(Duration::from_secs(4)).unwrap();
             (o.kind, o.rested, t.elapsed().as_millis())
         }
@@ -1272,7 +1352,7 @@ mod tests {
         r.go(Action::Click { x: 400, y: 300 });
         let (kind, _, took) = r.then(wait());
         assert!(kind == Kind::Done { changed: false } && (1300..1800).contains(&took), "nothing comes at all: {took}");
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true, look: None }).unwrap();
         r.gen_.store(2, Ordering::Relaxed);
         assert_eq!(r.rx.recv_timeout(Duration::from_millis(500)).unwrap().kind, Kind::Aborted { typed: 0 }, "the user has something else in mind");
     }
@@ -1327,7 +1407,7 @@ mod tests {
         let t = Arc::new(Mutex::new(None));
         let t2 = t.clone();
         *r.s.meanwhile.lock().unwrap() = Some(Box::new(move || *t2.lock().unwrap() = Some(Instant::now())));
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 400, y: 300 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 400, y: 300 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         while r.s.events.lock().unwrap().len() < 4 {
             nap(1);
         }
@@ -1374,7 +1454,7 @@ mod tests {
         assert_eq!(r.events(), ["to 400,300", "Left down", "Left up", "to 30,40"]);
         // the user clicks while we scroll
         let r = rig(Speed::Fast);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Scroll { x: 9, y: 9, down: true, notches: 30 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Scroll { x: 9, y: 9, down: true, notches: 30 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         while r.s.events.lock().unwrap().len() < 3 {
             nap(1);
         }
@@ -1496,7 +1576,7 @@ mod tests {
     #[test]
     fn takeover_stops_before_the_click() {
         let r = rig(Speed::Slow);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 700, y: 500 }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 700, y: 500 }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         std::thread::sleep(Duration::from_millis(80));
         let t = Instant::now();
         r.gen_.store(2, Ordering::Relaxed);
@@ -1508,7 +1588,7 @@ mod tests {
     #[test]
     fn typing_can_be_interrupted() {
         let r = rig(Speed::Fast);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(400) }, basis: r.basis.clone(), follows: false }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(400) }, basis: r.basis.clone(), follows: false, look: None }).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         r.gen_.store(2, Ordering::Relaxed);
         let Kind::Aborted { typed } = r.rx.recv().unwrap().kind else { panic!() };
@@ -1725,7 +1805,7 @@ mod tests {
             r.go(a);
         }
         r.next.set(Some(&to(500, 500)), false);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: to(400, 400), basis: r.basis.clone(), follows: true }).unwrap();
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: to(400, 400), basis: r.basis.clone(), follows: true, look: None }).unwrap();
         nap(40);
         r.gen_.store(2, Ordering::Relaxed);
         let t = Instant::now();
@@ -1853,5 +1933,124 @@ mod tests {
             assert!(first < 60, "{pace:?} starts gently: {first}");
         }
         assert!(path((5, 5), (5, 5), FAST).0.is_empty());
+    }
+
+    #[test]
+    fn precise_click_refines_when_moved_beyond_hair() {
+        let s = Arc::new(Shared::default());
+        let store = Arc::new(FrameStore::default());
+        store.push(flat(800, 600, 200));
+        let gen_ = Arc::new(AtomicU64::new(1));
+        let lease = Arc::new(Lease::default());
+        let ink = Ink::unseen(|_| ());
+        let next = Arc::new(Next::default());
+        let closer: Closer = Box::new(|_frame, at, what| {
+            assert_eq!(what, "保存图标");
+            let (tx, rx) = channel();
+            let _ = tx.send(Seen::At((at.0 + 18, at.1 - 12)));
+            rx
+        });
+        let h = Executor {
+            body: Box::new(FakeBody { at: HOME, s: s.clone(), held: vec![], buttons: vec![] }),
+            tip: Tip::default(),
+            marks: ink.watch.clone(),
+            lease,
+            still: Duration::ZERO,
+            patience: Duration::from_millis(200),
+            store: store.clone(),
+            speed: Speed::Fast,
+            settle: Settle { first: Duration::from_millis(5), quiet: Duration::from_millis(5), max: Duration::from_millis(10) },
+            stroke: Duration::from_millis(10),
+            generation: gen_,
+            reserved: vec![],
+            aimed: None,
+            practice: false,
+            last_press: Instant::now(),
+            hurried: false,
+            rested: false,
+            drifted: false,
+            next,
+            follows: false,
+            grip: Grip::default(),
+            search: false,
+            eager: false,
+            closer: Some(closer),
+            look: None,
+            pressed: None,
+        };
+        let ((tx, jrx), (otx, rx)) = (channel(), channel());
+        let _t = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
+        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
+        tx.send(Job::Do {
+            gen_: 1,
+            step: 7,
+            action: Action::Click { x: 400, y: 300 },
+            basis,
+            follows: false,
+            look: Some("保存图标".into()),
+        }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o.kind, Kind::Done { changed: false });
+        assert_eq!(o.pressed, Some((418, 288)));
+        let e = std::mem::take(&mut *s.events.lock().unwrap());
+        assert_eq!(e, ["to 418,288", "Left down", "Left up", "to 30,40"], "refined press and returned home");
+    }
+
+    #[test]
+    fn precise_click_skips_when_target_not_seen() {
+        let s = Arc::new(Shared::default());
+        let store = Arc::new(FrameStore::default());
+        store.push(flat(800, 600, 200));
+        let gen_ = Arc::new(AtomicU64::new(1));
+        let lease = Arc::new(Lease::default());
+        let ink = Ink::unseen(|_| ());
+        let next = Arc::new(Next::default());
+        let closer: Closer = Box::new(|_frame, _at, _what| {
+            let (tx, rx) = channel();
+            let _ = tx.send(Seen::NotThere);
+            rx
+        });
+        let h = Executor {
+            body: Box::new(FakeBody { at: HOME, s: s.clone(), held: vec![], buttons: vec![] }),
+            tip: Tip::default(),
+            marks: ink.watch.clone(),
+            lease,
+            still: Duration::ZERO,
+            patience: Duration::from_millis(200),
+            store: store.clone(),
+            speed: Speed::Fast,
+            settle: Settle { first: Duration::from_millis(5), quiet: Duration::from_millis(5), max: Duration::from_millis(10) },
+            stroke: Duration::from_millis(10),
+            generation: gen_,
+            reserved: vec![],
+            aimed: None,
+            practice: false,
+            last_press: Instant::now(),
+            hurried: false,
+            rested: false,
+            drifted: false,
+            next,
+            follows: false,
+            grip: Grip::default(),
+            search: false,
+            eager: false,
+            closer: Some(closer),
+            look: None,
+            pressed: None,
+        };
+        let ((tx, jrx), (otx, rx)) = (channel(), channel());
+        let _t = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
+        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
+        tx.send(Job::Do {
+            gen_: 1,
+            step: 8,
+            action: Action::Click { x: 400, y: 300 },
+            basis,
+            follows: false,
+            look: Some("不存在按钮".into()),
+        }).unwrap();
+        let o = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(o.kind, Kind::Stale(NOT_SEEN));
+        assert!(s.events.lock().unwrap().is_empty(), "must not click when target not found");
     }
 }

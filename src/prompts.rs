@@ -63,6 +63,8 @@ pub struct Case {
     pub parts: bool,
     /// Before it presses something small, it gets a second look at the place, enlarged.
     pub twice: bool,
+    /// Every press is preceded by an enlarged look at the place right before clicking (`dab3b09`).
+    pub precise: bool,
     /// The user wants to be asked before what cannot be undone.
     pub ask_first: bool,
     /// This program runs as administrator.
@@ -377,7 +379,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));

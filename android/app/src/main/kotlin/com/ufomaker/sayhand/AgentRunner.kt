@@ -32,6 +32,8 @@ object AgentRunner {
     private const val STUCK_TAP_RADIUS_PX = 48
     private const val STUCK_REPEAT_THRESHOLD = 3
     private const val MAX_UPLOAD_HEIGHT_EST = 960
+    private const val TAKEOVER_STILL_MS = 1_200L
+    private const val TAKEOVER_MAX_WAIT_MS = 15_000L
 
     const val STATE_IDLE = "idle"
     const val STATE_RUNNING = "running"
@@ -67,13 +69,19 @@ object AgentRunner {
     private var workerThread: Thread? = null
     @Volatile
     private var pendingMeanwhileNote: String = ""
+    private val userTakeoverPending = AtomicBoolean(false)
+    @Volatile
+    private var lastTakeoverTouchMs: Long = 0L
 
     private fun isCancelPhrase(text: String): Boolean {
-        val t = text.trim().lowercase().replace(Regex("[，。！？!?,\\s]"), "")
-        return t in setOf(
-            "停", "停止", "停一下", "暂停", "别点了", "不要点了", "算了", "取消", "中止",
-            "stop", "cancel", "abort", "pause",
-        )
+        val core = SayHandCore.checkPhrases(text, 0)
+        if (core.isStop || core.endsInStop) return true
+        // Minimal fallback only if Rust core failed to load.
+        if (!SayHandCore.isLoaded) {
+            val t = text.trim().lowercase().replace(Regex("[，。！？!?,\\s]"), "")
+            return t in setOf("停", "停止", "停一下", "暂停", "取消", "中止", "stop", "cancel", "abort")
+        }
+        return false
     }
 
     private fun isSensitiveNodeText(reason: String, nodeLabel: String): Boolean {
@@ -186,9 +194,16 @@ object AgentRunner {
                         stop()
                         return true
                     }
-                    // Lightweight upstream `meanwhile` injection: pass spoken supplement to next step.
+                    // Upstream `b2937e4` / `phrases::turned_around`: if the user changed their mind,
+                    // cancel the in-flight planning call immediately so the next plan uses the new note.
+                    val check = SayHandCore.checkPhrases(text, text.length)
                     pendingMeanwhileNote = text.take(120)
-                    Log.i(TAG, "mid-task meanwhile note queued seq=$seq len=${text.length}")
+                    if (check.turnedAround) {
+                        Log.i(TAG, "mid-task turned_around detected; cancelling in-flight step seq=$seq")
+                        SayHandCore.nativeCancelAgentStep()
+                    } else {
+                        Log.i(TAG, "mid-task meanwhile note queued seq=$seq len=${text.length}")
+                    }
                     return true
                 }
                 Log.i(TAG, "auto-executing transcript seq=$seq len=${text.length}")
@@ -310,6 +325,8 @@ object AgentRunner {
         SayHandCore.nativeCancelAgentStep()
         SayHandCore.nativeResetAgentSession()
         pendingMeanwhileNote = ""
+        userTakeoverPending.set(false)
+        SayHandAccessibilityService.onUserTakeover = null
         PointerOverlay.active?.hideLater(250L)
         workerThread?.interrupt()
         if (status.state == STATE_RUNNING) {
@@ -334,7 +351,58 @@ object AgentRunner {
         fun isAlive(): Boolean =
             !cancelled.get() && runSeq.get() == myRun && !Thread.currentThread().isInterrupted
 
+        fun waitForUserStillnessIfNeeded(currentStep: Int): Boolean {
+            if (!userTakeoverPending.compareAndSet(true, false)) return false
+            val pauseStart = SystemClock.elapsedRealtime()
+            Log.i(TAG, "user takeover detected at step=$currentStep; pausing until user stops touching")
+            updateStatus(
+                Status(
+                    state = STATE_RUNNING,
+                    task = task,
+                    step = currentStep,
+                    maxSteps = maxSteps,
+                    lastAction = "等待用户操作完成",
+                    lastReason = "检测到您的操作，已暂停；停手后将看新画面继续",
+                ),
+            )
+            while (isAlive()) {
+                val now = SystemClock.elapsedRealtime()
+                val lastTouch = maxOf(lastTakeoverTouchMs, SayHandAccessibilityService.lastUserTouchMs)
+                if (now - lastTouch >= TAKEOVER_STILL_MS) {
+                    break
+                }
+                if (now - pauseStart >= TAKEOVER_MAX_WAIT_MS) {
+                    break
+                }
+                try {
+                    Thread.sleep(150L)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+            if (!isAlive()) return false
+            history.add("用户刚才操作了屏幕（画面可能已变化），请从当前新画面继续完成任务，不要重头开始")
+            Log.i(TAG, "resuming after user takeover at step=$currentStep")
+            return true
+        }
+
+        // Upstream `aa41d57`: real user screen touch cancels the in-flight plan immediately,
+        // waits for stillness, captures a fresh screen, and resumes without restarting from scratch.
+        userTakeoverPending.set(false)
+        SayHandAccessibilityService.onUserTakeover = { touchMs ->
+            if (isAlive()) {
+                lastTakeoverTouchMs = touchMs
+                userTakeoverPending.set(true)
+                SayHandCore.nativeCancelAgentStep()
+            }
+        }
+
+        try {
         for (step in 1..maxSteps) {
+            if (!isAlive()) {
+                return
+            }
+            waitForUserStillnessIfNeeded(step - 1)
             if (!isAlive()) {
                 return
             }
@@ -463,6 +531,10 @@ object AgentRunner {
             }
 
             if (resp.optBoolean("cancelled", false)) {
+                if (userTakeoverPending.get() && isAlive()) {
+                    waitForUserStillnessIfNeeded(step)
+                    continue
+                }
                 updateStatus(
                     Status(
                         state = STATE_STOPPED,
@@ -815,6 +887,10 @@ object AgentRunner {
             } else {
                 if (!sleepInterruptibly(SETTLE_INITIAL_MS)) return
             }
+        }
+        } finally {
+            SayHandAccessibilityService.onUserTakeover = null
+            userTakeoverPending.set(false)
         }
 
         val limitMsg = "已达到最大步数上限（${maxSteps} 步），请检查屏幕结果"

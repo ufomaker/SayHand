@@ -185,6 +185,7 @@ lines!(ProviderLines {
     halves: bool,
     show_press: bool,
     second_look: bool,
+    precise: bool,
     ahead: bool,
     twice: bool,
     plain_after_ms: u64,
@@ -214,6 +215,8 @@ pub struct Provider {
     pub show_press: bool,
     /// Before something small is pressed, the place is looked at once more, enlarged. Only with DeepSeek, which has to say what is small.
     pub second_look: bool,
+    /// Every press of a mouse button waits for an enlarged look at the place right before pressing (`dab3b09`). Off by default; never with OpenAI.
+    pub precise: bool,
     /// Think about the first step while somebody still has to say whether the words are enough to begin with, or were meant for us.
     pub ahead: bool,
     /// Every question about the screen is asked twice at the same time, and the quicker answer counts.
@@ -246,11 +249,11 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, precise: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, precise: false, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
             },
         }
@@ -465,6 +468,7 @@ impl Config {
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
             second_look: l.second_look.unwrap_or(base.second_look) && api == Api::DeepSeek,
+            precise: l.precise.unwrap_or(base.precise) && api == Api::DeepSeek,
             ahead: l.ahead.unwrap_or(base.ahead) && api == Api::DeepSeek,
             twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
             plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },

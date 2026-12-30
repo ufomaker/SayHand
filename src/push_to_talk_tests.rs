@@ -156,7 +156,7 @@ async fn he_can_turn_around_and_stop_by_voice() {
     r.written_down(talk, Ok("不对，打开计算器"));
     assert!(r.a.generation.load(Ordering::Relaxed) > before, "the step still running is broken off");
     let step = r.a.acting.as_ref().and_then(|a| a.running).unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     assert_eq!(r.whys().len(), 1);
     // stop ends everything, and nothing is asked
     let talk = r.press();

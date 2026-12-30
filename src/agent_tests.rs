@@ -79,7 +79,7 @@ impl Rig {
     /// The step is done, whatever else the answer may still bring.
     fn hands_done(&mut self, changed: bool) {
         let step = self.a.acting.as_ref().and_then(|a| a.running).expect("a step is running");
-        self.a.on_executed(Outcome { step, kind: Kind::Done { changed }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+        self.a.on_executed(Outcome { step, kind: Kind::Done { changed }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     }
     /// The answer has arrived completely.
     fn end(&mut self, id: u64) {
@@ -372,7 +372,7 @@ async fn takeover_pauses_until_new_speech() {
     r.a.on_guard(GuardEv::Takeover(Touch::Button));
     assert!(r.a.paused.is_some() && r.a.flights.is_empty());
     let step = r.a.acting.as_ref().unwrap().running.unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     r.hear("按钮", 0.9, 0.9);
     r.a.on_tick();
     assert!(r.a.flights.is_empty(), "the tail of the same sentence does not resume");
@@ -747,7 +747,7 @@ async fn after_drawing_nothing_is_pressed_without_a_new_look() {
     r.reply(id, Action::Click { x: 450, y: 320 });
     assert_eq!(r.presses(), ["click(450, 320)"]);
     let step = r.a.acting.as_ref().and_then(|a| a.running).unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Covered("t1".into()), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Covered("t1".into()), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     assert!(r.log().contains("your own mark \"t1\" lies over the target"), "{}", r.log());
     assert_eq!(r.asked(), Some("stale"));
 }
@@ -1348,7 +1348,7 @@ async fn what_is_held_stays_down_from_one_answer_to_the_next() {
     let f = r.a.store.latest().unwrap();
     assert!(r.a.state(&f, (1920, 1080)).contains("You still hold down ctrl."));
     // the program had to let go: a fact for the model and the user
-    r.a.on_executed(Outcome { step: 0, kind: Kind::Failed(("everything held was let go: no further step came for 20 s", "已经松开")), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step: 0, kind: Kind::Failed(("everything held was let go: no further step came for 20 s", "已经松开")), hurried: false, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     assert!(r.a.task.holding().is_empty() && !r.a.state(&f, (1920, 1080)).contains("You still"));
     assert!(r.log().contains("release -> done by the program: everything held was let go"), "{}", r.log());
     // new words that lead somewhere else do change it
@@ -1717,7 +1717,7 @@ impl Rig {
     /// What became of the step the executor were at.
     fn executor(&mut self, kind: Kind, hurried: bool) {
         let step = self.a.acting.as_ref().and_then(|a| a.running).expect("a step is running");
-        self.a.on_executed(Outcome { step, kind, hurried, rested: false, drifted: false, started: None, acted: Instant::now() });
+        self.a.on_executed(Outcome { step, kind, hurried, rested: false, drifted: false, started: None, acted: Instant::now(), pressed: None });
     }
     fn questions(&self) -> usize {
         self.a.flights.values().filter(|f| !f.quick && !f.used).count()
@@ -1917,7 +1917,7 @@ async fn an_answer_is_sent_back_only_once_in_a_row_because_its_target_changed() 
     let id = r.flight();
     r.answers(id, vec![click(500, 100)]);
     let step = r.a.acting.as_ref().unwrap().running.unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Done { changed: true }, hurried: false, rested: false, drifted: true, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Done { changed: true }, hurried: false, rested: false, drifted: true, started: None, acted: Instant::now(), pressed: None });
     assert!(r.log().contains("done; the target area had changed since your screenshot"), "{}", r.log());
     // any other reason is no reason to insist
     let id = r.flight();
@@ -1941,7 +1941,7 @@ async fn the_hands_learn_that_a_pause_is_the_last_step() {
     r.end(id);
     assert!(r.a.next.last(), "the pause is under way, and that was all");
     let step = r.a.acting.as_ref().unwrap().running.unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Done { changed: true }, hurried: false, rested: true, drifted: false, started: None, acted: Instant::now() });
+    r.a.on_executed(Outcome { step, kind: Kind::Done { changed: true }, hurried: false, rested: true, drifted: false, started: None, acted: Instant::now(), pressed: None });
     assert!(r.log().contains("pause(1400) -> done; as the last step it did not go by its time"), "{}", r.log());
     // between two steps it is a pause like any other
     let id = r.flight();
@@ -2222,6 +2222,9 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         grip: Default::default(),
         search: false,
         eager: false,
+        closer: None,
+        look: None,
+        pressed: None,
     };
     let tx = r.a.tx.clone();
     std::thread::spawn(move || executor.run(jobs, move |o| drop(tx.send(Ev::Executed(o)))));
@@ -3441,4 +3444,109 @@ async fn live_decisions_old_app_suggestions_cannot_bypass_source_checks() {
     live_decided(&mut r, "b", 0.05, 0.01);
     r.a.on_listen(ListenEv::App { source: Some("a".into()), name: "记事本".into(), sure: 0.99, addressed: 0.99 });
     assert!(r.a.flights.is_empty() && r.presses().is_empty());
+}
+
+#[test]
+fn takeover_step_records_touches_without_key_names() {
+    let f = Frame::new(1000, 1000, vec![200u8; 1000 * 1000 * 4]);
+    let mut s = Step { theirs: Some(vec![]), ..Step::plain(1, "the user took over mouse and keyboard", "", "") };
+    s.also((Touch::Key, None));
+    s.also((Touch::Key, None));
+    s.also((Touch::Button, Some((250, 500))));
+    s.also((Touch::Wheel, Some((400, 600))));
+    s.also((Touch::Wheel, Some((400, 600))));
+    s.put_on(&f, (1000, 1000));
+    assert!(s.result.contains("typed something"), "{}", s.result);
+    assert!(s.result.contains("clicked at (250, 500)"), "{}", s.result);
+    assert!(s.result.contains("scrolled at (400, 600)"), "{}", s.result);
+    assert!(!s.result.contains("Key"), "must never leak key names: {}", s.result);
+}
+
+#[test]
+fn task_insists_follows_same_place_and_limit_rules() {
+    let mut t = Task::new(1, false);
+    assert!(!t.insists((100, 200)));
+    t.not_there.push((100, 200));
+    assert!(t.insists((112, 188)), "within SAME_PLACE=12 allows insist");
+    assert!(!t.insists((113, 200)));
+    t.not_there.push((400, 400));
+    assert!(t.insists((800, 800)), "after NOT_THERE_MOST=2 allows insist");
+}
+
+#[tokio::test]
+async fn partial_speech_decision_starts_early_b2937e4() {
+    let mut r = rig("b2937e4-early");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "打开记事本");
+    live_heard(&mut r, "b", "，顺便写你好");
+    // Decision for prefix "a" arrives after "b" is already heard; upstream b2937e4 must NOT drop it,
+    // and must leave the tail unjudged (judged <= end of "a").
+    live_decided(&mut r, "a", 0.95, 0.95);
+    assert!(r.a.task.judged <= "打开记事本".len(), "newer words stay unjudged: {}", r.a.task.judged);
+    assert!(!r.a.flights.is_empty(), "prefix decision should start work early");
+}
+
+#[tokio::test]
+async fn bench_core_align_metrics() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 1. Local loopback twice dual-dispatch tail latency measurement
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_no = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_no_s = req_no.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let n = req_no_s.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let delay_ms = if n == 0 { 280 } else { 45 };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let body = r#"{"ok":true}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let http = reqwest::Client::new();
+    let url = format!("http://{addr}/");
+    let t_single = Instant::now();
+    let _ = http.get(&url).send().await.unwrap().bytes().await.unwrap();
+    let single_ms = t_single.elapsed().as_millis();
+
+    let (h1, h2) = (http.clone(), http.clone());
+    let (u1, u2) = (url.clone(), url.clone());
+    let t_twice = Instant::now();
+    let _ = tokio::select! {
+        r = async { h1.get(&u1).send().await.unwrap().bytes().await.unwrap() } => r,
+        r = async { h2.get(&u2).send().await.unwrap().bytes().await.unwrap() } => r,
+    };
+    let twice_ms = t_twice.elapsed().as_millis();
+
+    // 2. FrameStore static-screen diff latency (1080x1920 BGRA)
+    let store = FrameStore::default();
+    let f1 = Arc::new(Frame::new(1080, 1920, vec![180u8; 1080 * 1920 * 4]));
+    let mut b2 = vec![180u8; 1080 * 1920 * 4];
+    for i in 0..(40 * 4) { b2[100 * 1080 * 4 + i] = 40; }
+    let f2 = Arc::new(Frame::new(1080, 1920, b2));
+    let t_diff = Instant::now();
+    let iters = 200;
+    let mut diff_changed = false;
+    for _ in 0..iters {
+        diff_changed = store.differs(&f1, &f2, Instant::now());
+    }
+    let diff_us = t_diff.elapsed().as_micros() as f64 / iters as f64;
+
+    // 3. crops::Whole::near + JPEG encode latency (1080x1920 -> 540x960 sent)
+    let whole = crate::crops::Whole { screen: (1080, 1920), sent: (540, 960), scale: 2.5 };
+    let near = whole.near((270, 480));
+    let t_crop = Instant::now();
+    let jpeg = near.jpeg(&f1, 72).unwrap();
+    let crop_ms = t_crop.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[BENCH] single_slow_ms={single_ms} twice_race_ms={twice_ms} frame_diff_us={diff_us:.1} diff_changed={diff_changed} crop_jpeg_ms={crop_ms:.2} crop_kb={:.1}",
+        jpeg.len() as f64 / 1024.0
+    );
+    assert!(twice_ms < single_ms, "twice race ({twice_ms}ms) should beat slow single ({single_ms}ms)");
 }

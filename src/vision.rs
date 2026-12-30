@@ -48,13 +48,15 @@ pub struct Target {
     pub what: String,
     /// So small that it may well miss it at the first look.
     pub small: bool,
+    /// A second look at the place did not find this target there (`9abd531`).
+    pub gone: bool,
 }
 
 impl Target {
     fn of(name: &str, f: &Fields) -> Option<Self> {
         let what = f.closed.get("target").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty())?;
-        let presses = ["click", "double_click", "right_click"].contains(&name);
-        presses.then(|| Self { what: what.into(), small: f.closed.get("small").and_then(Value::as_bool).unwrap_or(false) })
+        let presses = ["click", "double_click", "right_click", "drag", "hold"].contains(&name);
+        presses.then(|| Self { what: what.into(), small: f.closed.get("small").and_then(Value::as_bool).unwrap_or(false), gone: false })
     }
 }
 
@@ -609,12 +611,55 @@ impl Vision {
         Ok(on("x", w).zip(on("y", h)))
     }
 
-    /// The same step, but at the place where a second look finds its target.
-    async fn look_twice(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, target: Target, holds: Vec<Hold>, looked: Looked) -> ModelEv {
-        let (t0, at) = (Instant::now(), action.point().unwrap_or_default());
+    /// Look at the place where the pointer rests just before pressing, enlarged (`dab3b09`).
+    /// Returns a channel that receives `Seen` once the enlarged check completes.
+    pub fn look_before_press(
+        &self,
+        frame: Arc<Frame>,
+        at: (i32, i32),
+        what: String,
+        scale: f64,
+        whole_size: (u32, u32),
+        ledger: crate::ledger::Ledger,
+        log: crate::log::Log,
+    ) -> std::sync::mpsc::Receiver<crate::executor::Seen> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holds: Vec<Hold> = (0..VOTES)
+            .filter_map(|_| ledger.hold(&self.provider.model, "", 1))
+            .collect();
+        if holds.is_empty() {
+            let _ = tx.send(crate::executor::Seen::Unclear);
+            return rx;
+        }
+        let me = self.clone();
+        let from = (frame.x, frame.y);
+        let whole = Whole { screen: (frame.w, frame.h), sent: whole_size, scale };
+        tokio::spawn(async move {
+            let (seen, mut entry) = me.look(whole, frame, (at.0 - from.0, at.1 - from.1), &what, holds).await;
+            entry["on"] = log.private(&what);
+            log.ev("looked_before_pressing", entry);
+            let mapped = match seen {
+                crate::executor::Seen::At(p) => crate::executor::Seen::At((p.0 + from.0, p.1 + from.1)),
+                other => other,
+            };
+            let _ = tx.send(mapped);
+        });
+        rx
+    }
+
+    /// Enlarged second-look consensus check around `at` for `what`.
+    async fn look(
+        &self,
+        whole: Whole,
+        frame: Arc<Frame>,
+        at: (i32, i32),
+        what: &str,
+        holds: Vec<Hold>,
+    ) -> (crate::executor::Seen, Value) {
+        let t0 = Instant::now();
         let (near, quality) = (whole.near(at), self.quality);
-        // what each answer says, and what went wrong
         let (mut votes, mut trouble) = (SecondLook::new(at), vec![]);
+        let mut failed = 0usize;
         let asking = async {
             let part = near.clone();
             let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| url(&j))).await {
@@ -624,11 +669,12 @@ impl Vision {
                     return false;
                 }
             };
-            let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, &target.what, h)).collect();
+            let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, what, h)).collect();
             while let Some(r) = all.next().await {
                 let found = match r {
                     Ok(p) => p.map(|p| whole.on_whole(&near, p)),
                     Err(e) => {
+                        failed += 1;
                         trouble.push(self.auth.redact(&format!("{e:#}")));
                         continue;
                     }
@@ -640,13 +686,36 @@ impl Vision {
             false
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
+        let over = agreed.is_ok();
         let to = votes.pick(agreed.as_ref().is_ok_and(|ok| *ok));
         let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);
         }
+        let seen = if over && votes.missed > votes.said.len() + failed {
+            crate::executor::Seen::NotThere
+        } else if votes.said.is_empty() {
+            crate::executor::Seen::Unclear
+        } else {
+            crate::executor::Seen::At(to)
+        };
+        (seen, entry)
+    }
+
+    /// The same step, but at the place where a second look finds its target.
+    async fn look_twice(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, mut target: Target, holds: Vec<Hold>, looked: Looked) -> ModelEv {
+        let at = action.point().unwrap_or_default();
+        let (seen, entry) = self.look(whole, frame, at, &target.what, holds).await;
+        let to = match seen {
+            crate::executor::Seen::At(p) => p,
+            crate::executor::Seen::NotThere => {
+                target.gone = true;
+                at
+            }
+            crate::executor::Seen::Unclear => at,
+        };
         looked.lock().unwrap().push(entry);
-        ModelEv::Call { action: action.with_points(|_| to), call, target: Some(target) }
+        ModelEv::Call { action: action.moved_to(to), call, target: Some(target) }
     }
 
     async fn run(&self, a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv)) -> Result<()> {
@@ -677,7 +746,8 @@ impl Vision {
         let silent = if a.think || self.provider.ponders() { SILENT_THINKING } else { SILENT };
         *size = a.size;
         let whole = a.size;
-        let twice = frame.clone().filter(|_| self.provider.second_look).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
+        // with a look before every press (`precise`), this one would be a duplicate
+        let twice = frame.clone().filter(|_| self.provider.second_look && !self.provider.precise).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
         let see = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {

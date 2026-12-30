@@ -539,6 +539,21 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCancelAgentSt
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeCheckPhrases<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    utterance: JString<'caller>,
+    added_len: jint,
+) -> JString<'caller> {
+    let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+        let text = utterance.to_string();
+        let json = agent_loop::check_phrases_json(&text, added_len.max(0) as usize);
+        JString::from_str(env, json)
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeRefreshQuota<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

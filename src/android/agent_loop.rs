@@ -41,6 +41,9 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(35);
 const SECOND_LOOK_TIMEOUT: Duration = Duration::from_secs(6);
 /// Pixel tolerance below which a pre-tap refinement does not move the target (upstream `HAIR`).
 const PRECISE_HAIR_PX: i32 = 4;
+/// Upstream `9abd531` / `dab3b09`: reject pressing where an enlarged look did not find the target.
+const SAME_PLACE: i32 = 12;
+const NOT_THERE_MOST: usize = 2;
 const MAX_UPLOAD_HEIGHT: u32 = 960;
 const JPEG_QUALITY: u8 = 72;
 /// Upstream `CLEARING_SHARE`: warn the model before context compaction resets the session.
@@ -186,6 +189,10 @@ pub struct StepResponse {
     pub budget_blocked: bool,
     pub closer_attached: bool,
     pub pressed_ring_attached: bool,
+    /// Whether the request continued an existing WS `previous_response_id` session without re-sending history.
+    pub ws_reused: bool,
+    /// Whether a complex `think` request bypassed single-lane WS (`38e161b`).
+    pub off_lane_think: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precise_moved: Option<[i32; 2]>,
     pub tokens_used: u64,
@@ -213,6 +220,8 @@ impl StepResponse {
             budget_blocked: false,
             closer_attached: false,
             pressed_ring_attached: false,
+            ws_reused: false,
+            off_lane_think: false,
             precise_moved: None,
             tokens_used: 0,
             error: settings::redact_text(&msg),
@@ -251,6 +260,8 @@ struct SessionState {
     pre_action_frame: Option<Arc<Frame>>,
     /// Dedicated diff detector instance (independent from live capture store).
     diff_store: FrameStore,
+    /// Coordinates where an enlarged pre-tap look did not find the target (`9abd531`).
+    not_there: Vec<(i32, i32)>,
 }
 
 impl Default for SessionState {
@@ -268,11 +279,17 @@ impl Default for SessionState {
             last_tap_native: None,
             pre_action_frame: None,
             diff_store: FrameStore::default(),
+            not_there: Vec::new(),
         }
     }
 }
 
 impl SessionState {
+    fn insists(&self, p: (i32, i32)) -> bool {
+        let near = |q: &(i32, i32)| (q.0 - p.0).abs().max((q.1 - p.1).abs()) <= SAME_PLACE;
+        self.not_there.iter().any(near) || self.not_there.len() >= NOT_THERE_MOST
+    }
+
     fn reset_conversation(&mut self) {
         self.last_conn = None;
         self.last_response_id = None;
@@ -286,6 +303,7 @@ impl SessionState {
         self.pending_closer = None;
         self.last_tap_native = None;
         self.pre_action_frame = None;
+        self.not_there.clear();
     }
 }
 
@@ -320,6 +338,71 @@ fn shared_http() -> Result<reqwest::Client> {
 }
 
 /// Cancels any in-flight model planning step immediately.
+/// Reuses shared upstream `crate::phrases` rules for Android stop/confirm/turned_around detection.
+pub fn check_phrases_json(utterance: &str, added_len: usize) -> String {
+    let is_stop = crate::phrases::is_stop(utterance);
+    let ends_in_stop = crate::phrases::ends_in_stop(utterance);
+    let is_confirm = crate::phrases::is_confirm(utterance);
+    let is_refuse = crate::phrases::is_refusal(utterance);
+    let turned_around = added_len > 0 && crate::phrases::turned_around(utterance, added_len.min(utterance.len()));
+    json!({
+        "is_stop": is_stop,
+        "ends_in_stop": ends_in_stop,
+        "is_confirm": is_confirm,
+        "is_refuse": is_refuse,
+        "turned_around": turned_around,
+    })
+    .to_string()
+}
+
+/// Upstream `38e161b`: on a single-lane ChatGPT subscription WS, a request that needs deeper
+/// thinking must be asked separately over HTTP so the WS conversation lane stays intact.
+pub fn should_ask_off_lane(single_lane: bool, think: bool) -> bool {
+    single_lane && think
+}
+
+/// Lightweight check for whether a task/step benefits from deeper thinking effort.
+fn step_needs_think(task: &str, step: u32, prev_unmoved: bool, meanwhile_note: &str) -> bool {
+    if step == 1 && task.chars().count() >= 28 {
+        return true;
+    }
+    if prev_unmoved {
+        return true;
+    }
+    let m = meanwhile_note.to_lowercase();
+    m.contains("不对") || m.contains("换个") || m.contains("重试") || m.contains("instead")
+}
+
+/// Compact delta text when continuing an existing WS `previous_response_id` session,
+/// avoiding re-sending full prior history every turn.
+fn compact_ws_delta_text(
+    history_json: &str,
+    ui_tree_text: &str,
+    meanwhile_note: &str,
+    clearing_notice: bool,
+) -> String {
+    let last_step = serde_json::from_str::<Vec<String>>(history_json)
+        .ok()
+        .and_then(|v| v.last().cloned())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    if !last_step.is_empty() {
+        parts.push(format!("上一步结果：{last_step}"));
+    }
+    if !meanwhile_note.trim().is_empty() {
+        parts.push(format!("用户补充：{meanwhile_note}"));
+    }
+    if !ui_tree_text.trim().is_empty() {
+        let tree: String = ui_tree_text.chars().take(MAX_UI_TREE_CHARS).collect();
+        parts.push(format!("当前控件摘要：\n{tree}"));
+    }
+    if clearing_notice {
+        parts.push("提示：对话上下文接近压缩阈值，请尽量直接推进任务。".into());
+    }
+    parts.push("请结合最新截图继续下一步。".into());
+    parts.join("\n")
+}
+
 pub fn cancel_current_step() {
     STEP_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut g) = cancel_slot().lock()
@@ -1973,65 +2056,95 @@ pub fn plan_step_blocking_ext(
 
     let sys = system_prompt(sent, native, step, max_steps);
     let user_txt = user_message_text(task_trimmed, history_json, ui_tree_text, meanwhile_note, clearing_notice);
+    let think_step = step_needs_think(task_trimmed, step, prev_unmoved, meanwhile_note);
 
     let want_twice = cfg.twice && !on_plan;
     let mut hedged_twice = false;
+    let mut ws_reused = false;
+    let mut off_lane_think = false;
     let mut precise_moved: Option<[i32; 2]> = None;
     let mut refined_miss = false;
 
     let res = rt.block_on(async {
         let work = async {
             // 1. Try upstream `conversation::Line` WebSocket reuse first when endpoint supports it.
+            // Upstream `38e161b`: when on single-lane ChatGPT subscription AND this step wants deeper
+            // thinking, ask separately over HTTP so the WS conversation lane stays clean.
             let ws_opt = ensure_ws_line(&base_url, &auth, &sig, &log).await;
             let call_res = if let Some((line, conn, single_lane)) = ws_opt {
-                let prev_id = prev_resp_id
-                    .as_deref()
-                    .filter(|_| {
-                        session_slot()
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.last_conn)
-                            == Some(conn)
-                    });
-                let ws_try = call_via_ws(
-                    &line,
-                    conn,
-                    single_lane,
-                    prev_id,
-                    prev_lane.as_deref(),
-                    &auth,
-                    &model,
-                    &sys,
-                    &user_txt,
-                    &main_data_url,
-                    &extras,
-                    sent,
-                    native,
-                )
-                .await;
-                match ws_try {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log.ev(
-                            "android_ws_fallback",
-                            json!({"error": auth.redact(&format!("{e:#}"))}),
-                        );
-                        if let Ok(mut s) = session_slot().lock() {
-                            s.reset_conversation();
+                if should_ask_off_lane(single_lane, think_step) {
+                    off_lane_think = true;
+                    log.ev("android_think_off_lane", json!({"step": step, "single_lane": true}));
+                    call_model_http(
+                        &http,
+                        &auth,
+                        &base_url,
+                        &model,
+                        &sys,
+                        &user_txt,
+                        &main_data_url,
+                        &extras,
+                        sent,
+                        native,
+                    )
+                    .await?
+                } else {
+                    let prev_id = prev_resp_id
+                        .as_deref()
+                        .filter(|_| {
+                            session_slot()
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.last_conn)
+                                == Some(conn)
+                        });
+                    let ws_text = if prev_id.is_some() {
+                        ws_reused = true;
+                        compact_ws_delta_text(history_json, ui_tree_text, meanwhile_note, clearing_notice)
+                    } else {
+                        user_txt.clone()
+                    };
+                    let ws_try = call_via_ws(
+                        &line,
+                        conn,
+                        single_lane,
+                        prev_id,
+                        prev_lane.as_deref(),
+                        &auth,
+                        &model,
+                        &sys,
+                        &ws_text,
+                        &main_data_url,
+                        &extras,
+                        sent,
+                        native,
+                    )
+                    .await;
+                    match ws_try {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ws_reused = false;
+                            log.ev(
+                                "android_ws_fallback",
+                                json!({"error": auth.redact(&format!("{e:#}"))}),
+                            );
+                            if let Ok(mut s) = session_slot().lock() {
+                                s.reset_conversation();
+                            }
+                            call_model_http(
+                                &http,
+                                &auth,
+                                &base_url,
+                                &model,
+                                &sys,
+                                &user_txt,
+                                &main_data_url,
+                                &extras,
+                                sent,
+                                native,
+                            )
+                            .await?
                         }
-                        call_model_http(
-                            &http,
-                            &auth,
-                            &base_url,
-                            &model,
-                            &sys,
-                            &user_txt,
-                            &main_data_url,
-                            &extras,
-                            sent,
-                            native,
-                        )
-                        .await?
                     }
                 }
             } else if want_twice {
@@ -2100,12 +2213,24 @@ pub fn plan_step_blocking_ext(
 
             let mut final_dec = call_res.outcome.decision;
 
-            // 2. Opt-in pre-tap `precise_click` enlarged verification (upstream `dab3b09`).
+            // 2. Opt-in pre-tap `precise_click` enlarged verification (upstream `dab3b09` + `9abd531`).
+            // Covers both `Tap` and `LongPress`, rejects `not_here` instead of silently waiting,
+            // and allows the model to insist after `NOT_THERE_MOST` or at the same coordinate.
+            let press_target = match &final_dec {
+                AndroidDecision::Tap { x, y, target, reason } => {
+                    Some((false, *x, *y, 0u64, if target.is_empty() { reason.clone() } else { target.clone() }, target.clone(), reason.clone()))
+                }
+                AndroidDecision::LongPress { x, y, duration_ms, reason } => {
+                    Some((true, *x, *y, *duration_ms, reason.clone(), String::new(), reason.clone()))
+                }
+                _ => None,
+            };
             if cfg.precise_click
-                && let AndroidDecision::Tap { x, y, ref target, ref reason } = final_dec.clone()
+                && let Some((is_long, x, y, dur_ms, label, target_s, reason_s)) = press_target
+                && !label.is_empty()
             {
-                let label = if target.is_empty() { reason.as_str() } else { target.as_str() };
-                if !label.is_empty()
+                let insists = session_slot().lock().ok().is_some_and(|s| s.insists((x, y)));
+                if !insists
                     && let Some(sl_hold) = hold.another(&model, "", 1)
                 {
                     match refine_tap_before_press(
@@ -2117,32 +2242,51 @@ pub fn plan_step_blocking_ext(
                         sent,
                         dpi_scale,
                         (x, y),
-                        label,
+                        &label,
                         sl_hold,
                     )
                     .await
                     {
                         SecondLookOutcome::NotHere => {
                             refined_miss = true;
+                            if let Ok(mut s) = session_slot().lock() {
+                                s.not_there.push((x, y));
+                            }
                             final_dec = AndroidDecision::Wait {
                                 ms: 300,
-                                reason: format!("放大核对后未找到「{label}」，跳过本次点击重新定位"),
+                                reason: format!("not carried out: enlarged, that place does not show \"{label}\". Find it on the new screenshot; if certain it is this place, press it again"),
                             };
                         }
                         SecondLookOutcome::At(nx, ny) => {
+                            if let Ok(mut s) = session_slot().lock() {
+                                s.not_there.clear();
+                            }
                             let dx = nx - x;
                             let dy = ny - y;
                             if dx.abs().max(dy.abs()) > PRECISE_HAIR_PX {
                                 precise_moved = Some([dx, dy]);
-                                final_dec = AndroidDecision::Tap {
-                                    x: nx,
-                                    y: ny,
-                                    target: target.clone(),
-                                    reason: reason.clone(),
+                                final_dec = if is_long {
+                                    AndroidDecision::LongPress {
+                                        x: nx,
+                                        y: ny,
+                                        duration_ms: dur_ms,
+                                        reason: reason_s,
+                                    }
+                                } else {
+                                    AndroidDecision::Tap {
+                                        x: nx,
+                                        y: ny,
+                                        target: target_s,
+                                        reason: reason_s,
+                                    }
                                 };
                             }
                         }
                         SecondLookOutcome::Unclear => {}
+                    }
+                } else if insists {
+                    if let Ok(mut s) = session_slot().lock() {
+                        s.not_there.clear();
                     }
                 }
             }
@@ -2203,11 +2347,14 @@ pub fn plan_step_blocking_ext(
             );
 
             // Persist WS / context token state & store pending `look_closer` crop.
+            // Upstream `38e161b`: an off-lane `think` call never replaces the WS `last_response_id`.
             let total_tokens = {
                 let mut s = session_slot().lock().unwrap();
-                s.last_conn = conn;
-                s.last_response_id = response_id;
-                s.last_lane = lane;
+                if !off_lane_think {
+                    s.last_conn = conn;
+                    s.last_response_id = response_id;
+                    s.last_lane = lane;
+                }
                 s.tokens_used = s.tokens_used.saturating_add(step_tokens);
                 if let AndroidDecision::LookCloser { x0, y0, x1, y1, .. } = decision {
                     s.pending_closer = Some([x0, y0, x1, y1]);
@@ -2287,6 +2434,8 @@ pub fn plan_step_blocking_ext(
                 budget_blocked: false,
                 closer_attached,
                 pressed_ring_attached,
+                ws_reused,
+                off_lane_think,
                 precise_moved,
                 tokens_used: total_tokens,
                 error: String::new(),
@@ -2327,6 +2476,8 @@ pub fn plan_step_blocking_ext(
                 budget_blocked: false,
                 closer_attached,
                 pressed_ring_attached,
+                ws_reused,
+                off_lane_think,
                 precise_moved,
                 tokens_used: 0,
                 error: settings::redact_text(&msg),
@@ -2765,5 +2916,33 @@ mod tests {
         let content = sent_msg["input"][0]["content"].as_array().unwrap();
         assert!(content.iter().all(|p| p.get(ONCE).is_none()), "ONCE marker must never leave client");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_ask_off_lane_and_phrases_and_ws_delta_match_upstream() {
+        assert!(should_ask_off_lane(true, true));
+        assert!(!should_ask_off_lane(true, false));
+        assert!(!should_ask_off_lane(false, true));
+
+        let stop: Value = serde_json::from_str(&check_phrases_json("停下来！", 0)).unwrap();
+        assert_eq!(stop["is_stop"], true);
+        let confirm: Value = serde_json::from_str(&check_phrases_json("确认", 0)).unwrap();
+        assert_eq!(confirm["is_confirm"], true);
+        let turn: Value = serde_json::from_str(&check_phrases_json("打开微信，哦不对打开浏览器", "不对打开浏览器".len())).unwrap();
+        assert_eq!(turn["turned_around"], true);
+
+        let full_hist = json!(["第1步打开首页", "第2步点搜索", "第3步输入关键词", "第4步点回车"]).to_string();
+        let delta = compact_ws_delta_text(&full_hist, "", "改成搜苹果", false);
+        assert!(delta.contains("第4步点回车"));
+        assert!(!delta.contains("第1步打开首页"));
+        assert!(delta.contains("改成搜苹果"));
+
+        let mut st = SessionState::default();
+        assert!(!st.insists((100, 200)));
+        st.not_there.push((100, 200));
+        assert!(st.insists((108, 195)), "within SAME_PLACE=12 allows insist");
+        assert!(!st.insists((300, 300)));
+        st.not_there.push((500, 500));
+        assert!(st.insists((300, 300)), "after NOT_THERE_MOST=2 allows insist");
     }
 }

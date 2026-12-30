@@ -16,6 +16,7 @@ use crate::key::Key;
 use crate::keys;
 use crate::listener::ListenEv;
 use crate::macos::input::MacInput;
+use crate::pointer_lease::Lease;
 use crate::minicpm_duplex::{
     self, DuplexCmd, DuplexConfig, DuplexEvent, MiniCpmRunner, OmniFrameEncoder, ToolCallRequest,
     execute_builtin_tool, is_omni_model, norm_to_screen,
@@ -32,6 +33,33 @@ const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_AFTER_MS: u64 = 15_000;
 const MAX_PLAYBACK_SAMPLES: usize = 24_000 * 12;
+const OMNI_POINTER_LOAN: Duration = Duration::from_secs(5);
+
+/// RAII cursor loan using shared `crate::pointer_lease::Lease` so MiniCPM omni clicks/drags
+/// borrow the user's pointer briefly and always restore it home on completion or error.
+struct CursorLoan<'a> {
+    lease: &'a Lease,
+    mac: &'a mut MacInput,
+    active: bool,
+}
+
+impl<'a> CursorLoan<'a> {
+    fn begin(lease: &'a Lease, mac: &'a mut MacInput) -> Self {
+        let cur = mac.cursor();
+        lease.begin(|| cur, OMNI_POINTER_LOAN);
+        Self { lease, mac, active: true }
+    }
+}
+
+impl Drop for CursorLoan<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some((hx, hy)) = self.lease.end() {
+                let _ = self.mac.move_to(hx, hy);
+            }
+        }
+    }
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -228,6 +256,7 @@ pub fn execute_mac_tool(
     }
 
     let mut mac = MacInput::default();
+    let lease = Lease::default();
     match name.as_str() {
         "click" | "tap" => {
             let (Some(nx), Some(ny)) = (json_num(args, "x"), json_num(args, "y")) else {
@@ -246,18 +275,21 @@ pub fn execute_mac_tool(
                 })
                 .to_string();
             }
-            if !mac.move_to(px, py) {
-                return json!({ "ok": false, "error": "移动鼠标失败（请检查 macOS 辅助功能权限）", "screen": [px, py] }).to_string();
-            }
-            let ok = match button.as_str() {
-                "right" => mac.button(Button::Right, true) && mac.button(Button::Right, false),
-                "double" => {
-                    let a = mac.button(Button::Left, true) && mac.button(Button::Left, false);
-                    std::thread::sleep(Duration::from_millis(60));
-                    let b = mac.button(Button::Left, true) && mac.button(Button::Left, false);
-                    a && b
+            let ok = {
+                let loan = CursorLoan::begin(&lease, &mut mac);
+                if !loan.mac.move_to(px, py) {
+                    return json!({ "ok": false, "error": "移动鼠标失败（请检查 macOS 辅助功能权限）", "screen": [px, py] }).to_string();
                 }
-                _ => mac.button(Button::Left, true) && mac.button(Button::Left, false),
+                match button.as_str() {
+                    "right" => loan.mac.button(Button::Right, true) && loan.mac.button(Button::Right, false),
+                    "double" => {
+                        let a = loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false);
+                        std::thread::sleep(Duration::from_millis(60));
+                        let b = loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false);
+                        a && b
+                    }
+                    _ => loan.mac.button(Button::Left, true) && loan.mac.button(Button::Left, false),
+                }
             };
             json!({ "ok": ok, "action": "click", "norm": [nx, ny], "screen": [px, py] }).to_string()
         }
@@ -270,9 +302,13 @@ pub fn execute_mac_tool(
             if !execute {
                 return json!({ "ok": true, "dry_run": true, "action": "long_press", "screen": [px, py], "duration_ms": dur }).to_string();
             }
-            let ok = mac.move_to(px, py) && mac.button(Button::Left, true);
-            std::thread::sleep(Duration::from_millis(dur));
-            let up = mac.button(Button::Left, false);
+            let (ok, up) = {
+                let loan = CursorLoan::begin(&lease, &mut mac);
+                let ok = loan.mac.move_to(px, py) && loan.mac.button(Button::Left, true);
+                std::thread::sleep(Duration::from_millis(dur));
+                let up = loan.mac.button(Button::Left, false);
+                (ok, up)
+            };
             json!({ "ok": ok && up, "action": "long_press", "screen": [px, py], "duration_ms": dur }).to_string()
         }
         "swipe" | "drag" => {
@@ -292,15 +328,23 @@ pub fn execute_mac_tool(
             }
             let steps = 10i32;
             let step_ms = (dur / steps as u64).max(12);
-            let mut ok = mac.move_to(px1, py1) && mac.button(Button::Left, true);
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let ix = px1 + ((px2 - px1) as f64 * t).round() as i32;
-                let iy = py1 + ((py2 - py1) as f64 * t).round() as i32;
-                ok &= mac.move_to(ix, iy);
-                std::thread::sleep(Duration::from_millis(step_ms));
-            }
-            ok &= mac.button(Button::Left, false);
+            let ok = {
+                let loan = CursorLoan::begin(&lease, &mut mac);
+                let mut ok = loan.mac.move_to(px1, py1) && loan.mac.button(Button::Left, true);
+                for i in 1..=steps {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        ok = false;
+                        break;
+                    }
+                    let t = i as f64 / steps as f64;
+                    let ix = px1 + ((px2 - px1) as f64 * t).round() as i32;
+                    let iy = py1 + ((py2 - py1) as f64 * t).round() as i32;
+                    ok &= loan.mac.move_to(ix, iy);
+                    std::thread::sleep(Duration::from_millis(step_ms));
+                }
+                ok &= loan.mac.button(Button::Left, false);
+                ok
+            };
             json!({ "ok": ok, "action": "swipe", "from": [px1, py1], "to": [px2, py2] }).to_string()
         }
         "input_text" | "type_text" => {
@@ -313,9 +357,11 @@ pub fn execute_mac_tool(
             }
             if let (Some(nx), Some(ny)) = (json_num(args, "x"), json_num(args, "y")) {
                 let (px, py) = norm_to_screen(nx, ny, origin_x, origin_y, screen_w, screen_h);
-                let _ = mac.move_to(px, py);
-                let _ = mac.button(Button::Left, true);
-                let _ = mac.button(Button::Left, false);
+                let loan = CursorLoan::begin(&lease, &mut mac);
+                let _ = loan.mac.move_to(px, py);
+                let _ = loan.mac.button(Button::Left, true);
+                let _ = loan.mac.button(Button::Left, false);
+                drop(loan);
                 std::thread::sleep(Duration::from_millis(80));
             }
             let mut ok = true;

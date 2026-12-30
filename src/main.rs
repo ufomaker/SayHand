@@ -522,7 +522,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };
+    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -566,6 +566,14 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     });
     let lease = Arc::new(pointer_lease::Lease::default());
     let next = Arc::new(executor::Next::default());
+    let closer: Option<executor::Closer> = cfg.provider.precise.then(|| {
+        let (v, led, lg, rt, sc) = (vision.clone(), ledger.clone(), log.clone(), tokio::runtime::Handle::current(), view.displays().first().map_or(1.0, |d| d.scale as f64 / 100.0));
+        Box::new(move |frame: Arc<frame::Frame>, at: (i32, i32), what: String| {
+            let whole_size = v.size(&frame, false);
+            let _guard = rt.enter();
+            v.look_before_press(frame, at, what, sc, whole_size, led.clone(), lg.clone())
+        }) as executor::Closer
+    });
     let executor = executor::Executor {
         body,
         tip: tip.clone(),
@@ -590,6 +598,9 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         grip: executor::Grip::default(),
         search: false,
         eager: cfg.provider.twice,
+        closer,
+        look: None,
+        pressed: None,
     };
     let (jobs, jobs_rx) = std::sync::mpsc::channel();
     let htx = tx.clone();
@@ -744,7 +755,7 @@ async fn command(mut args: Args) -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En };
+            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, precise: cfg.provider.precise, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }

@@ -1206,7 +1206,7 @@ pub mod tests {
             quality: 80,
             prompts: Arc::new(Prompts::default()),
             case: Case {
-                screens: false, small: false, parts: false, twice: false, ahead: false,
+                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
                 memory: false, records: false, english: false,
             },

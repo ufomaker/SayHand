@@ -154,6 +154,9 @@ fn m1_live_acceptance() {
         grip: Grip::default(),
         search: false,
         eager: false,
+        closer: None,
+        look: None,
+        pressed: None,
     };
     let (jtx, jrx) = channel();
     let (otx, orx) = channel::<Outcome>();
@@ -172,7 +175,7 @@ fn m1_live_acceptance() {
         };
         let id = *step;
         *step += 1;
-        jtx.send(Job::Do { gen_: gen_val, step: id, action, basis, follows }).unwrap();
+        jtx.send(Job::Do { gen_: gen_val, step: id, action, basis, follows, look: None }).unwrap();
         orx.recv_timeout(Duration::from_secs(10)).expect("executor outcome")
     };
 
@@ -230,6 +233,7 @@ fn m1_live_acceptance() {
         action: Action::Pause { ms: 3000 },
         basis: Basis { frame: pause_frame, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
         follows: false,
+        look: None,
     })
     .unwrap();
     step_id += 1;
@@ -268,6 +272,7 @@ fn m1_live_acceptance() {
         action: Action::Pause { ms: 3000 },
         basis: Basis { frame: pause_frame2, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
         follows: false,
+        look: None,
     })
     .unwrap();
     std::thread::sleep(Duration::from_millis(150));
@@ -608,6 +613,9 @@ fn m2_live_voice_acceptance() {
             grip: Grip::default(),
             search: false,
             eager: false,
+            closer: None,
+            look: None,
+            pressed: None,
         };
         let (jtx, jrx) = channel();
         let htx = tx.clone();
@@ -630,6 +638,7 @@ fn m2_live_voice_acceptance() {
             small: false,
             parts: false,
             twice: false,
+            precise: false,
             ahead: false,
             ask_first: false,
             elevated: false,
@@ -924,7 +933,7 @@ fn m4_live_accounts_acceptance() {
             quality: 80,
             prompts: Arc::new(Prompts::default()),
             case: Case {
-                screens: false, small: false, parts: false, twice: false, ahead: false,
+                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
                 memory: false, records: false, english: false,
             },

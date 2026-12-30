@@ -90,6 +90,29 @@ object SayHandCore {
     external fun nativeSnapshotPreActionFrame(tapX: Int, tapY: Int): Boolean
     external fun nativeCheckScreenChanged(tapX: Int, tapY: Int, radiusPx: Int): String
     external fun nativeCancelAgentStep()
+    external fun nativeCheckPhrases(utterance: String, addedLen: Int): String
+
+    data class PhraseCheck(
+        val isStop: Boolean = false,
+        val endsInStop: Boolean = false,
+        val isConfirm: Boolean = false,
+        val isRefuse: Boolean = false,
+        val turnedAround: Boolean = false,
+    )
+
+    fun checkPhrases(utterance: String, addedLen: Int = 0): PhraseCheck {
+        if (!isLoaded || utterance.isBlank()) return PhraseCheck()
+        return runCatching {
+            val obj = JSONObject(nativeCheckPhrases(utterance, addedLen))
+            PhraseCheck(
+                isStop = obj.optBoolean("is_stop", false),
+                endsInStop = obj.optBoolean("ends_in_stop", false),
+                isConfirm = obj.optBoolean("is_confirm", false),
+                isRefuse = obj.optBoolean("is_refuse", false),
+                turnedAround = obj.optBoolean("turned_around", false),
+            )
+        }.getOrDefault(PhraseCheck())
+    }
     external fun nativeLoadSettings(): String
     external fun nativeLoadSettingsForEdit(): String
     external fun nativeSaveSettings(rawJson: String): String

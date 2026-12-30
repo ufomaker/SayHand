@@ -54,11 +54,13 @@ fn tier_factor(tier: &str) -> f64 {
 
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let d = &usage["input_tokens_details"];
+    let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).unwrap_or(&Value::Null);
+    let output = usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).unwrap_or(&Value::Null);
+    let d = usage.get("input_tokens_details").or_else(|| usage.get("prompt_tokens_details")).unwrap_or(&Value::Null);
     let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
     let p = price(model, own);
-    let plain = n(&usage["input_tokens"]) - cached - write;
-    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]) * p[3]) / 1e6 * tier_factor(tier)
+    let plain = (n(input) - cached - write).max(0.0);
+    (plain * p[0] + cached * p[1] + write * p[2] + n(output) * p[3]) / 1e6 * tier_factor(tier)
 }
 
 /// About 3700 input tokens with a screenshot, 500 without; used until the real usage arrives.
@@ -424,5 +426,24 @@ mod tests {
         assert!((recent.deepseek_usd - 0.30).abs() < 1e-9);
 
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn token_cost_accepts_chat_completions_usage_shape() {
+        let price = Price { input: 2.0, cached: 0.5, written: 0.0, output: 8.0 };
+        let resp_usage = json!({
+            "input_tokens": 1000,
+            "input_tokens_details": {"cached_tokens": 400},
+            "output_tokens": 250
+        });
+        let chat_usage = json!({
+            "prompt_tokens": 1000,
+            "prompt_tokens_details": {"cached_tokens": 400},
+            "completion_tokens": 250
+        });
+        let expected = (600.0 * 2.0 + 400.0 * 0.5 + 250.0 * 8.0) / 1e6;
+        assert!((token_cost("custom-model", &price, "", &resp_usage) - expected).abs() < 1e-12);
+        assert!((token_cost("custom-model", &price, "", &chat_usage) - expected).abs() < 1e-12);
+        assert!(token_cost("custom-model", &price, "", &chat_usage) > 0.0);
     }
 }
