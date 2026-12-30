@@ -11,7 +11,7 @@ use toml::{Table, Value};
 macro_rules! section {
     ($name:ident { $($f:ident : $t:ty = $d:expr),* $(,)? }) => {
         #[derive(Clone, Debug, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
+        #[serde(default)]
         pub struct $name { $(pub $f: $t),* }
         impl Default for $name { fn default() -> Self { Self { $($f: $d),* } } }
     };
@@ -21,7 +21,7 @@ macro_rules! section {
 macro_rules! lines {
     ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty),* $(,)? }) => {
         #[derive(Clone, Debug, Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
+        #[serde(default)]
         pub struct $name { $($(#[$m])* pub $f: Option<$t>),* }
     };
 }
@@ -351,7 +351,7 @@ section!(Session { ask_first: bool = true, away_s: u64 = 1800, task_clear_s: u64
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200 });
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub app: App,
     #[serde(skip)]
@@ -418,8 +418,17 @@ impl Config {
 
     /// What the file leaves open is as the program is delivered, which is not in everything the same for every provider.
     fn parse(text: &str, provider: Option<&str>) -> Result<Self, String> {
-        // on its own first: only then a mistake is reported with its line
+        // Parse directly first so invalid values report exact line numbers.
         let mut c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut all: Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let (migrated, ignored) = migrate_table(&mut all, provider);
+        if !migrated.is_empty() {
+            eprintln!("SayHand: 已自动迁移旧配置字段: {}", migrated.join(", "));
+            c = all.clone().try_into().map_err(|e: toml::de::Error| e.to_string())?;
+        }
+        if !ignored.is_empty() {
+            eprintln!("SayHand: 已自动忽略未知配置字段: {}", ignored.join(", "));
+        }
         if let Some(p) = provider {
             c.model.provider = p.into();
         }
@@ -427,7 +436,7 @@ impl Config {
         if !c.named(&c.model.provider).is_ok_and(|p| p.api == Api::OpenAi) {
             return Ok(c);
         }
-        let (mut all, more): (Table, Table) = (toml::from_str(text).map_err(|e| e.to_string())?, toml::from_str(FOR_OPENAI).map_err(|e| e.to_string())?);
+        let more: Table = toml::from_str(FOR_OPENAI).map_err(|e| e.to_string())?;
         fill(&mut all, &more);
         let name = std::mem::take(&mut c.model.provider);
         c = all.try_into().map_err(|e: toml::de::Error| e.to_string())?;
@@ -665,6 +674,145 @@ fn fill(own: &mut Table, more: &Table) {
             (None, _) => drop(own.insert(k.clone(), v.clone())),
         }
     }
+}
+
+/// Migrate known legacy keys (e.g. `provider.<name>.live_key_env` / `live_url` -> `[live]`)
+/// and collect any remaining unknown field paths (names only, never values) so startup never fails.
+fn migrate_table(root: &mut Table, provider_override: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let active = provider_override
+        .map(|s| s.trim().to_string())
+        .or_else(|| root.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| OPENAI.to_string());
+
+    let mut migrated = Vec::new();
+    let mut pending_live_url: Option<String> = None;
+    let mut pending_live_key_env: Option<String> = None;
+
+    if let Some(Value::Table(providers)) = root.get_mut("provider") {
+        for (pname, pval) in providers.iter_mut() {
+            let Value::Table(pt) = pval else { continue };
+            let is_active = pname.trim().eq_ignore_ascii_case(&active);
+            let live_model = pt.get("live").and_then(Value::as_str).unwrap_or("");
+            let minicpm = is_minicpm(live_model);
+
+            if let Some(old_url) = pt.remove("live_url") {
+                migrated.push(format!("provider.{pname}.live_url"));
+                if is_active && let Some(s) = old_url.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let ok_scheme = if minicpm {
+                        s.starts_with("wss://") || s.starts_with("ws://")
+                    } else {
+                        s.starts_with("https://") || s.starts_with("http://")
+                    };
+                    if ok_scheme {
+                        pending_live_url = Some(s.to_string());
+                    }
+                }
+            }
+            if let Some(old_key) = pt.remove("live_key_env") {
+                migrated.push(format!("provider.{pname}.live_key_env"));
+                if is_active && !minicpm && let Some(s) = old_key.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let looks_like_env = s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with("sk");
+                    if looks_like_env {
+                        pending_live_key_env = Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if pending_live_url.is_some() || pending_live_key_env.is_some() {
+        let live_tbl = match root.entry("live".to_string()).or_insert_with(|| Value::Table(Table::new())) {
+            Value::Table(t) => Some(t),
+            _ => None,
+        };
+        if let Some(t) = live_tbl {
+            if let Some(u) = pending_live_url && !t.contains_key("url") {
+                t.insert("url".to_string(), Value::String(u));
+            }
+            if let Some(k) = pending_live_key_env && !t.contains_key("key_env") {
+                t.insert("key_env".to_string(), Value::String(k));
+            }
+        }
+    }
+
+    let ignored = find_unknown_keys(root);
+    (migrated, ignored)
+}
+
+fn find_unknown_keys(root: &Table) -> Vec<String> {
+    const TOP: &[&str] = &["app", "memory", "hotkeys", "audio", "mouse", "model", "provider", "live", "transcribe", "budget", "screen", "session", "log"];
+    const PROVIDER_KEYS: &[&str] = &[
+        "api", "preset", "auth", "model", "effort", "think", "tier", "small_height", "halves", "show_press",
+        "second_look", "precise", "ahead", "twice", "plain_after_ms", "keep_tokens", "url", "key_env", "live",
+        "transcribe", "price",
+    ];
+    const PRICE_KEYS: &[&str] = &["input", "cached", "written", "output"];
+    const TRANSCRIBE_KEYS: &[&str] = &[
+        "model", "streaming_model", "streaming_delay", "url", "key_env", "languages", "keywords",
+        "usd_per_hour", "streaming_usd_per_hour",
+    ];
+    let section_keys = |name: &str| -> &'static [&'static str] {
+        match name {
+            "app" => &["language", "proxy"],
+            "memory" => &["keep_days"],
+            "hotkeys" => &["toggle", "confirm", "talk"],
+            "audio" => &["microphone"],
+            "mouse" => &["size", "rest_s", "speed", "still_ms", "patience_ms", "stroke_ms"],
+            "model" => &["provider", "session", "quick", "film", "max_parallel", "hedge_ms"],
+            "live" => &["watch", "decide", "gate", "deepseek_gate", "act_gate", "open_apps", "open_gate", "ask_every_ms", "pause_ms", "open_task", "task_talk_s", "task_quiet_s", "url", "key_env"],
+            "budget" => &["daily_usd", "total_usd", "refresh_s", "since", "show_on_ball"],
+            "screen" => &["stop_button", "fps", "jpeg_quality", "quiet_ms", "first_change_ms", "max_settle_ms"],
+            "session" => &["ask_first", "away_s", "task_clear_s", "go_on_s", "wait_screen_s"],
+            "log" => &["dir", "text", "thoughts", "keep_days", "max_total_mb"],
+            _ => &[],
+        }
+    };
+
+    let mut out = Vec::new();
+    for (k, v) in root {
+        if !TOP.contains(&k.as_str()) {
+            out.push(k.clone());
+            continue;
+        }
+        let Value::Table(t) = v else { continue };
+        match k.as_str() {
+            "provider" => {
+                for (pn, pv) in t {
+                    let Value::Table(pt) = pv else { continue };
+                    for (pk, pkv) in pt {
+                        if !PROVIDER_KEYS.contains(&pk.as_str()) {
+                            out.push(format!("provider.{pn}.{pk}"));
+                        } else if pk == "price" && let Value::Table(price_t) = pkv {
+                            for prk in price_t.keys() {
+                                if !PRICE_KEYS.contains(&prk.as_str()) {
+                                    out.push(format!("provider.{pn}.price.{prk}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "transcribe" => {
+                for (tn, tv) in t {
+                    let Value::Table(tt) = tv else { continue };
+                    for tk in tt.keys() {
+                        if !TRANSCRIBE_KEYS.contains(&tk.as_str()) {
+                            out.push(format!("transcribe.{tn}.{tk}"));
+                        }
+                    }
+                }
+            }
+            sec => {
+                let allowed = section_keys(sec);
+                for sk in t.keys() {
+                    if !allowed.contains(&sk.as_str()) {
+                        out.push(format!("{sec}.{sk}"));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One setting that stands on a line of its own.
@@ -961,8 +1109,27 @@ mod tests {
     }
 
     #[test]
-    fn typos_are_rejected() {
-        assert!(toml::from_str::<Config>("[mouse]\nspede = \"fast\"").is_err());
+    fn unknown_and_legacy_fields_are_migrated_or_ignored() {
+        // Legacy OpenAI live_url / live_key_env migrate cleanly to [live] when unset.
+        let legacy_openai = "[model]\nprovider = \"openai\"\n[provider.openai]\nlive = \"gpt-live-1.2\"\nlive_url = \"https://example.com/v1\"\nlive_key_env = \"MY_LIVE_KEY\"\nunknown_old = true\n[old_section]\nfoo = \"bar\"\n[mouse]\nspede = \"fast\"\n";
+        let c = read(legacy_openai).unwrap();
+        let l = c.duplex().unwrap();
+        assert_eq!(l.url, "https://example.com/v1");
+        assert_eq!(l.key_env, "MY_LIVE_KEY");
+
+        // When MiniCPM hybrid is active, legacy HTTP OpenAI live_url/live_key_env must NOT break MiniCPM WSS!
+        let legacy_hybrid = "[model]\nprovider = \"openai\"\n[provider.openai]\nlive = \"minicpm-o-5.5-hybrid\"\nlive_url = \"https://api.openai.com/v1\"\nlive_key_env = \"OPENAI_API_KEY\"\n";
+        let c2 = read(legacy_hybrid).unwrap();
+        let l2 = c2.duplex().unwrap();
+        assert_eq!(l2.url, MINICPM_URL);
+        assert_eq!(l2.key_env, MINICPM_KEY_ENV);
+
+        // Explicit [live] values always win over migrated legacy fields.
+        let explicit = "[model]\nprovider = \"openai\"\n[provider.openai]\nlive = \"gpt-live-1.2\"\nlive_url = \"https://old.example/v1\"\nlive_key_env = \"OLD_KEY\"\n[live]\nurl = \"https://new.example/v1\"\nkey_env = \"NEW_KEY\"\n";
+        let c3 = read(explicit).unwrap();
+        let l3 = c3.duplex().unwrap();
+        assert_eq!(l3.url, "https://new.example/v1");
+        assert_eq!(l3.key_env, "NEW_KEY");
     }
 
     #[test]
@@ -975,9 +1142,7 @@ mod tests {
             e
         };
         for (text, part) in [
-            ("[mouse]\nspede = \"fast\"", "line 2"),
             ("[mouse]\nspeed = \"quick\"", "slow"),
-            ("[modle]\nprovider = \"a\"", "modle"),
             ("[provider.openai]\nmodel = \"a\"\nmodel = \"b\"", "duplicate"),
             ("[provider.openai]\nmodel = \"\"", "model"),
             ("[provider.openai]\nauth = \"plan\"", "chatgpt"),

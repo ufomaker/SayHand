@@ -447,7 +447,7 @@ pub fn start(guide: bool) -> Result<()> {
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
     let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
-    let quota = quota::Tracker::new(home.0.clone());
+    let quota = quota::Tracker::new_lazy(home.0.clone());
     let ball_for_quota = ball.clone();
     quota.subscribe(move |snap| {
         ball_for_quota.quota(snap.ball.clone());

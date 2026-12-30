@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
@@ -577,9 +578,32 @@ typedef void (*ShWindowClickCb)(void *ctx, int32_t cg_x, int32_t cg_y, bool righ
     ShWindowClickCb _cb;
     void *_ctx;
     atomic_bool _destroyed;
+    // Latest-frame mailbox: prevents unbounded main-queue buildup and memory growth.
+    os_unfair_lock _pending_lock;
+    NSData *_pending_data;
+    uint32_t _pending_w;
+    uint32_t _pending_h;
+    int32_t _pending_x;
+    int32_t _pending_y;
+    float _pending_alpha;
+    bool _pending_has_frame;
+    bool _pending_scheduled;
 }
 - (void)ensurePanelOnMain;
+- (void)flushPendingOnMain;
 @end
+
+static CGColorSpaceRef sh_shared_srgb(void) {
+    static CGColorSpaceRef cs = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+    });
+    return cs;
+}
 
 @implementation ShLayerWindowHandle
 - (void)ensurePanelOnMain {
@@ -617,6 +641,82 @@ typedef void (*ShWindowClickCb)(void *ctx, int32_t cg_x, int32_t cg_y, bool righ
         sh_register_excluded_window(wid, true);
     }
 }
+
+- (void)flushPendingOnMain {
+    NSData *copy = nil;
+    uint32_t w = 0, h = 0;
+    int32_t cg_x = 0, cg_y = 0;
+    float alpha = 1.0f;
+    bool has_frame = false;
+
+    os_unfair_lock_lock(&_pending_lock);
+    _pending_scheduled = false;
+    if (_pending_has_frame && _pending_data) {
+        copy = _pending_data;
+        w = _pending_w;
+        h = _pending_h;
+        cg_x = _pending_x;
+        cg_y = _pending_y;
+        alpha = _pending_alpha;
+        has_frame = true;
+        _pending_data = nil;
+        _pending_has_frame = false;
+    }
+    os_unfair_lock_unlock(&_pending_lock);
+
+    if (!has_frame || atomic_load(&_destroyed)) {
+        return;
+    }
+
+    @autoreleasepool {
+        [self ensurePanelOnMain];
+        if (!_panel || !_view) {
+            return;
+        }
+        size_t expected = (size_t)w * (size_t)h * 4;
+        if (copy.length < expected) {
+            return;
+        }
+        CGColorSpaceRef cs = sh_shared_srgb();
+        CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
+        if (!prov) {
+            return;
+        }
+        CGImageRef img = CGImageCreate(
+            w, h, 8, 32, (size_t)w * 4, cs,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
+            prov, NULL, false, kCGRenderingIntentDefault
+        );
+        CGDataProviderRelease(prov);
+        if (!img) {
+            return;
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _view.layer.contents = (__bridge id)img;
+        _view.layer.contentsScale = 1.0;
+        [CATransaction commit];
+        CGImageRelease(img);
+
+        NSRect frame = sh_cg_to_cocoa_rect((CGFloat)cg_x, (CGFloat)cg_y, (CGFloat)w, (CGFloat)h);
+        if (!NSEqualRects(_panel.frame, frame)) {
+            [_panel setFrame:frame display:NO];
+        }
+        CGFloat clampedAlpha = MAX(0.0, MIN(1.0, (CGFloat)alpha));
+        if (fabs(_panel.alphaValue - clampedAlpha) > 0.001) {
+            _panel.alphaValue = clampedAlpha;
+        }
+        if (!atomic_load(&_visible)) {
+            [_panel orderFrontRegardless];
+            atomic_store(&_visible, true);
+            uint32_t wid = (uint32_t)_panel.windowNumber;
+            atomic_store(&_window_id, wid);
+            if (_excluded) {
+                sh_register_excluded_window(wid, true);
+            }
+        }
+    }
+}
 @end
 
 void *sh_layer_window_new(const char *title, bool excluded, bool above_status, ShWindowClickCb cb, void *ctx) {
@@ -626,6 +726,10 @@ void *sh_layer_window_new(const char *title, bool excluded, bool above_status, S
     h->_title = title ? [NSString stringWithUTF8String:title] : @"SayHand";
     h->_cb = cb;
     h->_ctx = ctx;
+    h->_pending_lock = OS_UNFAIR_LOCK_INIT;
+    h->_pending_data = nil;
+    h->_pending_has_frame = false;
+    h->_pending_scheduled = false;
     atomic_store(&h->_window_id, 0);
     atomic_store(&h->_visible, false);
     atomic_store(&h->_destroyed, false);
@@ -651,59 +755,67 @@ void sh_layer_window_set_clicks(void *ptr, bool take_clicks) {
 
 void sh_layer_window_show(void *ptr, const uint8_t *bgra, uint32_t w, uint32_t h, int32_t cg_x, int32_t cg_y, float alpha) {
     if (!ptr || !bgra || w == 0 || h == 0) return;
+    if ((size_t)w > SIZE_MAX / 4 || (size_t)w * 4 > SIZE_MAX / (size_t)h) return;
+    size_t byte_len = (size_t)w * (size_t)h * 4;
     ShLayerWindowHandle *handle = (__bridge ShLayerWindowHandle *)ptr;
-    NSData *copy = [NSData dataWithBytes:bgra length:(NSUInteger)w * (NSUInteger)h * 4];
-    sh_on_main(^{
-        @autoreleasepool {
-            if (atomic_load(&handle->_destroyed)) return;
-            [handle ensurePanelOnMain];
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
-            CGImageRef img = CGImageCreate(
-                w, h, 8, 32, (size_t)w * 4, cs,
-                kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
-                prov, NULL, false, kCGRenderingIntentDefault
-            );
-            CGDataProviderRelease(prov);
-            CGColorSpaceRelease(cs);
-            if (!img) return;
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            handle->_view.layer.contents = (__bridge id)img;
-            handle->_view.layer.contentsScale = 1.0;
-            [CATransaction commit];
-            CGImageRelease(img);
+    if (atomic_load(&handle->_destroyed)) return;
 
-            NSRect frame = sh_cg_to_cocoa_rect((CGFloat)cg_x, (CGFloat)cg_y, (CGFloat)w, (CGFloat)h);
-            [handle->_panel setFrame:frame display:YES];
-            handle->_panel.alphaValue = MAX(0.0, MIN(1.0, (CGFloat)alpha));
-            if (!atomic_load(&handle->_visible)) {
-                [handle->_panel orderFrontRegardless];
-                atomic_store(&handle->_visible, true);
-                uint32_t wid = (uint32_t)handle->_panel.windowNumber;
-                atomic_store(&handle->_window_id, wid);
-                if (handle->_excluded) {
-                    sh_register_excluded_window(wid, true);
-                }
-            }
-        }
-    });
+    NSData *copy = [NSData dataWithBytes:bgra length:byte_len];
+    if (!copy) return;
+
+    bool should_schedule = false;
+    os_unfair_lock_lock(&handle->_pending_lock);
+    handle->_pending_data = copy;
+    handle->_pending_w = w;
+    handle->_pending_h = h;
+    handle->_pending_x = cg_x;
+    handle->_pending_y = cg_y;
+    handle->_pending_alpha = alpha;
+    handle->_pending_has_frame = true;
+    if (!handle->_pending_scheduled) {
+        handle->_pending_scheduled = true;
+        should_schedule = true;
+    }
+    os_unfair_lock_unlock(&handle->_pending_lock);
+
+    if ([NSThread isMainThread]) {
+        [handle flushPendingOnMain];
+    } else if (should_schedule) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [handle flushPendingOnMain];
+        });
+    }
 }
 
 void sh_layer_window_shift(void *ptr, int32_t cg_x, int32_t cg_y) {
     if (!ptr) return;
     ShLayerWindowHandle *h = (__bridge ShLayerWindowHandle *)ptr;
+    if (atomic_load(&h->_destroyed)) return;
+    os_unfair_lock_lock(&h->_pending_lock);
+    if (h->_pending_has_frame) {
+        h->_pending_x = cg_x;
+        h->_pending_y = cg_y;
+        os_unfair_lock_unlock(&h->_pending_lock);
+        return;
+    }
+    os_unfair_lock_unlock(&h->_pending_lock);
     sh_on_main(^{
         if (atomic_load(&h->_destroyed) || !h->_panel) return;
         NSRect f = h->_panel.frame;
         NSRect next = sh_cg_to_cocoa_rect((CGFloat)cg_x, (CGFloat)cg_y, f.size.width, f.size.height);
-        [h->_panel setFrameOrigin:next.origin];
+        if (!NSEqualPoints(f.origin, next.origin)) {
+            [h->_panel setFrameOrigin:next.origin];
+        }
     });
 }
 
 void sh_layer_window_hide(void *ptr) {
     if (!ptr) return;
     ShLayerWindowHandle *h = (__bridge ShLayerWindowHandle *)ptr;
+    os_unfair_lock_lock(&h->_pending_lock);
+    h->_pending_data = nil;
+    h->_pending_has_frame = false;
+    os_unfair_lock_unlock(&h->_pending_lock);
     sh_on_main(^{
         if (atomic_load(&h->_destroyed) || !h->_panel) return;
         [h->_panel orderOut:nil];
@@ -727,6 +839,10 @@ void sh_layer_window_destroy(void *ptr) {
     if (!ptr) return;
     ShLayerWindowHandle *h = (ShLayerWindowHandle *)CFBridgingRelease(ptr);
     atomic_store(&h->_destroyed, true);
+    os_unfair_lock_lock(&h->_pending_lock);
+    h->_pending_data = nil;
+    h->_pending_has_frame = false;
+    os_unfair_lock_unlock(&h->_pending_lock);
     h->_cb = NULL;
     h->_ctx = NULL;
     uint32_t wid = atomic_load(&h->_window_id);
@@ -1232,6 +1348,12 @@ typedef void (*ShWebClosedCb)(void *ctx);
     }
     if (_web) {
         [_web.configuration.userContentController removeScriptMessageHandlerForName:@"sayhand"];
+        _web.navigationDelegate = nil;
+        _web = nil;
+    }
+    if (_window) {
+        _window.delegate = nil;
+        _window = nil;
     }
     if (_closed_cb) {
         _closed_cb(_ctx);

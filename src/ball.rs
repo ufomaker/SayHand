@@ -1188,11 +1188,18 @@ impl Stage {
     }
 
     fn serve(mut self, rx: Receiver<Cmd>) {
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
             let now = Instant::now();
             let (quick, lively) = (self.hurries(now), self.moves(now));
             // the last picture of a movement is drawn at once; breathing needs fewer pictures; without anything that moves it only looks now and then whether the mouse is on it
-            let wait = if quick || !self.rests { Duration::ZERO } else if lively { Duration::from_millis(33) } else { self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.is_taking() { 60 } else if self.glass.is_shown() { 80 } else { 250 })) };
+            let wait = if quick || (!self.rests && !lively) {
+                Duration::ZERO
+            } else if lively {
+                Duration::from_millis(33).saturating_sub(last_draw.elapsed())
+            } else {
+                self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.is_taking() { 60 } else if self.glass.is_shown() { 80 } else { 250 }))
+            };
             let mut next = match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1223,10 +1230,17 @@ impl Stage {
             {
                 self.on(Cmd::Pressed(if right { Press::Menu } else { p }));
             }
+            let prev_look = self.look.clone();
             self.settle();
             self.hover();
-            self.draw();
-            if quick {
+            let now = Instant::now();
+            let (quick_now, lively_now) = (self.hurries(now), self.moves(now));
+            let changed = self.look != prev_look || self.rests;
+            if quick_now || !lively_now || changed || last_draw.elapsed() >= Duration::from_millis(33) {
+                self.draw();
+                last_draw = Instant::now();
+            }
+            if quick_now {
                 // one picture for each the screen shows
                 #[cfg(windows)]
                 if unsafe { DwmFlush() }.is_err() {

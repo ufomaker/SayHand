@@ -613,14 +613,19 @@ pub(crate) fn build_snapshot(
     snap
 }
 
-type Listener = Box<dyn Fn(&Snapshot) + Send + Sync>;
+type Listener = Arc<dyn Fn(&Snapshot) + Send + Sync>;
 
 struct Inner {
     folder: PathBuf,
+    settings_path: PathBuf,
+    costs_path: PathBuf,
+    refresh_s: u64,
+    settings_mtime: Option<SystemTime>,
     snapshot: Snapshot,
     remote: RemoteOutcome,
     updated: Option<(String, i64)>,
     last_mtime: Option<SystemTime>,
+    dirty: bool,
     consecutive_errors: usize,
     perm_blocked: bool,
     retry_at: Option<tokio::time::Instant>,
@@ -635,9 +640,22 @@ pub struct Tracker {
 
 impl Tracker {
     pub fn new(folder: PathBuf) -> Arc<Self> {
-        let tracker = Arc::new(Self {
+        let tracker = Self::new_lazy(folder);
+        tracker.sync_local();
+        tracker
+    }
+
+    /// Create without performing synchronous disk/Keychain I/O on the caller's thread.
+    /// Pair with `start_background()` which refreshes immediately on a worker thread.
+    pub fn new_lazy(folder: PathBuf) -> Arc<Self> {
+        let settings_path = crate::prompts::Home(folder.clone()).settings();
+        Arc::new(Self {
             inner: Mutex::new(Inner {
                 folder,
+                settings_path,
+                costs_path: PathBuf::new(),
+                refresh_s: 300,
+                settings_mtime: None,
                 snapshot: Snapshot::default(),
                 remote: RemoteOutcome {
                     deepseek_balance: None,
@@ -647,6 +665,7 @@ impl Tracker {
                 },
                 updated: None,
                 last_mtime: None,
+                dirty: true,
                 consecutive_errors: 0,
                 perm_blocked: false,
                 retry_at: None,
@@ -654,22 +673,22 @@ impl Tracker {
             }),
             inflight: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
-        });
-        tracker.sync_local();
-        tracker
+        })
     }
 
     pub fn subscribe(&self, f: impl Fn(&Snapshot) + Send + Sync + 'static) {
-        self.inner.lock().unwrap().listeners.push(Box::new(f));
+        self.inner.lock().unwrap().listeners.push(Arc::new(f));
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.inner.lock().unwrap().snapshot.clone()
     }
 
-    fn load_context(folder: &Path) -> (Config, PathBuf, bool, bool, bool, Option<Key>) {
+    fn load_context(folder: &Path) -> (Config, PathBuf, Option<SystemTime>, bool, bool, bool, Option<Key>) {
         let home = crate::prompts::Home(folder.to_path_buf());
-        let cfg = Config::load(&home.settings(), None, None)
+        let settings_path = home.settings();
+        let settings_mtime = settings_path.metadata().ok().and_then(|m| m.modified().ok());
+        let cfg = Config::load(&settings_path, None, None)
             .unwrap_or_else(|_| Config::delivered())
             .beside(folder);
         let costs = PathBuf::from(&cfg.log.dir).join("costs.jsonl");
@@ -677,29 +696,30 @@ impl Tracker {
         let has_deepseek = cfg.named(DEEPSEEK).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
         let has_plan = crate::chatgpt::signed_in();
         let admin_key = load_admin_key(&cfg.env_file);
-        (cfg, costs, has_openai, has_deepseek, has_plan, admin_key)
+        (cfg, costs, settings_mtime, has_openai, has_deepseek, has_plan, admin_key)
     }
 
     fn broadcast(&self, snap: &Snapshot) {
-        let snap_clone = snap.clone();
-        // Copy out listeners only? Listeners are Fn(&Snapshot) + Send + Sync behind Mutex:
-        // keep lock scope minimal by invoking while holding guard only if fast (channels/atomics).
-        let guard = self.inner.lock().unwrap();
-        for f in &guard.listeners {
-            f(&snap_clone);
+        let listeners: Vec<Listener> = self.inner.lock().unwrap().listeners.clone();
+        for f in &listeners {
+            f(snap);
         }
     }
 
     /// Recalculate local spend/budget immediately without hitting the network.
     pub fn sync_local(&self) {
         let folder = self.inner.lock().unwrap().folder.clone();
-        let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
+        let (cfg, costs, settings_mtime, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
         let snap = {
             let mut st = self.inner.lock().unwrap();
+            st.costs_path = costs;
+            st.refresh_s = cfg.budget.effective_refresh_s();
+            st.settings_mtime = settings_mtime;
             st.last_mtime = mtime;
+            st.dirty = false;
             let retry_in_s = st.retry_at.map(|t| t.saturating_duration_since(tokio::time::Instant::now()).as_secs());
             let snap = build_snapshot(
                 &cfg,
@@ -741,7 +761,7 @@ impl Tracker {
             self.inner.lock().unwrap().folder.clone()
         };
 
-        let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
+        let (cfg, costs, settings_mtime, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
@@ -801,7 +821,11 @@ impl Tracker {
         let updated_pair = (stamp_now.format("%H:%M:%S").to_string(), stamp_now.timestamp_millis());
         let snap = {
             let mut st = self.inner.lock().unwrap();
+            st.costs_path = costs;
+            st.refresh_s = cfg.budget.effective_refresh_s();
+            st.settings_mtime = settings_mtime;
             st.last_mtime = mtime;
+            st.dirty = false;
             if got_transient {
                 let idx = st.consecutive_errors.min(BACKOFF_S.len() - 1);
                 let delay = BACKOFF_S[idx];
@@ -848,25 +872,30 @@ impl Tracker {
         snap
     }
 
-    /// Wake the background loop after config or key changes so new intervals/keys apply promptly.
+    /// Wake the background loop after config or key changes without blocking the caller's thread.
     pub fn poke(&self) {
-        self.sync_local();
+        self.inner.lock().unwrap().dirty = true;
         self.wake.notify_one();
     }
 
-    /// Spawn periodic auto-refresh + 2-second local `costs.jsonl` mtime watcher.
+    /// Spawn periodic auto-refresh + lightweight 2-second mtime watcher (no Keychain/TOML parsing when unchanged).
     pub fn start_background(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         let me = self.clone();
         handle.spawn(async move {
             let _ = me.do_refresh(false).await;
             let mut last_remote = tokio::time::Instant::now();
             loop {
-                let (folder, retry_at, perm_blocked) = {
+                let (retry_at, perm_blocked, settings_path, costs_path, prev_settings_mtime, prev_costs_mtime) = {
                     let st = me.inner.lock().unwrap();
-                    (st.folder.clone(), st.retry_at, st.perm_blocked)
+                    (
+                        st.retry_at,
+                        st.perm_blocked,
+                        st.settings_path.clone(),
+                        st.costs_path.clone(),
+                        st.settings_mtime,
+                        st.last_mtime,
+                    )
                 };
-                let (cfg, costs, ..) = Self::load_context(&folder);
-                let interval_s = cfg.budget.effective_refresh_s();
                 let wait = if let Some(rt) = retry_at {
                     rt.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(2))
                 } else {
@@ -877,15 +906,21 @@ impl Tracker {
                     _ = me.wake.notified() => {}
                 }
 
-                // Check local costs.jsonl mtime for instant post-call updates.
-                let now_mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
-                let mtime_changed = me.inner.lock().unwrap().last_mtime != now_mtime;
-                if mtime_changed {
-                    me.sync_local();
+                // Lightweight stat-only check; only re-parse config & Keychain when something actually changed.
+                let now_settings_mtime = settings_path.metadata().ok().and_then(|m| m.modified().ok());
+                let now_costs_mtime = costs_path.metadata().ok().and_then(|m| m.modified().ok());
+                let dirty = me.inner.lock().unwrap().dirty;
+                if dirty || now_settings_mtime != prev_settings_mtime || now_costs_mtime != prev_costs_mtime {
+                    let me2 = me.clone();
+                    let _ = tokio::task::spawn_blocking(move || me2.sync_local()).await;
                 }
 
+                let (interval_s, due_retry) = {
+                    let st = me.inner.lock().unwrap();
+                    let now = tokio::time::Instant::now();
+                    (st.refresh_s, !perm_blocked && st.retry_at.is_some_and(|t| now >= t))
+                };
                 let now = tokio::time::Instant::now();
-                let due_retry = !perm_blocked && me.inner.lock().unwrap().retry_at.is_some_and(|t| now >= t);
                 let due_periodic = interval_s > 0 && now.duration_since(last_remote) >= Duration::from_secs(interval_s);
                 if due_retry || due_periodic {
                     last_remote = now;
