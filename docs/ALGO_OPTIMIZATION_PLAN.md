@@ -24,9 +24,11 @@
 **阶段 1 产出记录**：`android-port` `v1.0.36 (vc43)`，`src/progress.rs` 4/4 单测通过，Release APK `dist/SayHand-1.0.36-android-arm64-release.apk`（25M，SHA-256 `d770292f79c79d080af4a4a371246b848119953932a91dc6026340186c2f7214`）。
 
 ### Phase 2 — 省 Token & 表单/搜索提速
-- [ ] **2A. 块滞后 KV 缓存压缩（替代硬重置）**：攒至 `8` 张内联图时一次性裁至 `4` 张并保留紧凑步骤摘要，避免每步滑窗或 `keep_tokens` 硬重置打穿 DeepSeek / OpenAI 服务端 KV 前缀缓存。
-- [ ] **2B. 瞬态观察文本入库前剥离**：写入长期历史前剥离临时 OCR/弹窗提示文本，保持前缀干净稳定。
-- [ ] **2C. 5 重熔断微批护栏 + `[NOT_EXECUTED]` 精确回执**：限制安全白名单微批（最多 4 步、仅第 1 步允许 click，禁删/禁密码框），子步熔断后向模型精确回传未执行尾步列表，消除「以为已提交」幻觉。
+- [x] **2A. 块滞后 KV 缓存压缩（替代硬重置）**（`src/conversation.rs`）：内联图达到 `IMAGE_COMPACT_TRIGGER = 8` 张时一次性按块压缩最旧图片至 `IMAGE_COMPACT_KEEP = 4` 张（兼容 Responses / Chat / Messages 三格式），严格保留系统消息、assistant 思考链及工具调用/回执配对，并记录 `kv_compact` 日志。
+- [x] **2B. 瞬态观察文本入库前剥离**（`src/conversation.rs`）：`as_kept` 入库前自动剥离 `[EPHEMERAL]` / `[OCR_HINT]` / `[TRANSIENT]`、时钟/指针瞬态行与 murmur 旁白行，`as_sent` 保持当轮完整实时信息。
+- [x] **2C. 5 重熔断微批护栏 + `[NOT_EXECUTED]` 精确回执**（`src/batch_guard.rs`、`src/agent.rs`、`src/push_to_talk.rs`）：强制单批最多 4 步、生产环境仅首步允许 click、禁链式 drag/hold/open_app/破坏性热键/回车后盲打、拦截密码/支付等敏感上下文、运行时前台切窗或无变化点击熔断；所有未执行尾步通过 `[NOT_EXECUTED]` 精确回执消除模型幻觉。
+
+**阶段 2 产出记录**：`android-port` `v1.0.37 (vc44)`，Release APK `dist/SayHand-1.0.37-android-arm64-release.apk`（25M，SHA-256 `779734ef4da322c4291fe26507a3aae2fa49c25aa638533de8fc623ab2a313cc`）。
 
 ### Phase 3 — 实时时序 & 零 AX 自绘增强
 - [ ] **3A. 本地零 RTT 声学起音时间轴**：对接 `FrameStore::Replay`（`film`），仅在动态变化画面上附带开口前后 `[-2, -1, ★0, +1, +2]` 最多 5 帧去重关键帧，静态画面 0 开销。

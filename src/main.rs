@@ -18,6 +18,7 @@ mod auth;
 #[cfg_attr(target_os = "android", path = "android/ball.rs")]
 #[cfg_attr(not(any(windows, target_os = "macos", target_os = "android")), path = "macos/ball.rs")]
 mod ball;
+mod batch_guard;
 mod bench;
 #[cfg_attr(target_os = "macos", path = "macos/capture.rs")]
 #[cfg_attr(target_os = "android", path = "android/capture.rs")]

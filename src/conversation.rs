@@ -37,6 +37,122 @@ const STUCK: Duration = Duration::from_secs(2);
 /// So many answers can still be gone on from, where all that was said is kept here.
 const KEPT: usize = 16;
 
+/// Block-hysteresis KV cache compaction thresholds for inline screenshots.
+/// Keep accumulating without touching the prefix until `IMAGE_COMPACT_TRIGGER` inline images exist,
+/// then compact the oldest batch down to `IMAGE_COMPACT_KEEP` in one step so DeepSeek/OpenAI KV caches stay warm.
+pub const IMAGE_COMPACT_TRIGGER: usize = 8;
+pub const IMAGE_COMPACT_KEEP: usize = 4;
+const ARCHIVED_IMAGE_PLACEHOLDER: &str = "[archived screenshot omitted to preserve KV prefix]";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub images_before: usize,
+    pub images_after: usize,
+    pub compacted_images: usize,
+    pub bytes_saved: usize,
+}
+
+fn may_contain_inline_image(s: &str) -> bool {
+    s.contains("input_image") || s.contains("image_url") || s.contains("base64")
+}
+
+fn is_inline_image_part(part: &Value) -> bool {
+    match part.get("type").and_then(Value::as_str) {
+        Some("input_image") => part.get("image_url").is_some(),
+        Some("image_url") => part.get("image_url").and_then(|v| v.get("url")).is_some(),
+        Some("image") => part.get("source").and_then(|s| s.get("type")).and_then(Value::as_str) == Some("base64"),
+        _ => false,
+    }
+}
+
+fn archived_placeholder_for(part: &Value) -> Value {
+    if part.get("type").and_then(Value::as_str) == Some("input_image") {
+        json!({"type": "input_text", "text": ARCHIVED_IMAGE_PLACEHOLDER})
+    } else {
+        json!({"type": "text", "text": ARCHIVED_IMAGE_PLACEHOLDER})
+    }
+}
+
+/// Compact oldest inline screenshots in `said` in one block once `trigger` is reached, leaving `keep` newest.
+/// Invariant: never modifies or removes assistant messages, reasoning/thoughts, or tool call/output pairing.
+pub fn compact_inline_images(said: &mut [Arc<str>], trigger: usize, keep: usize) -> CompactionStats {
+    let mut total = 0usize;
+    let mut candidates: Vec<(usize, Value, usize)> = vec![];
+    for (idx, item) in said.iter().enumerate() {
+        if !may_contain_inline_image(item) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(item) else { continue };
+        // Only compact user content arrays; never touch assistant thoughts or tool calls/outputs.
+        if v.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(arr) = v.get("content").and_then(Value::as_array) else { continue };
+        let count = arr.iter().filter(|p| is_inline_image_part(p)).count();
+        if count > 0 {
+            total += count;
+            candidates.push((idx, v, count));
+        }
+    }
+    if total < trigger {
+        return CompactionStats { images_before: total, images_after: total, compacted_images: 0, bytes_saved: 0 };
+    }
+    let mut remaining_to_compact = total.saturating_sub(keep);
+    let mut compacted = 0usize;
+    let mut bytes_saved = 0usize;
+    for (idx, mut v, _) in candidates {
+        if remaining_to_compact == 0 {
+            break;
+        }
+        let mut changed = false;
+        if let Some(arr) = v.get_mut("content").and_then(Value::as_array_mut) {
+            for part in arr.iter_mut() {
+                if remaining_to_compact == 0 {
+                    break;
+                }
+                if is_inline_image_part(part) {
+                    *part = archived_placeholder_for(part);
+                    remaining_to_compact -= 1;
+                    compacted += 1;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let old_len = said[idx].len();
+            let new_json = v.to_string();
+            bytes_saved += old_len.saturating_sub(new_json.len());
+            said[idx] = new_json.into();
+        }
+    }
+    CompactionStats { images_before: total, images_after: total.saturating_sub(compacted), compacted_images: compacted, bytes_saved }
+}
+
+/// Remove transient per-frame observation lines before committing a message into rolling history.
+pub fn strip_ephemeral_text(text: &str) -> String {
+    let is_ephemeral = |line: &str| {
+        let t = line.trim();
+        t.starts_with("[EPHEMERAL]")
+            || t.starts_with("[OCR_HINT]")
+            || t.starts_with("[TRANSIENT]")
+            || (t.starts_with("It is ") && t.contains("The user's mouse pointer is at ("))
+            || t.starts_with("Someone who hears and watches everything says (")
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut first = true;
+    for line in text.split('\n') {
+        if is_ephemeral(line) {
+            continue;
+        }
+        if !first {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+        first = false;
+    }
+    kept
+}
+
 /// A part of a message with this field goes along once, and is not told again with the rest of the conversation. Nobody else knows the field.
 pub const ONCE: &str = "once";
 
@@ -85,6 +201,17 @@ fn parts(message: &mut Value) -> Option<&mut Vec<Value>> {
 fn as_kept(message: &mut Value) {
     if let Some(parts) = parts(message) {
         parts.retain(|p| p.get(ONCE).is_none());
+        for part in parts.iter_mut() {
+            let kind = part.get("type").and_then(Value::as_str);
+            if matches!(kind, Some("input_text" | "text"))
+                && let Some(text) = part.get("text").and_then(Value::as_str)
+            {
+                let cleaned = strip_ephemeral_text(text);
+                if cleaned != text {
+                    part["text"] = Value::String(cleaned);
+                }
+            }
+        }
     }
 }
 
@@ -417,6 +544,18 @@ impl Line {
     fn keep(&self, number: u64, id: &Value, answer: Vec<Value>, mut said: Vec<Arc<str>>) {
         let Some(id) = id.as_str() else { return };
         said.extend(answer.into_iter().map(|i| i.to_string().into()));
+        let stats = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+        if stats.compacted_images > 0 {
+            self.log.ev(
+                "kv_compact",
+                json!({
+                    "before": stats.images_before,
+                    "after": stats.images_after,
+                    "compacted": stats.compacted_images,
+                    "bytes_saved": stats.bytes_saved,
+                }),
+            );
+        }
         let mut s = self.state.lock().unwrap();
         if s.number == number {
             s.told.push_back((id.into(), said));
@@ -703,5 +842,84 @@ pub mod tests {
         assert!(c.events.recv().await.is_none() && l.number().is_none());
         assert!(connected(&l).await > n && l.ask(n, json!({}), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn user_with_img(label: &str, payload: &str, fmt: &str) -> Arc<str> {
+        let img = match fmt {
+            "chat" => json!({"type": "image_url", "image_url": {"url": payload}}),
+            "messages" => json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": payload}}),
+            _ => json!({"type": "input_image", "image_url": payload, "detail": "original"}),
+        };
+        json!({"role": "user", "content": [{"type": "input_text", "text": label}, img]}).to_string().into()
+    }
+
+    #[test]
+    fn block_hysteresis_compacts_in_blocks_and_preserves_assistant_reasoning() {
+        let fake_url = format!("data:image/jpeg;base64,{}", "A".repeat(4096));
+        let mut said: Vec<Arc<str>> = vec![];
+        for i in 0..7 {
+            said.push(user_with_img(&format!("turn {i}"), &fake_url, "responses"));
+            said.push(json!({"role": "assistant", "reasoning_content": format!("think-{i}"), "content": "ok"}).to_string().into());
+        }
+        let ptr_before = Arc::as_ptr(&said[0]);
+        let s7 = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+        assert_eq!(s7.compacted_images, 0);
+        assert_eq!(s7.images_before, 7);
+        assert_eq!(Arc::as_ptr(&said[0]), ptr_before, "below trigger must mutate zero bytes");
+
+        // 8th image triggers a single block compaction 8 -> 4.
+        said.push(user_with_img("turn 7", &fake_url, "responses"));
+        let s8 = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+        assert_eq!((s8.images_before, s8.images_after, s8.compacted_images), (8, 4, 4));
+        assert!(s8.bytes_saved > 15_000, "bytes_saved={}", s8.bytes_saved);
+        assert!(said[0].contains(ARCHIVED_IMAGE_PLACEHOLDER));
+        assert!(said[1].contains("think-0"), "assistant reasoning must never be dropped");
+        assert!(said.last().unwrap().contains("data:image/jpeg;base64,"));
+
+        // Turns 9..11 (images 5..7) stay untouched — hysteresis keeps KV prefix hot.
+        let ptr_after_compact = Arc::as_ptr(&said[0]);
+        for i in 8..11 {
+            said.push(user_with_img(&format!("turn {i}"), &fake_url, "responses"));
+            let st = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+            assert_eq!(st.compacted_images, 0);
+            assert_eq!(Arc::as_ptr(&said[0]), ptr_after_compact);
+        }
+
+        // 12th turn (8th inline image) triggers second block compaction.
+        said.push(user_with_img("turn 11", &fake_url, "responses"));
+        let s12 = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+        assert_eq!((s12.images_before, s12.images_after, s12.compacted_images), (8, 4, 4));
+    }
+
+    #[test]
+    fn compact_inline_images_handles_chat_and_messages_formats() {
+        let mut chat = vec![
+            user_with_img("c0", "data:image/jpeg;base64,XXXX", "chat"),
+            user_with_img("c1", "data:image/jpeg;base64,YYYY", "chat"),
+        ];
+        let st = compact_inline_images(&mut chat, 2, 1);
+        assert_eq!((st.images_before, st.images_after, st.compacted_images), (2, 1, 1));
+        assert!(chat[0].contains(r#""type":"text""#) && chat[0].contains(ARCHIVED_IMAGE_PLACEHOLDER));
+
+        let mut msgs = vec![
+            user_with_img("m0", "AAAA", "messages"),
+            user_with_img("m1", "BBBB", "messages"),
+        ];
+        let st = compact_inline_images(&mut msgs, 2, 1);
+        assert_eq!((st.images_before, st.images_after, st.compacted_images), (2, 1, 1));
+        assert!(msgs[0].contains(ARCHIVED_IMAGE_PLACEHOLDER));
+    }
+
+    #[test]
+    fn ephemeral_lines_are_sent_once_and_stripped_from_kept_history() {
+        let raw = "The user says: 打开微信\n[EPHEMERAL] toast=已复制\n[OCR_HINT] 临时气泡\nSomeone who hears and watches everything says (names may be wrong): foo\nIt is 2026-12-31 12:00:00. Nothing on the screen has changed for 120 ms. The user's mouse pointer is at (100, 200), and they hold down nothing.\nclick(100, 200) -> done";
+        let mut sent = json!({"role": "user", "content": [{"type": "input_text", "text": raw}]});
+        as_sent(&mut sent);
+        assert_eq!(sent["content"][0]["text"].as_str().unwrap(), raw);
+
+        let mut kept = json!({"role": "user", "content": [{"type": "input_text", "text": raw}]});
+        as_kept(&mut kept);
+        let cleaned = kept["content"][0]["text"].as_str().unwrap();
+        assert_eq!(cleaned, "The user says: 打开微信\nclick(100, 200) -> done");
     }
 }

@@ -609,7 +609,7 @@ impl Agent {
         if let Some(a) = self.acting.as_mut().filter(|a| a.running.is_some()) {
             let (flight, rest) = (a.flight, std::mem::take(&mut a.queue));
             if !rest.is_empty() {
-                self.leave_out(flight, rest, true);
+                self.leave_out(flight, rest, "the user spoke or took over first", true);
             }
             return self.announce();
         }

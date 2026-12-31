@@ -782,6 +782,10 @@ struct Acting {
     insist: bool,
     /// Where its own texts and filled shapes lay that it has wiped: what is under them nobody has seen yet.
     wiped: Vec<[f32; 4]>,
+    /// Micro-batch guard counters for this answer.
+    batch_steps: usize,
+    batch_clicks: usize,
+    last_was_submit: bool,
 }
 
 impl Acting {
@@ -2817,7 +2821,7 @@ impl Agent {
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
+        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![], batch_steps: 0, batch_clicks: 0, last_was_submit: false });
         true
     }
 
@@ -3703,10 +3707,27 @@ impl Agent {
         } else {
             let frame = &a.seen.frame;
             let (name, action) = (action.name(), action.with_points(|p| frame.to_desktop(p.0, p.1, size)));
+            let policy = crate::batch_guard::BatchPolicy::for_agent(self.opts.sim.is_some() || cfg!(test));
             if a.unseen(&action) {
                 self.log.ev("ignored", json!({"id": a.flight, "action": name}));
                 a.closed = true;
+            } else if let Err(reject) = crate::batch_guard::check_enqueue(
+                policy,
+                a.batch_steps,
+                a.batch_clicks,
+                a.last_was_submit,
+                &action,
+                target.as_ref().map(|t| t.what.as_str()),
+            ) {
+                let desc = if action.private() { action.name() } else { action.describe() };
+                let receipt = crate::batch_guard::format_not_executed(&desc, reject.reason());
+                self.log.ev("batch_guard_reject", json!({"id": a.flight, "action": name, "reason": reject.reason()}));
+                self.fates.push((a.flight, call, name, receipt));
+                a.closed = true;
             } else {
+                a.batch_steps += 1;
+                a.batch_clicks += crate::batch_guard::is_click(&action) as usize;
+                a.last_was_submit = crate::batch_guard::is_submit_hotkey(&action);
                 a.queue.push_back(Queued { action, call, target });
                 // what comes after the next picture is for the next answer
                 a.closed = last;
@@ -3770,6 +3791,9 @@ impl Agent {
             // for all of this answer: a click may come after a move to the same moving thing
             a.insist = std::mem::take(&mut self.task.sent_back);
             a.basis.insist = a.insist;
+            a.batch_steps = 1;
+            a.batch_clicks = crate::batch_guard::is_click(&action) as usize;
+            a.last_was_submit = crate::batch_guard::is_submit_hotkey(&action);
         }
         self.task.engaged = true;
         if let Some(f) = self.flights.get_mut(&a.flight) {
@@ -3895,9 +3919,31 @@ impl Agent {
         }
         self.tell(&news);
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
-        let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
+        let mut going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
+        let mut break_reason: Option<&'static str> = None;
+        if going && !a.queue.is_empty() {
+            let policy = crate::batch_guard::BatchPolicy::for_agent(self.opts.sim.is_some() || cfg!(test));
+            let completed_action = self.task.steps.iter().find(|s| s.id == o.step).and_then(|s| s.acts.first());
+            if let Some(next_q) = a.queue.front()
+                && let Some(why) = crate::batch_guard::runtime_break_reason(
+                    policy,
+                    completed_action,
+                    o.notes.progress,
+                    a.front,
+                    self.foreground(),
+                    &next_q.action,
+                    self.practice,
+                )
+            {
+                going = false;
+                break_reason = Some(why);
+                self.log.ev("batch_guard_break", json!({"id": a.flight, "step": o.step, "reason": why}));
+            }
+        }
         if !going && !a.queue.is_empty() {
-            self.leave_out(a.flight, std::mem::take(&mut a.queue), matches!(o.kind, Kind::Done { .. } | Kind::Aborted { .. }));
+            let user = break_reason.is_none() && matches!(o.kind, Kind::Done { .. } | Kind::Aborted { .. });
+            let reason = break_reason.unwrap_or(if user { "the user spoke or took over first" } else { "the step before could not be done" });
+            self.leave_out(a.flight, std::mem::take(&mut a.queue), reason, user);
         }
         if o.kind == Kind::Failed(OUT_OF_REACH) {
             // what to do about it is for the model to say, but the user should know how it could be done
@@ -3950,18 +3996,24 @@ impl Agent {
         if there.iter().any(|s| s.flight != st.flight) { there.len() } else { 0 }
     }
 
-    /// Steps of an answer that are not done because of the one before them.
-    fn leave_out(&mut self, flight: u64, rest: VecDeque<Queued>, user: bool) {
+    /// Steps of an answer that are not done because of the one before them or a micro-batch circuit breaker.
+    fn leave_out(&mut self, flight: u64, rest: VecDeque<Queued>, reason: &str, user: bool) {
         self.counter += 1;
         let id = self.counter as usize;
         let list = |f: fn(&Action) -> String, by: &str| rest.iter().map(|q| f(&q.action)).collect::<Vec<_>>().join(by);
         let private = rest.iter().any(|q| q.action.private());
-        let why = if user { "not done: the user spoke or took over first" } else { "not done: the step before could not be done" };
-        self.fates.extend(rest.iter().map(|q| (flight, q.call.clone(), q.action.name().to_string(), why.to_string())));
-        self.log.ev("left_out", json!({"id": flight, "steps": rest.len(), "user": user}));
-        say!("→ {}（未执行，{}）", list(Action::label, "、"), if user { "有新的输入" } else { "前一步失败" });
+        let skipped: Vec<String> = rest
+            .iter()
+            .map(|q| if q.action.private() { q.action.name() } else { q.action.describe() })
+            .collect();
+        self.fates.extend(rest.iter().zip(skipped.iter()).map(|(q, desc)| {
+            (flight, q.call.clone(), q.action.name().to_string(), crate::batch_guard::format_not_executed(desc, reason))
+        }));
+        self.log.ev("left_out", json!({"id": flight, "steps": rest.len(), "user": user, "reason": reason, "skipped": skipped}));
+        say!("→ {}（未执行，{}）", list(Action::label, "、"), if user { "有新的输入" } else { reason });
         let text = list(Action::describe, THEN);
-        self.task.steps.push(Step { flight, private, acts: rest.into_iter().map(|q| q.action).collect(), ..Step::plain(id, &text, "", why) });
+        let why = format!("[NOT_EXECUTED] {reason}");
+        self.task.steps.push(Step { flight, private, acts: rest.into_iter().map(|q| q.action).collect(), ..Step::plain(id, &text, "", &why) });
     }
 
     fn after_step(&mut self, why: &'static str) {

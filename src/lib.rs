@@ -40,6 +40,8 @@ mod auth;
 #[path = "android/ball.rs"]
 mod ball;
 #[cfg(target_os = "android")]
+mod batch_guard;
+#[cfg(target_os = "android")]
 #[path = "android/capture.rs"]
 mod capture;
 #[cfg(target_os = "android")]
