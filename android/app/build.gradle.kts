@@ -58,8 +58,8 @@ android {
         applicationId = "com.ufomaker.sayhand"
         minSdk = 26
         targetSdk = 36
-        versionCode = 36
-        versionName = "1.0.29"
+        versionCode = 37
+        versionName = "1.0.30"
 
         buildConfigField("String", "DEFAULT_XIAOMA_URL", "\"\"")
         buildConfigField("String", "DEFAULT_XIAOMA_KEY", "\"\"")

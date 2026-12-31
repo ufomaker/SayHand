@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -29,8 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 1:1 WebView host for the exact upstream Windows/macOS `assets/settings.html` (v0.3.0).
- * Keeps only a slim native top bar (`返回` | `设置 (v0.3.0)` | `权限与保活 →`).
+ * PhoneDive-styled WebView host for exact upstream Windows/macOS `assets/settings.html` (v0.3.0).
  */
 class SettingsActivity : Activity() {
 
@@ -55,54 +55,58 @@ class SettingsActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(SayHandTheme.BG)
+            background = SayHandTheme.phoneDiveBackgroundDrawable()
         }
 
-        // Slim native header bar
+        // PhoneDive header bar
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(SayHandTheme.CARD)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val backBtn = TextView(this).apply {
-            text = "← 返回"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(SayHandTheme.TEXT_PRIMARY)
-            setPadding(dp(8), dp(6), dp(12), dp(6))
-            setOnClickListener { finish() }
+            setPadding(dp(16), dp(12), dp(16), dp(10))
         }
         val titleView = TextView(this).apply {
-            text = "设置 (v0.3.0)"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            text = "SayHand 设置"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(SayHandTheme.TEXT_PRIMARY)
-            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val permBtn = TextView(this).apply {
-            text = "权限与保活 →"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(SayHandTheme.INFO)
-            setPadding(dp(12), dp(6), dp(8), dp(6))
+            text = "权限引导"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(SayHandTheme.TEXT_MUTED)
+            background = SayHandTheme.pillDrawable(SayHandTheme.CARD_GLASS, SayHandTheme.CARD_BORDER, 2)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(8) }
             setOnClickListener {
                 startActivity(Intent(this@SettingsActivity, PermissionGuideActivity::class.java))
             }
         }
-        bar.addView(backBtn)
+        val doneBtn = TextView(this).apply {
+            text = "完成"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(SayHandTheme.PRIMARY_BLUE)
+            background = SayHandTheme.pillDrawable(Color.WHITE, SayHandTheme.CARD_BORDER, 2)
+            elevation = dp(2).toFloat()
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            setOnClickListener { finish() }
+        }
         bar.addView(titleView)
         bar.addView(permBtn)
+        bar.addView(doneBtn)
         root.addView(
             bar,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
-        val divider = android.view.View(this).apply { setBackgroundColor(SayHandTheme.BORDER) }
-        root.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
-
-        // Locked-down WebView rendering exact upstream assets/settings.html
+        // Transparent WebView displaying PhoneDive-skinned upstream assets/settings.html
         webView = WebView(this).apply {
-            setBackgroundColor(SayHandTheme.BG)
+            setBackgroundColor(Color.TRANSPARENT)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
@@ -163,39 +167,21 @@ class SettingsActivity : Activity() {
         polling = false
         mainHandler.removeCallbacks(pollRunnable)
         if (SayHandCore.isLoaded) {
-            try {
-                SayHandCore.nativeSettingsClose()
-            } catch (_: Throwable) {
-            }
+            try { SayHandCore.nativeSettingsClose() } catch (_: Throwable) {}
         }
-        try {
-            webView.destroy()
-        } catch (_: Throwable) {
-        }
+        try { webView.destroy() } catch (_: Throwable) {}
         super.onDestroy()
     }
 
     private fun drainMessages() {
         if (!SayHandCore.isLoaded) return
-        val raw = try {
-            SayHandCore.nativeSettingsPollMessages()
-        } catch (_: Throwable) {
-            return
-        }
+        val raw = try { SayHandCore.nativeSettingsPollMessages() } catch (_: Throwable) { return }
         if (raw.isBlank() || raw == "[]") return
-        val arr = try {
-            JSONArray(raw)
-        } catch (_: Throwable) {
-            return
-        }
+        val arr = try { JSONArray(raw) } catch (_: Throwable) { return }
         for (i in 0 until arr.length()) {
             val itemStr = arr.optString(i, "")
             if (itemStr.isBlank()) continue
-            val obj = try {
-                JSONObject(itemStr)
-            } catch (_: Throwable) {
-                continue
-            }
+            val obj = try { JSONObject(itemStr) } catch (_: Throwable) { continue }
             when (obj.optString("say", "")) {
                 "_open_url" -> openExternal(obj.optString("url", ""))
                 "_copy" -> copyText(obj.optString("text", ""))

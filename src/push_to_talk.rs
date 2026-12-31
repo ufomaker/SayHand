@@ -337,6 +337,8 @@ impl Agent {
     /// The key is held, and this much is written down.
     pub(super) fn on_so_far(&mut self, id: u64, s: SoFar) {
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.words.is_none()) else { return };
+        #[cfg(target_os = "android")]
+        crate::ball::set_heard_text(&s.words);
         t.stop = rest(&s.words, &t.passed).is_some_and(phrases::ends_in_stop).then_some(s.ended);
         (t.so_far, t.ended, t.more) = (s.words, s.ended, s.more);
         self.last_voice = Instant::now();
@@ -631,6 +633,8 @@ impl Agent {
 
     /// A whole sentence, meant for us. `since`: when the user began it. `passed`: how much of it the task knows already.
     fn on_said(&mut self, words: &str, since: Instant, passed: &str) {
+        #[cfg(target_os = "android")]
+        crate::ball::set_heard_text(words);
         let now = Instant::now();
         (self.last_voice, self.stopped) = (now, false);
         self.log.ev("said", json!({"text": self.log.private(words)}));

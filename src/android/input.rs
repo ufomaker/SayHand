@@ -46,7 +46,7 @@ fn call_bool(name: &'static str, sig: &'static str, args: &[JValue<'_>]) -> bool
         let m = env.call_static_method(
             &b.cls,
             unsafe { jni::strings::JNIStr::from_cstr_unchecked(&name_c) },
-            unsafe { jni::signature::RuntimeMethodSignature::from_str(sig).unwrap() }.method_signature(),
+            jni::signature::RuntimeMethodSignature::from_str(sig).unwrap().method_signature(),
             args,
         );
         let _ = sig_c;
@@ -168,6 +168,7 @@ fn call_str_bool(method: &'static str, text: &str) -> bool {
 }
 
 fn dispatch_tap(x: i32, y: i32, long_press: bool) -> bool {
+    crate::ball::set_action_label(if long_press { "长按" } else { "点击" });
     let Some(b) = BRIDGE.get() else { return false };
     b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
         let m = env.call_static_method(
@@ -188,6 +189,7 @@ fn dispatch_tap(x: i32, y: i32, long_press: bool) -> bool {
 }
 
 fn dispatch_swipe(x0: i32, y0: i32, x1: i32, y1: i32, dur_ms: i32) -> bool {
+    crate::ball::set_action_label("滑动");
     let Some(b) = BRIDGE.get() else { return false };
     b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
         let m = env.call_static_method(
@@ -208,6 +210,7 @@ fn dispatch_swipe(x0: i32, y0: i32, x1: i32, y1: i32, dur_ms: i32) -> bool {
 }
 
 fn dispatch_key(name: &str) -> bool {
+    crate::ball::set_action_label(format!("按键 {name}"));
     call_str_bool("pressKey", name)
 }
 
@@ -233,6 +236,7 @@ impl AndroidInput {
         if self.utf16_buf.is_empty() {
             return true;
         }
+        crate::ball::set_action_label("输入");
         let s = String::from_utf16_lossy(&self.utf16_buf);
         self.utf16_buf.clear();
         call_str_bool("inputText", &s)
@@ -306,6 +310,7 @@ impl InputSink for AndroidInput {
 
     fn wheel(&mut self, delta: i32) -> bool {
         self.flush_text();
+        crate::ball::set_action_label("滚动");
         let (x, y) = self.pos;
         let dy = if delta > 0 { 360 } else { -360 };
         let y0 = (y - dy / 2).max(120);
@@ -328,6 +333,7 @@ impl InputSink for AndroidInput {
 
     fn open_app(&mut self, name: &str) -> Option<bool> {
         self.flush_text();
+        crate::ball::set_action_label(format!("Open \"{name}\""));
         Some(call_str_bool("openApp", name))
     }
 }

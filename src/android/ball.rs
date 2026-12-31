@@ -9,7 +9,7 @@ use crate::ui::{Face, Front};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub enum Engine {
@@ -42,6 +42,11 @@ struct Snapshot {
     hidden: bool,
     pointer_x: i32,
     pointer_y: i32,
+    action_label: String,
+    action_at: Option<Instant>,
+    thinking: bool,
+    acting: bool,
+    heard_text: String,
 }
 
 impl Default for Snapshot {
@@ -61,7 +66,36 @@ impl Default for Snapshot {
             hidden: false,
             pointer_x: -1,
             pointer_y: -1,
+            action_label: String::new(),
+            action_at: None,
+            thinking: false,
+            acting: false,
+            heard_text: String::new(),
         }
+    }
+}
+
+pub fn set_action_label(label: impl Into<String>) {
+    if let Ok(mut s) = snap_slot().lock() {
+        s.action_label = label.into();
+        s.action_at = Some(Instant::now());
+    }
+}
+
+pub fn set_work_phase(thinking: bool, acting: bool) {
+    if let Ok(mut s) = snap_slot().lock() {
+        s.thinking = thinking;
+        s.acting = acting;
+        if !thinking && !acting {
+            s.action_label.clear();
+            s.action_at = None;
+        }
+    }
+}
+
+pub fn set_heard_text(text: &str) {
+    if let Ok(mut s) = snap_slot().lock() {
+        s.heard_text = text.trim().to_string();
     }
 }
 
@@ -104,6 +138,19 @@ pub fn drain_subtitles_json() -> String {
 
 pub fn status_json() -> String {
     let s = snap_slot().lock().map(|g| g.clone()).unwrap_or_default();
+    let recent_action = s.action_at.is_some_and(|t| t.elapsed() <= Duration::from_millis(1400));
+    let phase = if s.acting || (s.bar_stop && recent_action) {
+        "acting"
+    } else if s.thinking || s.bar_stop {
+        "thinking"
+    } else {
+        "idle"
+    };
+    let action_label = if !s.action_label.is_empty() {
+        s.action_label.as_str()
+    } else {
+        s.bar_text.as_str()
+    };
     json!({
         "engine": s.engine,
         "engine_text": s.engine_text,
@@ -117,6 +164,9 @@ pub fn status_json() -> String {
         "bar_text": s.bar_text,
         "bar_stop": s.bar_stop,
         "bar_moves": s.bar_moves,
+        "phase": phase,
+        "action_label": action_label,
+        "heard_text": s.heard_text,
         "reply_text": s.reply_text,
         "trouble_text": s.trouble_text,
         "hint": s.hint,

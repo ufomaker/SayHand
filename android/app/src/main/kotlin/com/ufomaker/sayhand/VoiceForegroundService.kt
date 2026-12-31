@@ -19,39 +19,77 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Slim unified microphone foreground service (`FOREGROUND_SERVICE_TYPE_MICROPHONE`).
- * Captures 16 kHz MONO PCM16 and feeds it straight into the shared Rust v0.3.0 core
- * via `SayHandCore.nativePushPcm16`; the exact upstream `Agent` handles VAD, PTT,
- * transcription, and silent Skydive-style execution.
+ * Unified microphone foreground service (`FOREGROUND_SERVICE_TYPE_MICROPHONE`).
+ * - Primary path (PhoneDive instant feel): Android system streaming `SpeechRecognizer`
+ *   ([AndroidSpeechEngine]) pushing real-time partial words into [LiveSpeechStore]
+ *   and sending finalized commands directly via `SayHandCore.nativeSendText`.
+ * - Automatic fallback: 16 kHz MONO PCM16 `AudioRecord` feeding `SayHandCore.nativePushPcm16`
+ *   if system ASR is unavailable or encounters repeated fatal errors.
  */
 class VoiceForegroundService : Service() {
 
+    private var speechEngine: AndroidSpeechEngine? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private val loopActive = AtomicBoolean(false)
+    private var usingCloudFallback = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        speechEngine = AndroidSpeechEngine(
+            context = this,
+            onFallbackToCloud = { reason ->
+                Log.w(TAG, "switching to cloud ASR fallback: $reason")
+                usingCloudFallback = true
+                activeEngineLabel = "云端转写"
+                LiveSpeechStore.setEngineMode(LiveSpeechStore.ENGINE_CLOUD_ASR)
+                if (isRunning && currentMode != MODE_IDLE) {
+                    if (currentMode == MODE_PTT) {
+                        startCloudCapture(MODE_PTT)
+                        if (SayHandCore.isLoaded) SayHandCore.nativeSendTalk(true)
+                    } else {
+                        startCloudCapture(MODE_OPEN_MIC)
+                    }
+                }
+            },
+            onPttFinished = {
+                if (!usingCloudFallback && currentMode == MODE_PTT) {
+                    isRunning = false
+                    currentMode = MODE_IDLE
+                    SayHandCore.syncRuntimeState(this)
+                    notifyStateChanged()
+                    removeForegroundAndStop()
+                }
+            },
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START_PTT -> {
-                if (startCapture(MODE_PTT)) {
-                    SayHandCore.nativeSendTalk(true)
-                }
-            }
+            ACTION_START_PTT -> startMode(MODE_PTT)
             ACTION_STOP_PTT -> {
-                SayHandCore.nativeSendTalk(false)
-                stopCapture()
-                removeForegroundAndStop()
-            }
-            ACTION_START_OPEN_MIC -> {
-                startCapture(MODE_OPEN_MIC)
-            }
-            ACTION_STOP -> {
-                if (currentMode == MODE_PTT) {
-                    SayHandCore.nativeSendTalk(false)
+                if (usingCloudFallback) {
+                    if (SayHandCore.isLoaded) SayHandCore.nativeSendTalk(false)
+                    stopCloudCapture()
+                    removeForegroundAndStop()
+                } else {
+                    speechEngine?.stopPtt()
                 }
-                stopCapture()
+            }
+            ACTION_START_OPEN_MIC -> startMode(MODE_OPEN_MIC)
+            ACTION_STOP -> {
+                if (usingCloudFallback) {
+                    if (currentMode == MODE_PTT && SayHandCore.isLoaded) SayHandCore.nativeSendTalk(false)
+                    stopCloudCapture()
+                } else {
+                    speechEngine?.stop()
+                    isRunning = false
+                    currentMode = MODE_IDLE
+                    SayHandCore.syncRuntimeState(this)
+                    notifyStateChanged()
+                }
                 removeForegroundAndStop()
             }
             else -> return START_NOT_STICKY
@@ -59,21 +97,47 @@ class VoiceForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startCapture(mode: String): Boolean {
+    private fun startMode(mode: String) {
         if (!SayHandCore.hasRecordAudioPermission(this)) {
             setError("缺少麦克风权限 (RECORD_AUDIO)")
             notifyStateChanged()
             removeForegroundAndStop()
-            return false
+            return
         }
         SayHandCore.ensureInitialized(this)
         ensureForeground(mode)
+        lastError = ""
+        currentMode = mode
+        isRunning = true
 
+        val canUseSystemAsr = !forceCloud && AndroidSpeechEngine.isAvailable(this)
+        if (canUseSystemAsr) {
+            usingCloudFallback = false
+            activeEngineLabel = "极速流式识别"
+            stopCloudCaptureOnly()
+            SayHandCore.syncRuntimeState(this)
+            notifyStateChanged()
+            if (mode == MODE_PTT) {
+                speechEngine?.startPtt()
+            } else {
+                speechEngine?.startOpenMic()
+            }
+        } else {
+            usingCloudFallback = true
+            activeEngineLabel = "云端转写"
+            LiveSpeechStore.setEngineMode(LiveSpeechStore.ENGINE_CLOUD_ASR)
+            if (startCloudCapture(mode) && mode == MODE_PTT && SayHandCore.isLoaded) {
+                SayHandCore.nativeSendTalk(true)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCloudCapture(mode: String): Boolean {
         if (loopActive.get() && currentMode == mode) {
             return true
         }
-        stopCapture()
+        stopCloudCaptureOnly()
 
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -121,7 +185,9 @@ class VoiceForegroundService : Service() {
                 while (loopActive.get()) {
                     val n = rec.read(pcm, 0, pcm.size)
                     if (n > 0 && SayHandCore.isLoaded) {
-                        lastLevel = SayHandCore.nativePushPcm16(pcm, n, SAMPLE_RATE)
+                        val rms = SayHandCore.nativePushPcm16(pcm, n, SAMPLE_RATE)
+                        lastLevel = rms
+                        LiveSpeechStore.onLevel(rms)
                     } else if (n < 0) {
                         Log.w(TAG, "AudioRecord read error: $n")
                         break
@@ -131,31 +197,27 @@ class VoiceForegroundService : Service() {
                 setError("录音线程异常：${t.message}")
             } finally {
                 lastLevel = 0f
-                try {
-                    rec.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    rec.release()
-                } catch (_: Throwable) {
-                }
+                LiveSpeechStore.onLevel(0f)
+                try { rec.stop() } catch (_: Throwable) {}
+                try { rec.release() } catch (_: Throwable) {}
             }
         }, "sayhand-mic").apply { start() }
         return true
     }
 
-    private fun stopCapture() {
+    private fun stopCloudCaptureOnly() {
         loopActive.set(false)
         val t = captureThread
         captureThread = null
         if (t != null && t !== Thread.currentThread()) {
-            try {
-                t.join(400L)
-            } catch (_: Throwable) {
-            }
+            try { t.join(400L) } catch (_: Throwable) {}
         }
         audioRecord = null
         lastLevel = 0f
+    }
+
+    private fun stopCloudCapture() {
+        stopCloudCaptureOnly()
         isRunning = false
         currentMode = MODE_IDLE
         SayHandCore.syncRuntimeState(this)
@@ -185,7 +247,7 @@ class VoiceForegroundService : Service() {
             Notification.Builder(this)
         }
             .setContentTitle("SayHand")
-            .setContentText(if (mode == MODE_PTT) "按住说话录音中…" else "常开语音聆听中")
+            .setContentText(if (mode == MODE_PTT) "正在实时聆听…" else "常开语音聆听中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -207,7 +269,9 @@ class VoiceForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopCapture()
+        speechEngine?.destroy()
+        speechEngine = null
+        stopCloudCapture()
         super.onDestroy()
     }
 
@@ -228,6 +292,13 @@ class VoiceForegroundService : Service() {
         const val MODE_OPEN_MIC = "open_mic"
 
         private val pttSeq = AtomicLong(0L)
+
+        @Volatile
+        var forceCloud: Boolean = false
+
+        @Volatile
+        var activeEngineLabel: String = "极速流式识别"
+            private set
 
         @Volatile
         var isRunning: Boolean = false

@@ -147,8 +147,140 @@ pub fn render_html() -> String {
         .replace("{{light}}", &uri(include_bytes!("../../assets/light.png")));
     let shim = r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <style>
-  html, body { overflow-y: auto !important; -webkit-overflow-scrolling: touch; }
-  main { max-width: 440px; min-height: 100%; height: auto; margin: 0 auto; padding-left: 22px; padding-right: 22px; }
+  :root {
+    --bg: transparent;
+    --ink: #0f172a;
+    --sub: #5b6b82;
+    --line: #e6eef8;
+    --soft: #edf3fa;
+    --over: #e2ecf8;
+    --down: #d6e4f5;
+    --btn: #1a73e8;
+    --bad: #dc2626;
+  }
+  html {
+    background: linear-gradient(155deg, #dceeff 0%, #f4f8ff 52%, #fff2ec 100%) fixed !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+  body {
+    background: transparent !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+    font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", "MiSans", sans-serif !important;
+  }
+  main {
+    width: 100% !important;
+    max-width: 440px !important;
+    min-height: 100%;
+    height: auto;
+    margin: 0 auto;
+    padding: 8px 14px 34px !important;
+    overflow-x: hidden !important;
+  }
+  h1 {
+    font-size: 24px !important;
+    font-weight: 600 !important;
+    letter-spacing: -0.02em;
+    color: #0f172a !important;
+  }
+  .rows {
+    background: rgba(255, 255, 255, 0.92) !important;
+    border: 1px solid #e6eef8 !important;
+    border-radius: 20px !important;
+    padding: 4px 14px !important;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05) !important;
+    margin-top: 10px;
+    max-width: 100% !important;
+  }
+  .rows.many {
+    margin: 10px 0 0 !important;
+    padding: 4px 14px !important;
+    background: rgba(255, 255, 255, 0.92) !important;
+  }
+  .row {
+    gap: 8px !important;
+    font-size: 14.5px !important;
+    min-height: 52px !important;
+  }
+  .row:last-child { border-bottom: 0 !important; }
+  button.row::before, .who > button:first-child::before {
+    inset: 3px -8px !important;
+    border-radius: 14px !important;
+  }
+  .cards {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important;
+    gap: 10px !important;
+    width: 100% !important;
+  }
+  .card {
+    background: rgba(255, 255, 255, 0.92) !important;
+    border: 1px solid #e6eef8 !important;
+    border-radius: 20px !important;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05) !important;
+    padding: 12px 13px !important;
+    height: 112px !important;
+  }
+  .card:hover { background: #ffffff !important; }
+  .seg {
+    --c: 76px !important;
+    height: 38px !important;
+    background: #edf3fa !important;
+    border-radius: 999px !important;
+    padding: 3px !important;
+    flex-shrink: 0 !important;
+  }
+  .seg.wide { width: 100% !important; }
+  .thumb {
+    height: 32px !important;
+    background: linear-gradient(135deg, #1a73e8, #2563eb) !important;
+    border-radius: 999px !important;
+    box-shadow: 0 3px 10px rgba(26, 115, 232, 0.28) !important;
+  }
+  .seg:active .thumb { height: 30px !important; }
+  .seg button {
+    border-radius: 999px !important;
+    font-size: 13px !important;
+    white-space: nowrap !important;
+  }
+  .foot, .low {
+    gap: 10px !important;
+    flex-wrap: wrap !important;
+    margin: 18px 0 0 !important;
+    padding-bottom: 12px !important;
+  }
+  .foot .txt, .low .txt { font-size: 13px !important; }
+  .go {
+    background: linear-gradient(135deg, #1a73e8, #2563eb) !important;
+    border-radius: 999px !important;
+    box-shadow: 0 8px 20px rgba(26, 115, 232, 0.24) !important;
+    font-weight: 600 !important;
+  }
+  .go:hover { background: #1557b0 !important; }
+  .go:active { background: #134a96 !important; }
+  .go:disabled {
+    background: #e8eef6 !important;
+    color: #8b9bb0 !important;
+    box-shadow: none !important;
+  }
+  .go.plain {
+    background: rgba(255, 255, 255, 0.92) !important;
+    color: #0f172a !important;
+    border: 1px solid #e6eef8 !important;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04) !important;
+  }
+  .field {
+    background: rgba(255, 255, 255, 0.94) !important;
+    border: 1px solid #d7e3f4 !important;
+    border-radius: 16px !important;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.03) !important;
+  }
+  .field:focus-within {
+    box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.35) !important;
+    border-color: #1a73e8 !important;
+  }
 </style>
 <script>
 (function() {
