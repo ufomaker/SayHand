@@ -207,6 +207,8 @@ pub struct Notes {
     pub recolored: Option<[Option<Recolored>; 2]>,
     /// Three-tier visual progress classification (dispatched_only / control_only / substantive).
     pub progress: ProgressTier,
+    /// True when a zero-AX blinking/appearing text caret was visually confirmed after a click.
+    pub caret_detected: bool,
 }
 
 pub struct Outcome {
@@ -314,6 +316,8 @@ pub struct Executor {
     pub closer: Option<Closer>,
     /// What this look is for, in the step being done.
     pub look: Option<String>,
+    /// One-shot text input license issued when a visual caret is confirmed near the last click.
+    pub caret_license: Option<crate::caret::TextInputLicense>,
 }
 
 /// A place that is no further off is as good as the same one, and the pointer makes no way of its own to it.
@@ -969,6 +973,15 @@ impl Executor {
             self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE
         };
         self.notes.progress = classify_frame_change(&b, &now, anchor, global_changed, small);
+        if a.presses()
+            && let Some(click_px) = anchor
+            && matches!(self.notes.progress, ProgressTier::DispatchedOnly | ProgressTier::ControlOnly)
+            && matches!(crate::caret::detect_visual_caret(&b, &now, click_px, 1.0), crate::caret::CaretCheck::Detected { .. })
+        {
+            self.notes.caret_detected = true;
+            self.notes.progress = ProgressTier::ControlOnly;
+            self.caret_license = Some(crate::caret::TextInputLicense::issue(&now, click_px, Instant::now()));
+        }
         if global_changed {
             return Ok(true);
         }
@@ -1046,7 +1059,16 @@ impl Executor {
         self.last_press = Instant::now();
         match a {
             Action::Hotkey { keys } => self.hotkey(keys)?,
-            Action::Type { text } => self.type_text(gen_, text)?,
+            Action::Type { text } => {
+                if !self.practice
+                    && let Some(mut lic) = self.caret_license.take()
+                    && let Some(cur) = self.store.latest()
+                    && let Err("recipient_header_changed") = lic.consume(&cur, Instant::now())
+                {
+                    return Err(Kind::Stale(TARGET_CHANGED));
+                }
+                self.type_text(gen_, text)?
+            }
             Action::Hold { keys } => {
                 if let (Some(b), Some(at), None) = (basis.filter(|_| a.grabs()), self.tip.last(), self.grip.button) {
                     self.confirm(gen_, at, b, before)?;
@@ -1334,6 +1356,7 @@ mod tests {
             short,
             closer,
             look: None,
+            caret_license: None,
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));

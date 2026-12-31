@@ -31,8 +31,10 @@
 **阶段 2 产出记录**：`android-port` `v1.0.37 (vc44)`，Release APK `dist/SayHand-1.0.37-android-arm64-release.apk`（25M，SHA-256 `779734ef4da322c4291fe26507a3aae2fa49c25aa638533de8fc623ab2a313cc`）。
 
 ### Phase 3 — 实时时序 & 零 AX 自绘增强
-- [ ] **3A. 本地零 RTT 声学起音时间轴**：对接 `FrameStore::Replay`（`film`），仅在动态变化画面上附带开口前后 `[-2, -1, ★0, +1, +2]` 最多 5 帧去重关键帧，静态画面 0 开销。
-- [ ] **3B. 零 AX 自绘输入框视觉光标门控**：针对拿不到无障碍控件的自绘聊天框，局部检测光标出现/闪烁后再放行输入，并严格拆分草稿输入与点击发送。
+- [x] **3A. 本地零 RTT 声学起音时间轴**（`src/voice_onset.rs`、`src/audio.rs`、`src/replay.rs`、`src/frame.rs`、`src/crops.rs`、`src/agent.rs`）：双帧 RMS 声学起音检测器（300ms 静音重置、噪声底 EMA 自适应）接入 `mic_loop` 与 `android_push_pcm`，对接 `FrameStore::Replay`（`looks_around_onset` / `onset_times` / `Whole::onset_film`），仅在动态变化画面上附带开口前后 `[-2, -1, ★0, +1, +2]` 最多 5 帧去重关键帧，静态画面 0 帧 0 开销，任务结束/中断时立即清空。
+- [x] **3B. 零 AX 自绘输入框视觉光标门控**（`src/caret.rs`、`src/executor.rs`）：在无障碍树拿不到焦点的自绘输入框上，点击后局部 ROI 检测竖直细长光标（过滤大面积弹窗闪变、方形图标与边缘滚动条），同步生成 `16×4` 顶部标题栏指纹 `HeaderFingerprint` 与一次性 `TextInputLicense`，并在 `Action::Type` 前拦截会话切换（`recipient_header_changed`），提供 `split_draft_and_send` 拆分草稿与发送动作。
+
+**阶段 3 产出记录**：`android-port` `v1.0.38 (vc45)`，`src/voice_onset.rs` 4/4 单测通过，Release APK `dist/SayHand-1.0.38-android-arm64-release.apk`（25M，SHA-256 `3f35a5dd5e1f88606fed9b10492794b92dec49121e5482e871fe588dc20f22f9`）。
 
 ### Phase 4 — 双端同步 & 量化基准验收
 - [ ] **4A. 共享核心同步合入 `mac-port`**：将 `src/progress.rs`、`src/executor.rs`、`src/agent.rs` 及 Phase 2 改动同步回 `mac-port`，跑全量 `cargo test`。

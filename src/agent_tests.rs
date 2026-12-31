@@ -2317,6 +2317,7 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
         short: false,
         closer,
         look: None,
+        caret_license: None,
     };
     let tx = r.a.tx.clone();
     std::thread::spawn(move || executor.run(jobs, move |o| drop(tx.send(Ev::Executed(o)))));

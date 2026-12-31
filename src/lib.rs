@@ -45,6 +45,8 @@ mod batch_guard;
 #[path = "android/capture.rs"]
 mod capture;
 #[cfg(target_os = "android")]
+mod caret;
+#[cfg(target_os = "android")]
 mod chatgpt;
 #[cfg(target_os = "android")]
 mod chord;
@@ -137,6 +139,8 @@ mod ui;
 mod vision;
 #[cfg(target_os = "android")]
 mod voice;
+#[cfg(target_os = "android")]
+mod voice_onset;
 #[cfg(target_os = "android")]
 #[path = "android/wincrypt.rs"]
 mod wincrypt;

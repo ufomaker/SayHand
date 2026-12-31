@@ -215,6 +215,37 @@ impl Whole {
         Some(Strip { px, from: (tw, th), size, text, looks: n })
     }
 
+    /// Automatic keyframe strip anchored to local acoustic voice onset.
+    /// Returns `None` on static screens (zero extra frames / zero token overhead).
+    pub fn onset_film(&self, store: &FrameStore, onset: Instant) -> Option<Strip> {
+        let since = onset.checked_sub(Duration::from_millis(1200)).unwrap_or(onset);
+        let full = [0, 0, self.screen.0, self.screen.1];
+        let (found, _) = store.passing(full, since, true)?;
+        let &a = found.first()?;
+        let (w, h) = ((a[2] - a[0]) as f64, (a[3] - a[1]) as f64);
+        let area = self.around(
+            ((a[0] + a[2]) as f64 / 2.0, (a[1] + a[3]) as f64 / 2.0),
+            (w.max(LEAST.0 * self.scale), h.max(LEAST.1 * self.scale)),
+        );
+        let looks = store.looks_around_onset(|_| area, onset)?;
+        if looks.len() <= 1 {
+            return None;
+        }
+        let now = Instant::now();
+        let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
+        let (px, (tw, th), size, across) = replay::strip(&looks, (aw, ah), |w, h| kept(w, h, 1.0));
+        let k = self.k();
+        let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
+        let place = format!("({}, {}) to ({}, {})", on(area[0], k.0), on(area[1], k.1), on(area[2], k.0), on(area[3], k.1));
+        let text = format!(
+            "Dynamic change around voice onset, {place}: {} deduplicated keyframes, {}: {}. Only for temporal context; x and y always count on the whole screen:",
+            looks.len(),
+            if across { "from left to right" } else { "from top to bottom" },
+            replay::onset_times(&looks, onset, now)
+        );
+        Some(Strip { px, from: (tw, th), size, text, looks: looks.len() })
+    }
+
     /// Where the last press was. Whether it did anything is not for us to say.
     pub fn pressed(&self, at: (i32, i32)) -> View {
         let (k, size) = (self.k(), (AROUND.0 * self.scale, AROUND.1 * self.scale));

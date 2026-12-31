@@ -23,6 +23,7 @@ mod bench;
 #[cfg_attr(target_os = "macos", path = "macos/capture.rs")]
 #[cfg_attr(target_os = "android", path = "android/capture.rs")]
 mod capture;
+mod caret;
 mod chatgpt;
 mod chord;
 mod config;
@@ -77,6 +78,7 @@ mod type_box;
 mod ui;
 mod vision;
 mod voice;
+mod voice_onset;
 #[cfg_attr(target_os = "macos", path = "macos/wincrypt.rs")]
 #[cfg_attr(target_os = "android", path = "android/wincrypt.rs")]
 mod wincrypt;
@@ -683,6 +685,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         short: cfg.looks_early(),
         closer: cfg.provider.precise.then(|| vision.closer(view.clone(), ledger.clone(), log.clone())),
         look: None,
+        caret_license: None,
     };
     let (jobs, jobs_rx) = std::sync::mpsc::channel();
     let htx = tx.clone();

@@ -329,6 +329,7 @@ pub async fn run_engine(mut cfg: Config, prompts: Prompts, face: Option<Arc<App>
         short: cfg.looks_early(),
         closer: cfg.provider.precise.then(|| vision.closer(view.clone(), ledger.clone(), log.clone())),
         look: None,
+        caret_license: None,
     };
     let executor = std::thread::Builder::new()
         .name("sayhand-exec".into())

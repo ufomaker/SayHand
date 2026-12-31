@@ -2369,13 +2369,23 @@ impl Agent {
 
     /// How the place has looked that the newest answer wanted to watch: since its picture if it did something, for what came of that is what
     /// counts then, and otherwise as far back as is remembered.
+    /// Falls back to automatic zero-RTT voice-onset keyframes when a dynamic change happened around speech onset (0 overhead on static screens).
     fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<crops::Strip> {
-        let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
-        let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
-        let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
         let whole = Whole { screen: (frame.w, frame.h), sent, scale: self.view.scale(frame.display) as f64, limit: self.vision.limit() };
-        let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
-        whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did)
+        if let Some(f) = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight)) {
+            let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
+            let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
+            let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
+            return whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did);
+        }
+        if self.vision.case.film
+            && self.task.steps.is_empty()
+            && self.task.last_heard.elapsed() < Duration::from_secs(6)
+            && let Some(onset) = crate::voice_onset::peek_recent(Duration::from_secs(6))
+        {
+            return whole.onset_film(&self.store, onset);
+        }
+        None
     }
 
     /// What the user's own files say about the occasion of this question.
@@ -3887,6 +3897,7 @@ impl Agent {
                 "waited_ms": o.notes.waited.map(|w| w.0.as_millis() as u64), "wait_over": o.notes.waited.map(|w| w.1.name()),
                 "changed_target": o.notes.recolored.map(|r| r.map(told_in_numbers)), "only_color": o.notes.recolored.map(|r| r[0].is_some_and(|r| r.only_color())),
                 "progress": o.notes.progress.as_str(),
+                "caret_detected": o.notes.caret_detected,
                 "pressed": o.notes.pressed.map(|p| [p.0, p.1]), "why": match &o.kind { Kind::Stale((_, why)) => Some(*why), _ => None }}),
         );
         if let Some(v) = self.laps.done(o.step, o.started, o.acted) {
@@ -4040,6 +4051,7 @@ impl Agent {
 
     fn drop_work(&mut self) {
         self.interrupt();
+        crate::voice_onset::clear();
         self.acting = None;
         self.take_question();
         self.paused = None;

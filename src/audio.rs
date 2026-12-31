@@ -291,6 +291,7 @@ fn mic_loop<S>(
                         Ok(Raw::Data(d)) => {
                             (last, pause) = (Instant::now(), Duration::from_millis(100));
                             chunker.feed(d.into_iter(), |v| {
+                                crate::voice_onset::feed_pcm(&v);
                                 on(AudioEv::Level(peak(&v)));
                                 let _ = tx.send(v);
                             });
@@ -386,6 +387,7 @@ pub fn android_push_pcm(samples: &[i16]) {
         while i < samples.len() {
             let end = (i + CHUNK).min(samples.len());
             let chunk = samples[i..end].to_vec();
+            crate::voice_onset::feed_pcm(&chunk);
             let lvl = peak(&chunk);
             if let Some(cb) = ANDROID_PCM_LEVEL.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|g| g.clone()) {
                 cb(AudioEv::Level(lvl));

@@ -168,6 +168,17 @@ impl Replay {
         out.into_iter().map(|l| l.1).collect()
     }
 
+    /// Keyframes around a local acoustic voice onset (`[-2, -1, ★0, +1, +2]`), up to `LOOKS` deduplicated frames.
+    /// Returns an empty `Vec` on static screens so zero extra image tokens are ever added.
+    pub fn looks_around_onset(&self, frame: &Frame, area: [u32; 4], onset: Instant, now: Instant) -> Vec<Look> {
+        let since = onset.checked_sub(Duration::from_millis(1200)).unwrap_or(onset);
+        let looks = self.looks(frame, area, since, now);
+        if looks.len() <= 1 {
+            return vec![];
+        }
+        looks
+    }
+
     /// Goes back in time. `at(number, pixels, came, went)` is told of everything that was to be seen, the newest first.
     fn walk(&self, frame: &Frame, area: [u32; 4], since: Instant, now: Instant, mut at: impl FnMut(usize, &[u8], Duration, Duration)) {
         let [ax0, ay0, ax1, ay1] = area.map(|v| v as usize);
@@ -280,6 +291,38 @@ pub fn times(looks: &[Look]) -> String {
         format!("{}) {some}{}", i + 1, if n > 3 { format!(" ({n} times in all)") } else { String::new() })
     };
     looks.iter().enumerate().map(each).collect::<Vec<_>>().join("; ")
+}
+
+/// Tag deduplicated keyframes around `onset` as relative slots (`-2, -1, ★0, +1, +2`).
+pub fn onset_times(looks: &[Look], onset: Instant, now: Instant) -> String {
+    if looks.is_empty() {
+        return String::new();
+    }
+    let onset_ago = now.saturating_duration_since(onset);
+    let anchor = looks
+        .iter()
+        .position(|l| l.seen.iter().any(|&(came, went)| onset_ago <= came && onset_ago >= went))
+        .unwrap_or_else(|| looks.len() / 2);
+    let s = |d: Duration| format!("{:.1}", d.as_secs_f64());
+    looks
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let slot = if i == anchor {
+                "★0 (voice onset)".to_string()
+            } else {
+                let d = i as isize - anchor as isize;
+                if d > 0 { format!("+{d}") } else { format!("{d}") }
+            };
+            let span = l
+                .seen
+                .last()
+                .map(|&(came, went)| if went.is_zero() { format!("{}s→now", s(came)) } else { format!("{}s→{}s", s(came), s(went)) })
+                .unwrap_or_default();
+            format!("[{slot}: {span}]")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -448,5 +491,20 @@ mod tests {
         let wide = |v: u8| Look { px: vec![v; 900 * 40 * 4], seen: vec![(ms(1), ms(0))] };
         let (_, size, _, across) = strip(&[wide(1), wide(2)], (900, 40), |w, h| if w > 1000 { (1000, h) } else { (w, h) });
         assert_eq!((size, across), ((900, 88), false));
+    }
+
+    #[test]
+    fn looks_around_onset_returns_empty_on_static_screen_and_tags_dynamic_scene() {
+        let (r, now, t0) = filmed(&[(0, 200), (1000, 30), (1800, 90)]);
+        // Static region produces 0 keyframes (zero token overhead).
+        assert!(r.looks_around_onset(&now, [300, 200, 400, 300], t0 + ms(1200), t0 + ms(2500)).is_empty());
+
+        // Dynamic region returns deduplicated keyframes and tags onset slot ★0.
+        let onset = t0 + ms(1200);
+        let later = t0 + ms(2500);
+        let looks = r.looks_around_onset(&now, AREA, onset, later);
+        assert!(looks.len() >= 2 && looks.len() <= LOOKS, "len={}", looks.len());
+        let desc = onset_times(&looks, onset, later);
+        assert!(desc.contains("★0 (voice onset)"), "{desc}");
     }
 }
