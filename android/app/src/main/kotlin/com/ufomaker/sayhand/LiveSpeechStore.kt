@@ -58,7 +58,22 @@ object LiveSpeechStore {
     fun onListening(active: Boolean) {
         update {
             if (active) {
-                it.copy(isListening = true, isFinalConfirmed = false, rmsLevel = if (it.isListening) it.rmsLevel else 0f)
+                if (it.isFinalConfirmed) {
+                    if (SystemClock.elapsedRealtime() >= it.finalExpiresAtMs) {
+                        it.copy(
+                            partialText = "",
+                            isListening = true,
+                            isFinalConfirmed = false,
+                            finalExpiresAtMs = 0L,
+                        )
+                    } else {
+                        // Preserve `isFinalConfirmed` & `finalExpiresAtMs` so the previous
+                        // finalized utterance still auto-clears instead of staying pinned.
+                        it.copy(isListening = true)
+                    }
+                } else {
+                    it.copy(isListening = true, rmsLevel = if (it.isListening) it.rmsLevel else 0f)
+                }
             } else {
                 it.copy(isListening = false, rmsLevel = 0f)
             }
@@ -95,9 +110,16 @@ object LiveSpeechStore {
             )
         }
         mainHandler.postDelayed({
-            val s = snapshot()
-            if (s.isFinalConfirmed && SystemClock.elapsedRealtime() >= s.finalExpiresAtMs) {
-                clearSpeech()
+            update {
+                if (it.isFinalConfirmed && SystemClock.elapsedRealtime() >= it.finalExpiresAtMs) {
+                    it.copy(
+                        partialText = "",
+                        isFinalConfirmed = false,
+                        finalExpiresAtMs = 0L,
+                    )
+                } else {
+                    it
+                }
             }
         }, FINAL_SHOW_MS + 60L)
     }

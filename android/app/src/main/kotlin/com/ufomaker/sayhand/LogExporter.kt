@@ -88,6 +88,14 @@ object LogExporter {
                 zos.closeEntry()
             }
 
+            // Include rolling metadata-only speech recognizer diagnostics (never raw transcripts).
+            val speechDiagBytes = dumpSpeechEvents()
+            if (speechDiagBytes.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry("speech-diag.txt"))
+                zos.write(speechDiagBytes)
+                zos.closeEntry()
+            }
+
             val buffer = ByteArray(8192)
             for (file in whitelist) {
                 zos.putNextEntry(ZipEntry(file.name))
@@ -268,6 +276,34 @@ object LogExporter {
         appendLine("Privacy: Strictly whitelisted diagnostic logs only. No .env, API keys, or account credentials included.")
     }
 
+    private val speechEvents = ArrayDeque<String>()
+    private val speechTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /**
+     * Record a lightweight speech-engine lifecycle event into a 300-line in-memory ring buffer.
+     * Callers must only pass metadata (event names, error codes, lengths, timings) — never raw
+     * user speech transcripts or credentials.
+     */
+    fun recordSpeechEvent(event: String) {
+        val line = synchronized(speechEvents) {
+            val ts = speechTimeFmt.format(Date())
+            val entry = "$ts $event"
+            if (speechEvents.size >= 300) {
+                speechEvents.removeFirst()
+            }
+            speechEvents.addLast(entry)
+            entry
+        }
+        android.util.Log.d("SpeechDiag", line)
+    }
+
+    private fun dumpSpeechEvents(): ByteArray {
+        val text = synchronized(speechEvents) {
+            if (speechEvents.isEmpty()) "" else speechEvents.joinToString("\n") + "\n"
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
     private fun captureOwnLogcat(): ByteArray {
         return runCatching {
             val pid = android.os.Process.myPid()
@@ -279,6 +315,12 @@ object LogExporter {
             runCatching { proc.destroyForcibly() }
             val scrubbed = raw
                 .lineSequence()
+                .filterNot { line ->
+                    line.contains("MiResource") ||
+                        line.contains("getMiuiFreeformStackInfo") ||
+                        line.contains("InterceptorProxy-Helper") ||
+                        line.contains("ViewRootImpl")
+                }
                 .toList()
                 .takeLast(400)
                 .joinToString("\n") { line ->
