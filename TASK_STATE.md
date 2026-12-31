@@ -1,11 +1,12 @@
 # SayHand Task State
 
-- **Status**: `v1.0.40 (vc47)` built & committed locally on `android-port` (fixes 3 real-device bugs caught from `SayHand-logs-20261231-190830` + video). No `git push` yet.
-- **Latest Android APK**: `dist/SayHand-1.0.40-android-arm64-release.apk` (25M, SHA-256 `7629cec9c78d3ab83f8b5030d0c5cf056839551506c934ce19d4d9ab5880dcc7`).
-- **Root Causes Fixed in v1.0.40**:
-  1. **P0 (`src/input.rs`)**: `real_foreground()` returned `0` on Android while `AndroidInput::foreground()` returned package hash -> **15/15 steps** failed with `过期 / 前台窗口已切换`. Added `#[cfg(target_os = "android")]` returning `crate::android::input::foreground_id()`, and `real_untouched()` returning `Duration::MAX`.
-  2. **P0 (`AndroidSpeechEngine.kt`)**: `stopPtt()` called `stopListening()` with 0ms tail and 550ms timeout -> HyperOS dropped hold-to-talk utterances. Added `PTT_TAIL_GRACE_MS=280`, `PTT_PRE_READY_TAIL_MS=450`, `pendingStopAfterReady`, and `PTT_FINAL_WAIT_MS=2200`.
-  3. **P1 (`AppLauncher.kt` + `AndroidSpeechEngine.kt` + `MainActivity.kt`)**: Wired 0-LLM local fast path `tryHandleLocalFastCommand` for `"返回桌面"` / pure `"打开XXX"` / pure browser search across both voice and manual text input.
+- **Status**: `v1.0.41 (vc48)` built & committed locally on `android-port` (fixes Windows-prompt mismatch, invisible `reply`, and adds `android-logcat.txt` to log export). No `git push` yet.
+- **Latest Android APK**: `dist/SayHand-1.0.41-android-arm64-release.apk` (25M, SHA-256 `acee655dae878cac8df6d697d1b089503b871671f07a2d98596bcf49d534b8c0`).
+- **Fixed in v1.0.41**:
+  1. `src/prompts.rs`: Android-only prompt override + `open_app` tool override instructing the model it is controlling an Android phone, must proactively call `open_app` (e.g. 高德地图/百度地图/美团/浏览器/备忘录) even from SayHand's own UI, and appends the real installed app list. Desktop output untouched.
+  2. `SayHandCore.kt` + `src/android/jni_bridge.rs` + `src/android/input.rs`: sync top 32 installed launchable apps to Rust.
+  3. `src/android/annotate_window.rs` + `src/android/ball.rs`: fixed `onAnnotate` JSON schema mismatch (`clear`/`shape`/`label`/`line`/`box`/`circle`) and wired `ball::set_reply_text` so model `reply` text displays on Android.
+  4. `LogExporter.kt`: appended scrubbed current-PID `android-logcat.txt` (last 400 lines) inside exported zip.
 - **Pending User Decision**:
-  - Send `v1.0.40` via Muse?
+  - Send `v1.0.41` via Muse?
   - Push `origin/android-port`?

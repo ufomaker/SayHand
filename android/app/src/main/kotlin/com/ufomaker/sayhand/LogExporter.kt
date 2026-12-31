@@ -80,6 +80,14 @@ object LogExporter {
             zos.write(summary.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
+            // Include scrubbed current-PID logcat tail for Kotlin-side diagnostics.
+            val logcatBytes = captureOwnLogcat()
+            if (logcatBytes.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry("android-logcat.txt"))
+                zos.write(logcatBytes)
+                zos.closeEntry()
+            }
+
             val buffer = ByteArray(8192)
             for (file in whitelist) {
                 zos.putNextEntry(ZipEntry(file.name))
@@ -258,6 +266,29 @@ object LogExporter {
         }
         appendLine()
         appendLine("Privacy: Strictly whitelisted diagnostic logs only. No .env, API keys, or account credentials included.")
+    }
+
+    private fun captureOwnLogcat(): ByteArray {
+        return runCatching {
+            val pid = android.os.Process.myPid()
+            val proc = ProcessBuilder("logcat", "-d", "-v", "time", "--pid=$pid")
+                .redirectErrorStream(true)
+                .start()
+            val raw = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+            runCatching { proc.destroyForcibly() }
+            val scrubbed = raw
+                .lineSequence()
+                .toList()
+                .takeLast(400)
+                .joinToString("\n") { line ->
+                    line
+                        .replace(Regex("sk-[A-Za-z0-9_-]+"), "sk-***")
+                        .replace(Regex("Bearer\\s+[^\\s]+", RegexOption.IGNORE_CASE), "Bearer ***")
+                        .replace(Regex("api[_-]?key=[^\\s&]+", RegexOption.IGNORE_CASE), "api_key=***")
+                }
+            if (scrubbed.isBlank()) ByteArray(0) else (scrubbed + "\n").toByteArray(Charsets.UTF_8)
+        }.getOrDefault(ByteArray(0))
     }
 
     private fun formatBytes(bytes: Long): String {

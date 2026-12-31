@@ -214,7 +214,24 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)])
+        let out = pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)]);
+        #[cfg(target_os = "android")]
+        {
+            let mut android_out = out;
+            android_out += "\n\n# 当前设备：Android 手机（覆写上方 Windows 桌面说明）\n\
+- 你正在操控一台 Android 手机，不是 Windows 电脑：没有任务栏、开始菜单或鼠标右键。\n\
+- 即使当前截图显示的是 SayHand 自己，也必须直接调用 act -> open_app 打开目标 App（如：高德地图、百度地图、美团、微信、浏览器、备忘录、设置）；严禁因为停留在 SayHand 界面就直接 reply 拒绝或空答结束。\n\
+- 涉及附近地点、油价/价格比较、路线、天气、商品或网页检索（例如“找附近便宜的加油站”），主动先调用 open_app(\"高德地图\") 或 open_app(\"百度地图\")（本地团购用“美团”，通用网页用“浏览器”），再点击搜索框、输入关键词、筛选排序，直到屏幕上真的出现结果后才 reply 并 done。\n\
+- 动作映射：click = 手指单击，drag/scroll = 手指滑动翻页，hotkey(\"win\") = 返回桌面(Home)，hotkey(\"escape\") = 返回上一页(Back)，type_text = 输入文字。\n\
+- 看到页面加载中就用 wait，不要只回一段说明文字。";
+            let apps = crate::android::input::installed_apps();
+            if !apps.is_empty() {
+                android_out += &format!("\n- 本机已安装常用应用：{apps}");
+            }
+            return android_out;
+        }
+        #[cfg(not(target_os = "android"))]
+        out
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -234,6 +251,13 @@ impl Prompts {
 
     /// What the model reads about one of its functions, or about a field of one.
     pub fn tool(&self, name: &str) -> &str {
+        #[cfg(target_os = "android")]
+        match name {
+            "open_app" => return "直接启动 Android 手机上已安装的应用（无需回桌面或找开始菜单），例如：高德地图、百度地图、美团、微信、浏览器、备忘录、设置。",
+            "quick_open_app" => return "直接启动 Android 手机上的应用。",
+            "quick_open_app_name" => return "应用中文名或常见简称，例如：高德地图、百度地图、美团、微信、浏览器、备忘录。",
+            _ => {}
+        }
         self.tools.get(name)
     }
 

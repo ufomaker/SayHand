@@ -142,6 +142,20 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetDisplayInf
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetInstalledApps<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    apps: JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let list = jstr(env, &apps)?;
+        crate::android::input::set_installed_apps(list);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeUpdateA1Status<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,

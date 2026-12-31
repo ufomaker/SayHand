@@ -53,6 +53,7 @@ object SayHandCore {
     )
     external fun nativeUpdateKeepAliveStatus(batteryExempt: Boolean)
     external fun nativeSetDisplayInfo(w: Int, h: Int, dpi: Int)
+    external fun nativeSetInstalledApps(apps: String)
     external fun nativeSetCapturing(capturing: Boolean)
     external fun nativePushRgbaFrame(
         w: Int,
@@ -101,6 +102,10 @@ object SayHandCore {
             SayHandActionBridge.setAppContext(appCtx)
             val (w, h, dpi) = getScreenMetrics(appCtx)
             nativeSetDisplayInfo(w, h, dpi)
+            val apps = runCatching { AppLauncher.getTopLaunchableAppNames(appCtx, 32).joinToString("、") }.getOrDefault("")
+            if (apps.isNotEmpty()) {
+                nativeSetInstalledApps(apps)
+            }
             nativeInit(appCtx.filesDir.absolutePath)
             nativeSetHotkeyLabel(HotkeyPrefs.displayLabel(appCtx))
         }

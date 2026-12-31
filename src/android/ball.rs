@@ -128,6 +128,17 @@ fn push_subtitle(kind: &str, text: &str) {
     }
 }
 
+pub fn set_reply_text(text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = snap_slot().lock() {
+        s.reply_text = trimmed.to_string();
+    }
+    push_subtitle("reply", trimmed);
+}
+
 pub fn drain_subtitles_json() -> String {
     let mut out = Vec::new();
     if let Ok(mut q) = sub_slot().lock() {

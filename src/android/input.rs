@@ -18,9 +18,24 @@ unsafe impl Sync for ActionBridge {}
 
 static BRIDGE: OnceLock<ActionBridge> = OnceLock::new();
 static CURSOR: OnceLock<Mutex<(i32, i32)>> = OnceLock::new();
+static INSTALLED_APPS: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn cursor_slot() -> &'static Mutex<(i32, i32)> {
     CURSOR.get_or_init(|| Mutex::new((0, 0)))
+}
+
+fn installed_apps_slot() -> &'static Mutex<String> {
+    INSTALLED_APPS.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn set_installed_apps(list: String) {
+    if let Ok(mut g) = installed_apps_slot().lock() {
+        *g = list;
+    }
+}
+
+pub fn installed_apps() -> String {
+    installed_apps_slot().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 pub fn init_bridge(env: &mut Env) -> anyhow::Result<()> {

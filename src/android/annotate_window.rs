@@ -3,7 +3,7 @@
 use crate::annotate::{Draw, Layer, Measure, Painter, Rf, Unseen};
 use crate::overlay::Bar;
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub struct D2;
 
@@ -46,14 +46,66 @@ impl Measure for Canvas {
 impl Painter for Canvas {
     fn show(&mut self, draws: &[Draw], _area: Option<Rf>) -> Result<()> {
         if draws.is_empty() {
-            crate::android::input::annotate_json(&json!({"cmd": "clear"}).to_string());
+            crate::android::input::annotate_json(&json!({"clear": true}).to_string());
             return Ok(());
         }
-        let items: Vec<Value> = draws
-            .iter()
-            .map(|d| json!({ "draw": format!("{d:?}") }))
-            .collect();
-        crate::android::input::annotate_json(&json!({"cmd": "show", "items": items}).to_string());
+        let mut latest_text: Option<&str> = None;
+        for (idx, d) in draws.iter().enumerate() {
+            match d {
+                Draw::Text { area, text, .. } | Draw::Writing { area, text, .. } => {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        latest_text = Some(t);
+                        crate::android::input::annotate_json(
+                            &json!({
+                                "id": format!("txt_{idx}"),
+                                "shape": "label",
+                                "x0": area[0],
+                                "y0": area[1],
+                                "x1": area[2],
+                                "y1": area[3],
+                                "text": t,
+                                "color": "violet",
+                                "stay": "long",
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                Draw::Stroke { points, .. } if points.len() >= 2 => {
+                    let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.0, p.1]).collect();
+                    crate::android::input::annotate_json(
+                        &json!({
+                            "id": format!("stk_{idx}"),
+                            "shape": "line",
+                            "points": pts,
+                            "color": "violet",
+                            "stay": "long",
+                        })
+                        .to_string(),
+                    );
+                }
+                Draw::Fill { rect, ellipse, .. } => {
+                    crate::android::input::annotate_json(
+                        &json!({
+                            "id": format!("fil_{idx}"),
+                            "shape": if *ellipse { "circle" } else { "box" },
+                            "x0": rect[0],
+                            "y0": rect[1],
+                            "x1": rect[2],
+                            "y1": rect[3],
+                            "color": "violet",
+                            "stay": "long",
+                        })
+                        .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = latest_text {
+            crate::ball::set_reply_text(t);
+        }
         Ok(())
     }
 }
