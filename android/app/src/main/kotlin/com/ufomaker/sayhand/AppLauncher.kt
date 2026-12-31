@@ -490,4 +490,49 @@ object AppLauncher {
             Triple(false, "启动「${target.label}」失败：${t.javaClass.simpleName}", target.pkg)
         }
     }
+
+    private val HOME_COMMANDS = setOf(
+        "返回桌面",
+        "回桌面",
+        "回到桌面",
+        "回主页",
+        "返回主页",
+        "回到主屏幕",
+        "回主屏幕",
+        "主屏幕",
+        "go home",
+    )
+
+    /**
+     * 0-LLM local fast path for unambiguous Android navigation & launch utterances
+     * ("返回桌面", pure "打开备忘录", pure "打开浏览器搜XXX").
+     * Compound tasks return `false` and fall through to the Rust LLM agent.
+     */
+    fun tryHandleLocalFastCommand(context: Context, rawText: String): Boolean {
+        val cleaned = stripLeadAndTrail(rawText).lowercase()
+        if (cleaned.isEmpty()) return false
+
+        if (cleaned in HOME_COMMANDS) {
+            val ok = SayHandActionBridge.pressKey("home")
+            if (ok) {
+                android.util.Log.i("AppLauncher", "0-LLM home command dispatched: '$cleaned'")
+                return true
+            }
+            return false
+        }
+
+        extractDirectBrowserSearch(rawText)?.let { intent ->
+            val (ok, detail) = launchBrowserSearch(context, intent.appQuery, intent.searchQuery)
+            android.util.Log.i("AppLauncher", "0-LLM browser search -> ok=$ok ($detail)")
+            if (ok) return true
+        }
+
+        extractDirectOpenAppTarget(rawText)?.let { appName ->
+            val (ok, detail) = launchByName(context, appName)
+            android.util.Log.i("AppLauncher", "0-LLM openApp($appName) -> ok=$ok ($detail)")
+            if (ok) return true
+        }
+
+        return false
+    }
 }

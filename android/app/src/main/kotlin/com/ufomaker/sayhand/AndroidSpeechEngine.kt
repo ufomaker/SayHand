@@ -39,6 +39,19 @@ class AndroidSpeechEngine(
     private var fatalErrors = 0
     private var consecutiveErrors = 0
     private var lastInstantStopMs = 0L
+    private var pendingStopAfterReady = false
+
+    private val pttStopListeningRunnable = Runnable {
+        if (!active || continuous) return@Runnable
+        pendingStopAfterReady = false
+        mainHandler.removeCallbacks(pttFallbackRunnable)
+        mainHandler.postDelayed(pttFallbackRunnable, PTT_FINAL_WAIT_MS)
+        try {
+            recognizer?.stopListening()
+        } catch (t: Throwable) {
+            Log.w(TAG, "stopListening error: ${t.message}")
+        }
+    }
 
     private val spuriousErrCheckRunnable = Runnable {
         if (!active || sessionReady) return@Runnable
@@ -83,6 +96,8 @@ class AndroidSpeechEngine(
             lastPartial = ""
             fatalErrors = 0
             consecutiveErrors = 0
+            pendingStopAfterReady = false
+            mainHandler.removeCallbacks(pttStopListeningRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             LiveSpeechStore.setEngineMode(LiveSpeechStore.ENGINE_SYSTEM_ASR)
@@ -103,12 +118,16 @@ class AndroidSpeechEngine(
         mainHandler.post {
             if (!active || continuous) return@post
             awaitingFinal = true
+            mainHandler.removeCallbacks(pttStopListeningRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
-            mainHandler.postDelayed(pttFallbackRunnable, PTT_FINAL_WAIT_MS)
-            try {
-                recognizer?.stopListening()
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopListening error: ${t.message}")
+            if (!sessionReady) {
+                // HyperOS may still be binding AsrService when the user releases after a short hold.
+                // Defer stopListening until onReadyForSpeech + pre-ready tail so the utterance isn't dropped.
+                pendingStopAfterReady = true
+                mainHandler.postDelayed(pttFallbackRunnable, PTT_FINAL_WAIT_MS + 800L)
+            } else {
+                // Brief tail grace captures the last syllable before closing the mic.
+                mainHandler.postDelayed(pttStopListeningRunnable, PTT_TAIL_GRACE_MS)
             }
         }
     }
@@ -122,6 +141,8 @@ class AndroidSpeechEngine(
             lastPartial = ""
             fatalErrors = 0
             consecutiveErrors = 0
+            pendingStopAfterReady = false
+            mainHandler.removeCallbacks(pttStopListeningRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             LiveSpeechStore.setEngineMode(LiveSpeechStore.ENGINE_SYSTEM_ASR)
@@ -135,7 +156,9 @@ class AndroidSpeechEngine(
             continuous = false
             awaitingFinal = false
             sessionReady = false
+            pendingStopAfterReady = false
             mainHandler.removeCallbacks(spuriousErrCheckRunnable)
+            mainHandler.removeCallbacks(pttStopListeningRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             LiveSpeechStore.onListening(false)
@@ -261,13 +284,18 @@ class AndroidSpeechEngine(
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            Log.i(TAG, "onReadyForSpeech! (continuous=$continuous)")
+            Log.i(TAG, "onReadyForSpeech! (continuous=$continuous pendingStop=$pendingStopAfterReady)")
             mainHandler.removeCallbacks(spuriousErrCheckRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             sessionReady = true
             consecutiveErrors = 0
             fatalErrors = 0
             LiveSpeechStore.onListening(true)
+            if (pendingStopAfterReady && active && !continuous) {
+                pendingStopAfterReady = false
+                mainHandler.removeCallbacks(pttStopListeningRunnable)
+                mainHandler.postDelayed(pttStopListeningRunnable, PTT_PRE_READY_TAIL_MS)
+            }
         }
 
         override fun onBeginningOfSpeech() {
@@ -305,6 +333,8 @@ class AndroidSpeechEngine(
 
             // If PTT was released and we got no match, still submit partial text immediately.
             if (awaitingFinal && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                pendingStopAfterReady = false
+                mainHandler.removeCallbacks(pttStopListeningRunnable)
                 mainHandler.removeCallbacks(pttFallbackRunnable)
                 if (!submittedForTurn && lastPartial.isNotBlank()) {
                     submittedForTurn = true
@@ -347,6 +377,8 @@ class AndroidSpeechEngine(
         }
 
         override fun onResults(results: Bundle?) {
+            pendingStopAfterReady = false
+            mainHandler.removeCallbacks(pttStopListeningRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             LiveSpeechStore.onListening(false)
             val best = results
@@ -405,9 +437,15 @@ class AndroidSpeechEngine(
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
         LiveSpeechStore.onFinal(cleaned)
-        if (!isInstantStopPhrase(cleaned) && SayHandCore.isLoaded) {
-            Log.i(TAG, "submitFinal len=${cleaned.length}")
-            SayHandCore.nativeSendText(cleaned)
+        if (!isInstantStopPhrase(cleaned)) {
+            if (AppLauncher.tryHandleLocalFastCommand(context, cleaned)) {
+                Log.i(TAG, "0-LLM local fast command handled len=${cleaned.length}")
+                return
+            }
+            if (SayHandCore.isLoaded) {
+                Log.i(TAG, "submitFinal len=${cleaned.length}")
+                SayHandCore.nativeSendText(cleaned)
+            }
         } else if (isInstantStopPhrase(cleaned) && isAgentBusy() && SayHandCore.isLoaded) {
             SayHandCore.nativeSendStop()
             LiveSpeechStore.triggerPaused("voice_stop")
@@ -420,7 +458,9 @@ class AndroidSpeechEngine(
         continuous = false
         awaitingFinal = false
         sessionReady = false
+        pendingStopAfterReady = false
         mainHandler.removeCallbacks(spuriousErrCheckRunnable)
+        mainHandler.removeCallbacks(pttStopListeningRunnable)
         mainHandler.removeCallbacks(pttFallbackRunnable)
         mainHandler.removeCallbacks(restartRunnable)
         try {
@@ -445,7 +485,9 @@ class AndroidSpeechEngine(
 
     companion object {
         private const val TAG = "AndroidSpeechEngine"
-        private const val PTT_FINAL_WAIT_MS = 550L
+        private const val PTT_TAIL_GRACE_MS = 280L
+        private const val PTT_PRE_READY_TAIL_MS = 450L
+        private const val PTT_FINAL_WAIT_MS = 2200L
         private const val SPURIOUS_ERR9_WAIT_MS = 600L
         private const val RESTART_BASE_MS = 180L
         private const val RESTART_MAX_MS = 1500L

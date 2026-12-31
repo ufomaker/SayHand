@@ -206,7 +206,12 @@ pub fn real_untouched() -> Duration {
     crate::macos::input::real_untouched()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn real_untouched() -> Duration {
+    Duration::MAX
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub fn real_untouched() -> Duration {
     Duration::ZERO
 }
@@ -221,7 +226,12 @@ pub fn real_foreground() -> u64 {
     crate::macos::input::real_foreground()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn real_foreground() -> u64 {
+    crate::android::input::foreground_id()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub fn real_foreground() -> u64 {
     0
 }

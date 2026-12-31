@@ -547,10 +547,12 @@ class MainActivity : Activity() {
             .setView(input)
             .setPositiveButton("发送") { _, _ ->
                 val txt = input.text?.toString()?.trim().orEmpty()
-                if (txt.isNotEmpty() && SayHandCore.isLoaded) {
+                if (txt.isNotEmpty()) {
                     SubtitleStore.clear()
                     LiveSpeechStore.onFinal(txt)
-                    SayHandCore.nativeSendText(txt)
+                    if (!AppLauncher.tryHandleLocalFastCommand(this, txt) && SayHandCore.isLoaded) {
+                        SayHandCore.nativeSendText(txt)
+                    }
                 }
             }
             .setNegativeButton("取消", null)
