@@ -1,11 +1,14 @@
 package com.ufomaker.sayhand
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
@@ -32,9 +35,25 @@ class AndroidSpeechEngine(
     private var awaitingFinal = false
     private var submittedForTurn = false
     private var lastPartial = ""
+    private var sessionReady = false
     private var fatalErrors = 0
     private var consecutiveErrors = 0
     private var lastInstantStopMs = 0L
+
+    private val spuriousErrCheckRunnable = Runnable {
+        if (!active || sessionReady) return@Runnable
+        fatalErrors++
+        Log.w(TAG, "deferred code=9 check expired without onReadyForSpeech (fatalErrors=$fatalErrors)")
+        if (fatalErrors >= MAX_FATAL_ERRORS) {
+            triggerFallback("系统语音权限/服务不可用 (code=9)")
+        } else if (continuous && active) {
+            mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.postDelayed(restartRunnable, RESTART_BASE_MS)
+        } else if (!continuous) {
+            active = false
+            onPttFinished()
+        }
+    }
 
     private val pttFallbackRunnable = Runnable {
         if (!submittedForTurn && lastPartial.isNotBlank()) {
@@ -106,6 +125,8 @@ class AndroidSpeechEngine(
             active = false
             continuous = false
             awaitingFinal = false
+            sessionReady = false
+            mainHandler.removeCallbacks(spuriousErrCheckRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             LiveSpeechStore.onListening(false)
@@ -120,6 +141,8 @@ class AndroidSpeechEngine(
         mainHandler.post {
             active = false
             continuous = false
+            sessionReady = false
+            mainHandler.removeCallbacks(spuriousErrCheckRunnable)
             mainHandler.removeCallbacks(pttFallbackRunnable)
             mainHandler.removeCallbacks(restartRunnable)
             LiveSpeechStore.onListening(false)
@@ -131,10 +154,70 @@ class AndroidSpeechEngine(
         }
     }
 
+    private var candidateIndex = 0
+    private var triedOnDevice = false
+    private var resolvedComponents: List<ComponentName> = emptyList()
+
+    private fun resolveRecognitionComponents(): List<ComponentName> {
+        val list = mutableListOf<ComponentName>()
+        try {
+            val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+            val resolved = context.packageManager.queryIntentServices(intent, 0)
+            for (ri in resolved) {
+                val si = ri.serviceInfo ?: continue
+                if (!si.enabled || !si.exported) continue
+                // Skip unrelated third-party chat/assistant apps that register a private service.
+                val cn = ComponentName(si.packageName, si.name)
+                if (si.packageName == "com.xiaomi.mibrain.speech" || si.packageName.contains("googlequicksearchbox")) {
+                    list.add(0, cn)
+                } else if (si.packageName != "com.facebook.aura" && si.packageName != "ai.x.grok.bot") {
+                    list.add(cn)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "queryIntentServices failed: ${t.message}")
+        }
+        return list
+    }
+
     private fun ensureRecognizer(): SpeechRecognizer? {
         if (recognizer != null) return recognizer
+        val appCtx = context.applicationContext
+        if (resolvedComponents.isEmpty()) {
+            resolvedComponents = resolveRecognitionComponents()
+            Log.i(TAG, "resolved RecognitionServices=$resolvedComponents")
+        }
+        // Try explicit system RecognitionService components first (fixes HyperOS where
+        // secure setting `voice_recognition_service` is null -> ERROR_CLIENT 5).
+        while (candidateIndex < resolvedComponents.size) {
+            val cn = resolvedComponents[candidateIndex++]
+            try {
+                Log.i(TAG, "creating SpeechRecognizer with component=$cn")
+                return SpeechRecognizer.createSpeechRecognizer(appCtx, cn).also { sr ->
+                    sr.setRecognitionListener(listener)
+                    recognizer = sr
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "createSpeechRecognizer($cn) failed: ${t.message}")
+            }
+        }
+        if (!triedOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            triedOnDevice = true
+            try {
+                if (SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)) {
+                    Log.i(TAG, "creating on-device SpeechRecognizer")
+                    return SpeechRecognizer.createOnDeviceSpeechRecognizer(appCtx).also { sr ->
+                        sr.setRecognitionListener(listener)
+                        recognizer = sr
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "createOnDeviceSpeechRecognizer failed: ${t.message}")
+            }
+        }
         return try {
-            SpeechRecognizer.createSpeechRecognizer(context.applicationContext).also { sr ->
+            Log.i(TAG, "creating default SpeechRecognizer")
+            SpeechRecognizer.createSpeechRecognizer(appCtx).also { sr ->
                 sr.setRecognitionListener(listener)
                 recognizer = sr
             }
@@ -149,14 +232,14 @@ class AndroidSpeechEngine(
         val sr = ensureRecognizer() ?: return
         submittedForTurn = false
         lastPartial = ""
+        sessionReady = false
+        mainHandler.removeCallbacks(spuriousErrCheckRunnable)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 650L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
         }
         try {
             sr.startListening(intent)
@@ -169,6 +252,10 @@ class AndroidSpeechEngine(
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            Log.i(TAG, "onReadyForSpeech! (continuous=$continuous)")
+            mainHandler.removeCallbacks(spuriousErrCheckRunnable)
+            mainHandler.removeCallbacks(restartRunnable)
+            sessionReady = true
             consecutiveErrors = 0
             fatalErrors = 0
             LiveSpeechStore.onListening(true)
@@ -191,8 +278,21 @@ class AndroidSpeechEngine(
         }
 
         override fun onError(error: Int) {
+            if (!active && !awaitingFinal) return
+            Log.i(TAG, "onError code=$error ready=$sessionReady continuous=$continuous awaitingFinal=$awaitingFinal partial='$lastPartial'")
+
+            // HyperOS Xiaomi AsrService emits a spurious ERROR_INSUFFICIENT_PERMISSIONS (9)
+            // ~13ms before onReadyForSpeech arrives at ~32ms. Defer briefly when RECORD_AUDIO is granted.
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
+                !sessionReady &&
+                SayHandCore.hasRecordAudioPermission(context)
+            ) {
+                mainHandler.removeCallbacks(spuriousErrCheckRunnable)
+                mainHandler.postDelayed(spuriousErrCheckRunnable, SPURIOUS_ERR9_WAIT_MS)
+                return
+            }
+
             LiveSpeechStore.onListening(false)
-            Log.i(TAG, "onError code=$error continuous=$continuous awaitingFinal=$awaitingFinal partial='$lastPartial'")
 
             // If PTT was released and we got no match, still submit partial text immediately.
             if (awaitingFinal && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
@@ -246,6 +346,7 @@ class AndroidSpeechEngine(
                 ?.trim()
                 .orEmpty()
                 .ifBlank { lastPartial }
+            Log.i(TAG, "onResults len=${best.length}")
             if (!submittedForTurn && best.isNotBlank()) {
                 submittedForTurn = true
                 submitFinal(best)
@@ -268,6 +369,7 @@ class AndroidSpeechEngine(
                 ?.trim()
                 .orEmpty()
             if (text.isEmpty()) return
+            Log.i(TAG, "onPartialResults len=${text.length}")
             lastPartial = text
             LiveSpeechStore.onPartial(text)
 
@@ -308,8 +410,16 @@ class AndroidSpeechEngine(
         active = false
         continuous = false
         awaitingFinal = false
+        sessionReady = false
+        mainHandler.removeCallbacks(spuriousErrCheckRunnable)
         mainHandler.removeCallbacks(pttFallbackRunnable)
         mainHandler.removeCallbacks(restartRunnable)
+        try {
+            recognizer?.cancel()
+            recognizer?.destroy()
+        } catch (_: Throwable) {
+        }
+        recognizer = null
         LiveSpeechStore.setEngineMode(LiveSpeechStore.ENGINE_CLOUD_ASR)
         onFallbackToCloud(reason)
     }
@@ -327,6 +437,7 @@ class AndroidSpeechEngine(
     companion object {
         private const val TAG = "AndroidSpeechEngine"
         private const val PTT_FINAL_WAIT_MS = 550L
+        private const val SPURIOUS_ERR9_WAIT_MS = 600L
         private const val RESTART_BASE_MS = 180L
         private const val RESTART_MAX_MS = 1500L
         private const val MAX_FATAL_ERRORS = 2
@@ -337,8 +448,11 @@ class AndroidSpeechEngine(
         )
 
         fun isAvailable(context: Context): Boolean = try {
-            SpeechRecognizer.isRecognitionAvailable(context)
-        } catch (_: Throwable) {
+            val ok = SpeechRecognizer.isRecognitionAvailable(context)
+            Log.i(TAG, "isRecognitionAvailable=$ok")
+            ok
+        } catch (t: Throwable) {
+            Log.w(TAG, "isRecognitionAvailable threw: ${t.message}")
             false
         }
 

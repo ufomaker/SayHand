@@ -115,7 +115,26 @@ pub fn open(app: Arc<App>, page: &'static str) {
 pub fn open_page_from_ui(page: &str) {
     *wanted_slot().lock().unwrap() = page.to_string();
     crate::fast::settings_opened();
+    if let Ok(mut q) = outbox().lock() {
+        q.retain(|s| !s.contains("\"_close\""));
+    }
     OPEN.store(true, Ordering::SeqCst);
+}
+
+pub fn close_from_ui() {
+    if OPEN.swap(false, Ordering::SeqCst) {
+        *ear_slot().lock().unwrap() = None;
+        give_up();
+        if let Some(a) = asking_slot().lock().unwrap().take() {
+            a.abort();
+        }
+        if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
+            app.guided(None);
+        }
+    }
+    if let Ok(mut q) = outbox().lock() {
+        q.retain(|s| !s.contains("\"_close\""));
+    }
 }
 
 pub fn close() {

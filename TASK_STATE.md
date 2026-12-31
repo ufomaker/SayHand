@@ -1,6 +1,21 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.30` / `versionCode=37` — PhoneDive 级交互/流式语音/视觉改版完成，已本地合并，未推送）
+## 当前状态（Android `android-port` `v1.0.31` / `versionCode=38` — 实机根治启动卡死 / 设置闪退 / 小米流式语音，已装机验证，未推送）
+- **在真机 `cd9fbfc4`（小米 `25113PN0EC` / HyperOS）上定位并根治 3 个实机 Bug**：
+  1. **卡在「启动中…」**：`defaults/settings.toml` 残留旧 `[budget]` 3 行（`refresh_s` / `since` / `show_on_ball`），导致 `Config::delivered()` 每次启动 TOML 解析 panic。已清理（与 `upstream/main` 100% 一致），并增加 `SayHandRust` Android logcat panic hook + `8 MB` 栈 + `catch_unwind` + `on_created` 提前写入。
+  2. **设置页打开即闪退回主页**：`SettingsActivity.onDestroy()` 调用 `settings_window::close()` 写入残留 `{"say": "_close"}`，下次打开 50ms 轮询立即触发 `finish()`。已拆分 `close_from_ui()`、在 `open_page_from_ui()` 清理残留 `_close`，并在 `destroy()` 前先移除 `webView`。
+  3. **小米澎湃 OS 流式语音误回退云端**：系统 `voice_recognition_service` 为 `null` 致默认 `createSpeechRecognizer()` 报 `ERROR_CLIENT(5)`；改为显式绑定 `com.xiaomi.mibrain.speech/com.xiaomi.mibrain.speech.asr.AsrService` 后，又发现其绑定初期会在 `onReadyForSpeech` 前 `17ms` 先吐一次假 `code=9`。已增加 `sessionReady` + `600ms` 延迟判定与 `triggerFallback` 彻底取消/销毁，并去除主页重复的「未连接账号」字幕条。
+- **构建与真机实测（`v1.0.31`, `versionCode=38`）**：
+  - Release APK：`dist/SayHand-1.0.31-android-arm64-release.apk`（**25M**，SHA-256 `751f1bd584eb46a8855435854dc22b71886a5f54b7da56142c9747a97e7a6d58`），已覆盖安装至 `cd9fbfc4`；
+  - `sayhand-app` 线程常驻、零 panic、零 `AndroidRuntime:E`；
+  - 主页显示 `未连接模型` + `极速流式识别` + 右侧 `Listening ●` 深色胶囊，无重复错误条；
+  - 设置页保持前台渲染 PhoneDive 皮肤 WebView 正常；
+  - 常开语音 `AsrService` 实测：`08:52:03.093` 假 `code=9` → `08:52:03.110` `onReadyForSpeech!`，稳定停留在 **`极速流式识别`**，零回退。
+- **未推送远端**：`android-port` 含 `v1.0.30` 与本次 `v1.0.31` 修复，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.30` / `versionCode=37` — PhoneDive 级交互/流式语音/视觉改版完成，已本地合并，未推送）
 - **已完成 `feat-phonedive-ux`（基于 `android-port` `c54fdae`）**：
   - **极速本地流式识别 + 顶部实时文字**：新增 `AndroidSpeechEngine.kt` + `LiveSpeechStore.kt`，并在 `AndroidManifest.xml` `<queries>` 补齐 `android.speech.RecognitionService`；使用 Android 原生 `SpeechRecognizer` 实时流式上屏 `partialResults`（支持 0-LLM 本地秒停关键词与 `550ms` 松手兜底提交，不可用/连续致命错误自动无缝回退云端 `AudioRecord -> nativePushPcm16`）。
   - **顶部挖孔区 `Paused` + 实时语音胶囊**：新增 `TopStatusOverlay.kt`（100% 触摸穿透，接管/手动停弹 `1.8s` `Paused`，说话中红点实时文字，定稿后绿 `✓` 保持 `1.6s` 自动淡出）。

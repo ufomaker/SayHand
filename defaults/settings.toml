@@ -138,9 +138,6 @@ microphone = ""                    # part of the device name; "": Windows defaul
 [budget]
 daily_usd = 0.0                    # stop at this estimated cost per day; 0: no limit
 total_usd = 0.0                    # stop at this estimated total cost; 0: no limit
-refresh_s = 300                    # auto-refresh quota every N seconds (30-3600); 0: manual only
-since = ""                         # optional YYYY-MM-DD start date for budget & OpenAI Costs API; "": whole ledger / current month
-show_on_ball = true                # show compact remaining quota / budget estimate on the floating ball
 
 [log]
 dir = "logs"                       # run logs and costs.jsonl, relative to this file

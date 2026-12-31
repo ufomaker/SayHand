@@ -7,7 +7,36 @@ use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
 use jni::sys::{jboolean, jint};
 use jni::EnvUnowned;
 
-fn init_logger() {}
+use std::ffi::CString;
+use std::sync::Once;
+
+unsafe extern "C" {
+    fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+}
+
+pub fn log_info(msg: &str) {
+    let tag = CString::new("SayHandRust").unwrap();
+    let txt = CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| CString::new("(bad log)").unwrap());
+    unsafe { __android_log_write(4, tag.as_ptr(), txt.as_ptr()) };
+}
+
+pub fn log_error(msg: &str) {
+    let tag = CString::new("SayHandRust").unwrap();
+    let txt = CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| CString::new("(bad log)").unwrap());
+    unsafe { __android_log_write(6, tag.as_ptr(), txt.as_ptr()) };
+}
+
+fn init_logger() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("PANIC: {info}");
+            log_error(&msg);
+            runtime::set_last_error(msg);
+        }));
+        log_info("init_logger installed panic hook");
+    });
+}
 
 fn jstr(env: &mut jni::Env, s: &JString) -> Result<String, jni::errors::Error> {
     if s.is_null() {
@@ -361,8 +390,8 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeModelSummary<
     _class: JClass<'caller>,
 ) -> JString<'caller> {
     let outcome = unowned_env.with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-        let summary = runtime::app()
-            .map(|a| {
+        let summary = match runtime::app() {
+            Some(a) => {
                 let st = a.accounts().state(&[]);
                 let work = st["work"].as_str().unwrap_or("");
                 let hear = st["hear"].as_str().unwrap_or("");
@@ -371,8 +400,15 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeModelSummary<
                 } else {
                     format!("{work} · {hear}")
                 }
-            })
-            .unwrap_or_else(|| "启动中…".to_string());
+            }
+            None => {
+                if !runtime::last_error().is_empty() {
+                    "启动失败".to_string()
+                } else {
+                    "启动中…".to_string()
+                }
+            }
+        };
         JString::from_str(env, summary)
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -411,7 +447,7 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSettingsClose
     _class: JClass<'caller>,
 ) {
     let outcome = unowned_env.with_env(|_env| -> Result<(), jni::errors::Error> {
-        settings_window::close();
+        settings_window::close_from_ui();
         Ok(())
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()

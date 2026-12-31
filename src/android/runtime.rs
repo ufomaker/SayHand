@@ -24,6 +24,22 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static APP: OnceLock<Mutex<Option<Arc<App>>>> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WORK_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Ev>>>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<String> {
+    LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn set_last_error(msg: String) {
+    if let Ok(mut g) = last_error_slot().lock() {
+        *g = msg.clone();
+    }
+    crate::android::jni_bridge::log_error(&msg);
+}
+
+pub fn last_error() -> String {
+    last_error_slot().lock().map(|g| g.clone()).unwrap_or_default()
+}
 
 fn rt() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -52,19 +68,35 @@ pub fn start(files_dir: &str) {
         return;
     }
     let home_dir = PathBuf::from(files_dir);
+    crate::android::jni_bridge::log_info(&format!("runtime::start files_dir={files_dir}"));
     crate::android::self_check::set_files_dir(files_dir.to_string());
     let handle = rt().handle().clone();
-    std::thread::Builder::new()
+    let res = std::thread::Builder::new()
         .name("sayhand-app".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let a = app::start_android(home_dir, handle, |created| {
-                *app_slot().lock().unwrap() = Some(created);
-            });
-            if let Some(a) = a {
-                *app_slot().lock().unwrap() = Some(a);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let a = app::start_android(home_dir, handle, |created| {
+                    *app_slot().lock().unwrap() = Some(created);
+                    crate::android::jni_bridge::log_info("runtime::app slot populated");
+                });
+                if let Some(a) = a {
+                    *app_slot().lock().unwrap() = Some(a);
+                }
+                crate::android::jni_bridge::log_info("runtime::start_android exited");
+            }));
+            if let Err(payload) = outcome {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic payload".into());
+                set_last_error(format!("sayhand-app panicked: {detail}"));
             }
-        })
-        .ok();
+        });
+    if let Err(e) = res {
+        set_last_error(format!("failed to spawn sayhand-app thread: {e}"));
+    }
 }
 
 pub fn reload() {

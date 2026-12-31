@@ -538,8 +538,12 @@ pub fn start(guide: bool) -> Result<()> {
 
 #[cfg(target_os = "android")]
 pub fn start_android(folder: std::path::PathBuf, handle: tokio::runtime::Handle, on_created: impl FnOnce(Arc<App>)) -> Option<Arc<App>> {
+    crate::android::jni_bridge::log_info(&format!("start_android begin folder={}", folder.display()));
     let home = Home(folder.clone());
-    let _ = home.prepare();
+    match home.prepare() {
+        Ok(notes) => crate::android::jni_bridge::log_info(&format!("start_android prepare ok ({} items)", notes.len())),
+        Err(e) => crate::android::jni_bridge::log_error(&format!("start_android prepare err: {e:#}")),
+    }
     let (orders, orders_rx) = unbounded_channel();
     let buttons = StopButton::default();
     let ball = Ball;
@@ -559,18 +563,25 @@ pub fn start_android(folder: std::path::PathBuf, handle: tokio::runtime::Handle,
         tray: AtomicIsize::new(0),
         runtime: handle.clone(),
     });
+    crate::android::jni_bridge::log_info("start_android app_created");
+    on_created(app.clone());
+    crate::android::jni_bridge::log_info("start_android on_created done");
     app.accounts().apply_proxy();
+    crate::android::jni_bridge::log_info("start_android apply_proxy done");
     app.speak();
+    crate::android::jni_bridge::log_info("start_android speak done");
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
+    crate::android::jni_bridge::log_info("start_android read_settings done");
     let ears = Arc::downgrade(&app);
     ui::set_front(move |f| {
         if let Some(app) = ears.upgrade() {
             app.told(f);
         }
     });
-    on_created(app.clone());
+    crate::android::jni_bridge::log_info("start_android enter_engine");
     let working = app.clone();
     handle.block_on(engine(working, orders_rx));
+    crate::android::jni_bridge::log_info("start_android engine returned");
     Some(app)
 }
 

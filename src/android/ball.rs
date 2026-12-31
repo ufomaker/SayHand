@@ -138,6 +138,17 @@ pub fn drain_subtitles_json() -> String {
 
 pub fn status_json() -> String {
     let s = snap_slot().lock().map(|g| g.clone()).unwrap_or_default();
+    let runtime_err = crate::android::runtime::last_error();
+    let engine = if s.engine == "off" && !runtime_err.is_empty() {
+        "trouble"
+    } else {
+        s.engine.as_str()
+    };
+    let engine_text = if s.engine_text.is_empty() && !runtime_err.is_empty() {
+        runtime_err.as_str()
+    } else {
+        s.engine_text.as_str()
+    };
     let recent_action = s.action_at.is_some_and(|t| t.elapsed() <= Duration::from_millis(1400));
     let phase = if s.acting || (s.bar_stop && recent_action) {
         "acting"
@@ -152,8 +163,8 @@ pub fn status_json() -> String {
         s.bar_text.as_str()
     };
     json!({
-        "engine": s.engine,
-        "engine_text": s.engine_text,
+        "engine": engine,
+        "engine_text": engine_text,
         "engine_button": s.engine_button,
         "engine_why": s.engine_why,
         "live": s.face.live,
@@ -208,7 +219,9 @@ impl Ball {
                     s.engine_button = button;
                     s.engine_why = why;
                     drop(s);
-                    push_subtitle("error", &text);
+                    if text != "未连接账号" && text != "No account" {
+                        push_subtitle("error", &text);
+                    }
                 }
             }
         }

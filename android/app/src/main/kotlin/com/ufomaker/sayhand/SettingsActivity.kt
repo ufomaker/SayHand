@@ -169,7 +169,10 @@ class SettingsActivity : Activity() {
         if (SayHandCore.isLoaded) {
             try { SayHandCore.nativeSettingsClose() } catch (_: Throwable) {}
         }
-        try { webView.destroy() } catch (_: Throwable) {}
+        try {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        } catch (_: Throwable) {}
         super.onDestroy()
     }
 
