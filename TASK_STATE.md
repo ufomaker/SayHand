@@ -1,6 +1,18 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.32` / `versionCode=39` — 修复 ChatGPT OAuth `USERPROFILE` 路径导致无法拉起浏览器，已装机，未推送）
+## 当前状态（Android `android-port` `v1.0.33` / `versionCode=40` — 隐藏桌面专用 `快捷键 F8`，未推送）
+- **原因**：Android 1:1 复用了桌面版 `assets/settings.html`，导致「说话方式」与设置首页出现桌面键盘专用行 `快捷键 [F8]`，完成页也提示 `按住 F8 说话`。
+- **修复**：
+  - [src/android/settings_window.rs](src/android/settings_window.rs)：注入 CSS 隐藏 `#hot` 与仅包含 `#hot` 的空 `.rows` 卡片，并在 `state_of()` 将 `talk.name` 设为 `悬浮胶囊`（英文 `Floating Pill`），不改动上游 `assets/settings.html`；
+  - 升版 [android/app/build.gradle.kts](android/app/build.gradle.kts) 至 `v1.0.33` (`versionCode=40`)。
+- **验证与产物**：
+  - `390×844` Headless Chrome 预览（`v1033-home.png`）已确认 `快捷键 F8` 完全消失且无空卡片；
+  - Release APK：`dist/SayHand-1.0.33-android-arm64-release.apk`（**25M**，SHA-256 `66f2569134f653ccbfc14a6a529e0c54a924a5fd2d899d2754ee0754e316e0f2`）。
+- **未推送远端**：`android-port` 含 `v1.0.30`~`v1.0.33`，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.32` / `versionCode=39` — 修复 ChatGPT OAuth `USERPROFILE` 路径导致无法拉起浏览器，已装机，未推送）
 - **根因**：合并上游 `v0.3.0` 时 [src/chatgpt.rs](src/chatgpt.rs) `Store::usual()` 被覆盖为 Windows 专用的 `std::env::var_os("USERPROFILE")`，导致登录（及「换个账号」「重试」）和读取旧凭据均在拉起浏览器前直接失败并返回 `"缺少 USERPROFILE"`。
 - **修复**：
   - [src/chatgpt.rs](src/chatgpt.rs)：恢复 `#[cfg(target_os = "android")]` 使用 `files_dir()/chatgpt.dat`（与 `v1.0.27` 一致），非 Android 平台兼容 `USERPROFILE` / `HOME`；

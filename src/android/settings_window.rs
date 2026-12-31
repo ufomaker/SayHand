@@ -302,6 +302,9 @@ pub fn render_html() -> String {
     box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.35) !important;
     border-color: #1a73e8 !important;
   }
+  /* Desktop-only keyboard hotkey row is hidden on Android touch devices. */
+  #hot { display: none !important; }
+  .rows:has(> #hot:only-child) { display: none !important; }
 </style>
 <script>
 (function() {
@@ -366,6 +369,7 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
     s["first"] = app.guiding().into();
     s["page"] = wanted_slot().lock().unwrap().clone().into();
+    s["talk"]["name"] = json!(t("悬浮胶囊", "Floating Pill"));
     s["services"] = more(app, s["services"].take());
     s
 }
