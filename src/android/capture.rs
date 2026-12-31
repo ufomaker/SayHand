@@ -44,13 +44,48 @@ pub fn start(store: Arc<FrameStore>, _fps: u32, _view: Arc<View>) -> Capture {
         // `FrameStore::latest()` stays fresh for the shared `Agent` loop.
         while !s.load(std::sync::atomic::Ordering::Relaxed) {
             let capturing = stats().capturing;
-            if !capturing && store.latest().is_none_or(|f| f.at.elapsed() >= std::time::Duration::from_millis(1100)) {
+            if !capturing
+                && store.latest().is_none_or(|f| f.at.elapsed() >= std::time::Duration::from_millis(1100))
+                && !A11Y_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let _guard = InFlightGuard;
                 let _ = crate::android::input::request_a11y_screenshot();
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
     Capture { news, stop }
+}
+
+static A11Y_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        A11Y_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Trigger a non-blocking Accessibility screenshot when MediaProjection is not capturing
+/// and the latest frame is missing or older than `max_age`.
+pub fn request_fresh_if_needed(max_age: std::time::Duration) {
+    if stats().capturing {
+        return;
+    }
+    let stale = frame_store()
+        .latest()
+        .is_none_or(|f| f.at.elapsed() >= max_age);
+    if !stale {
+        return;
+    }
+    if A11Y_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _guard = InFlightGuard;
+        let _ = crate::android::input::request_a11y_screenshot();
+    });
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -202,7 +237,6 @@ pub fn push_rgba_frame(
         g.last_h = h;
         g.last_bytes = byte_len;
         g.last_push_unix_ms = now_ms;
-        g.capturing = true;
         g.last_error.clear();
         g.frames_pushed
     } else {
@@ -246,5 +280,17 @@ mod tests {
         assert!(rgba_to_bgra_tight(&[0; 8], 2, 1, 8, 3).is_err());
         assert!(rgba_to_bgra_tight(&[0; 8], 2, 1, 4, 4).is_err());
         assert!(rgba_to_bgra_tight(&[0; 7], 2, 1, 8, 4).is_err());
+    }
+
+    #[test]
+    fn push_rgba_frame_does_not_flip_capturing_flag() {
+        set_capturing(false);
+        let rgba = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        push_rgba_frame(2, 1, 8, 4, &rgba, 0, 0, 0).unwrap();
+        assert!(!stats().capturing, "a11y frame push must not mark MediaProjection capturing=true");
+        set_capturing(true);
+        assert!(stats().capturing);
+        set_capturing(false);
+        assert!(!stats().capturing);
     }
 }

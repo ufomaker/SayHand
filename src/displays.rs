@@ -73,7 +73,12 @@ pub fn list() -> Vec<Display> {
     crate::macos::displays::list()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn list() -> Vec<Display> {
+    crate::android::displays::list()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub fn list() -> Vec<Display> {
     vec![]
 }

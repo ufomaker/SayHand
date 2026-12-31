@@ -99,6 +99,8 @@ object SayHandCore {
         val appCtx = context.applicationContext ?: context
         synchronized(initLock) {
             SayHandActionBridge.setAppContext(appCtx)
+            val (w, h, dpi) = getScreenMetrics(appCtx)
+            nativeSetDisplayInfo(w, h, dpi)
             nativeInit(appCtx.filesDir.absolutePath)
             nativeSetHotkeyLabel(HotkeyPrefs.displayLabel(appCtx))
         }

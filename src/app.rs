@@ -423,6 +423,8 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
                 End::Quit => return,
                 End::Again => continue,
                 End::Failed(why) => {
+                    #[cfg(target_os = "android")]
+                    crate::android::jni_bridge::log_error(&format!("engine work failed: {why}"));
                     let known = Trouble::of(&why, app.accounts().api());
                     trouble = Some(known.and_then(Trouble::cure).unwrap_or(Cure::Again));
                     page = known.map_or("", |k| app.accounts().page_about(k));

@@ -528,15 +528,22 @@ class FloatingBallService : Service() {
         }
 
         if (expanded) {
+            val summary = SayHandCore.nativeModelSummary()
+            val hasAccount = summary.isNotBlank() &&
+                summary != "未连接模型" &&
+                summary != "启动中…" &&
+                summary != "启动失败"
             panelStatus.text = when {
                 isListening -> "实时聆听中…"
                 isActing -> "执行中 · 点击绿钮急停"
                 isThinking -> "思考中…"
                 engine == "on" -> "已就绪 · 长按说话"
+                engine == "starting" -> "连接中…"
                 engine == "trouble" -> st.optString("engine_text", "异常")
+                hasAccount -> "设置中 · 点击「完成」生效"
                 else -> "待设置 · 未连接账号"
             }
-            panelModel.text = SayHandCore.nativeModelSummary()
+            panelModel.text = summary
         }
     }
 

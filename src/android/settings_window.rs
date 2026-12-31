@@ -429,7 +429,11 @@ fn connected(app: &App, side: Side, who: Who, first: bool) -> Value {
     if first {
         app.first_account();
     }
-    app.changed(false);
+    if app.guiding() && app.accounts().ready() {
+        app.guided(None);
+    } else {
+        app.changed(false);
+    }
     json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, &["Android 麦克风".to_string()])})
 }
 

@@ -1,6 +1,30 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.34` / `versionCode=41` — 可自定义实体语音快捷键，未推送）
+## 当前状态（Android `android-port` `v1.0.35` / `versionCode=42` — 根治卡「连接中」/无障碍截图冻结/坐标未缩放，未推送）
+- **根因（针对真机 `v1.0.34` 反馈「黑色弹窗显示未连接账号」→「点完成后显示连接中且无法使用」）**：
+  1. **无障碍截图首帧即冻结**：[src/android/capture.rs](src/android/capture.rs) `push_rgba_frame()` 错误地将 `g.capturing = true` 置位，导致推入 1 张无障碍截图后轮询线程误以为 MediaProjection 已在录屏，永久停止后续截图；`Agent::picture()` 因 `f.at < self.fresh` 永远返回 `None`，所有指令卡死或报「尚无画面」。
+  2. **引擎状态永远卡在 `"starting"`（且引导锁未及时释放）**：[src/android/ball.rs](src/android/ball.rs) `Ball::told()` 缺少桌面端 `Front::Face => starting -> on` 切换；[src/android/runtime.rs](src/android/runtime.rs) `a.up()` 后未显式置 `Engine::On`；[src/android/settings_window.rs](src/android/settings_window.rs) 连上账号后未提前解除 `guiding` 锁；[FloatingBallService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/FloatingBallService.kt) 将 `starting`/`off` 一律显示为「待设置 · 未连接账号」。
+  3. **Android 屏幕列表为空 & 截图坐标未映射回真实屏**：[src/displays.rs](src/displays.rs) 缺少 `#[cfg(target_os = "android")]` 分支，`displays::list()` 一直返回空并回退到 `1920x1080`；[SayHandCore.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SayHandCore.kt) 在 `nativeInit()` 之前未同步屏幕尺寸；[src/android/input.rs](src/android/input.rs) 未将缩小后帧坐标（如 `576x1280`）换算回真实物理屏像素（如 `1200x2670`）。
+- **修复**：
+  - [src/android/capture.rs](src/android/capture.rs)：移除 `push_rgba_frame` 内 `g.capturing = true`，仅由 `set_capturing(bool)` 控制；新增 `A11Y_IN_FLIGHT`（含 Drop guard）防重叠并发截屏，导出 `request_fresh_if_needed(max_age)` 并补充单测 `push_rgba_frame_does_not_flip_capturing_flag`；
+  - [src/android/ball.rs](src/android/ball.rs)：`Front::Face` 时 `starting -> on`，导出 `push_error_subtitle`；
+  - [src/android/runtime.rs](src/android/runtime.rs)：`a.up()` 后立即 `a.ball.engine(Engine::On)`，`send_text`/`send_talk(true)` 触发 `request_fresh_if_needed(500ms)` 并在 `WORK_TX` 为空时记录错误与字幕提示，补充 `run_engine` 关键阶段日志；
+  - [src/app.rs](src/app.rs)：`End::Failed` 增加 Android logcat 错误日志；
+  - [src/android/settings_window.rs](src/android/settings_window.rs)：`connected()` 中已满足 `app.guiding() && app.accounts().ready()` 时立即调用 `app.guided(None)` 解除首次引导等待；
+  - [FloatingBallService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/FloatingBallService.kt)：区分「连接中…」「设置中 · 点击『完成』生效」「待设置 · 未连接账号」；
+  - [src/displays.rs](src/displays.rs) & [SayHandCore.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SayHandCore.kt)：补齐 Android `displays::list()` 分支，并在 `nativeInit()` 前调用 `nativeSetDisplayInfo(w, h, dpi)`；
+  - [src/android/input.rs](src/android/input.rs)：新增 `scale_coords` / `scale_to_screen`（应用到 `dispatch_tap`、`dispatch_swipe`、`pointer_move`、`pointer_press`）及 2 项坐标映射单测；
+  - [android/app/build.gradle.kts](android/app/build.gradle.kts)：升版至 `v1.0.35` (`versionCode=42`)。
+- **验证与产物**：
+  - `PROFILE=release ./scripts/build-android.sh` → **BUILD SUCCESSFUL**（45s）；
+  - Release APK：`dist/SayHand-1.0.35-android-arm64-release.apk`（**25M**，SHA-256 `fe4450c6561676dc923cee695353bb5616160a57dd4551be06e68564e5381392`）；
+  - `cargo test --lib --target aarch64-linux-android --no-run`：本次修改的 `capture`/`ball`/`runtime`/`settings_window`/`displays`/`input` 全部 **0 errors**；仅 `src/app.rs:310` 既有桌面测试辅助函数 `new_for_test` 残留 `quota` 引用（与本次无关，未改动）；
+  - 真机状态：`adb devices -l` 为空，待手机重连或通过 Muse 安装后实测状态切绿 `● 已就绪` 与语音/点击闭环。
+- **未推送远端**：`android-port` 含本次 `v1.0.35` 修复仅在本地，等待用户确认是否推送至 `origin` 及是否通过 Muse 发送。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.34` / `versionCode=41` — 可自定义实体语音快捷键，已推送 `0c3c11e`）
 - **功能**：在保留上游 `assets/settings.html` 原貌的前提下，接入 Android 无障碍 `onKeyEvent` 实体键监听与原生单选弹窗，提供 5 档快捷键模式（电源键受 Android 系统限制不可拦截）：
   - **`长按音量减`（默认）**：短按照常减音量，长按 `260ms` 震动触发按住说话（运行中自动先中断当前任务）、松开执行；
   - **`长按音量加`**：短按照常加音量，长按 `260ms` 触发按住说话、松开执行；

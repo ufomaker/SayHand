@@ -106,8 +106,13 @@ pub fn reload() {
 }
 
 pub fn send_talk(down: bool) {
+    if down {
+        capture::request_fresh_if_needed(Duration::from_millis(500));
+    }
     if let Some(tx) = work_tx_slot().lock().ok().and_then(|g| g.clone()) {
         let _ = tx.send(Ev::Guard(GuardEv::Talk(down)));
+    } else if down {
+        crate::android::jni_bridge::log_error("send_talk dropped: WORK_TX is None");
     }
 }
 
@@ -116,8 +121,12 @@ pub fn send_text(text: &str) {
     if trimmed.is_empty() {
         return;
     }
+    capture::request_fresh_if_needed(Duration::from_millis(500));
     if let Some(tx) = work_tx_slot().lock().ok().and_then(|g| g.clone()) {
         let _ = tx.send(Ev::Typed(crate::console_input::Typed::Line(trimmed.to_string())));
+    } else {
+        crate::android::jni_bridge::log_error("send_text dropped: WORK_TX is None");
+        crate::ball::push_error_subtitle("引擎正在连接，请稍候重试");
     }
 }
 
@@ -200,9 +209,11 @@ async fn build_hearing(cfg: &Config, http: &reqwest::Client) -> Result<Hearing> 
 /// Unified `crate::run(...)` implementation for Android — wires `AndroidInput` + `capture::frame_store()`
 /// + `audio` PCM channel straight into the EXACT upstream `Agent` loop!
 pub async fn run_engine(mut cfg: Config, prompts: Prompts, face: Option<Arc<App>>) -> Result<()> {
+    crate::android::jni_bridge::log_info("run_engine: begin");
     let dir = PathBuf::from(&cfg.log.dir);
     let log = Log::start(&cfg.log)?;
     let auth = authorize(&cfg).await?;
+    crate::android::jni_bridge::log_info("run_engine: authorize ok");
     let ledger = Ledger::open(&dir.join("costs.jsonl"), cfg.budget.clone(), cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
     let service = own_service(&cfg, &auth, &http).await?;
@@ -213,6 +224,7 @@ pub async fn run_engine(mut cfg: Config, prompts: Prompts, face: Option<Arc<App>
         }
     }
     let hearing = build_hearing(&cfg, &http).await?;
+    crate::android::jni_bridge::log_info("run_engine: hearing ok");
     let whole = matches!(hearing, Hearing::Held(_));
     let talk = matches!(hearing, Hearing::Held(Some(_)));
     let store = capture::frame_store();
@@ -344,7 +356,9 @@ pub async fn run_engine(mut cfg: Config, prompts: Prompts, face: Option<Arc<App>
                 Hearing::Held(None) => app::Heard::Typing,
             },
         );
+        a.ball.engine(crate::ball::Engine::On);
     }
+    crate::android::jni_bridge::log_info("run_engine: agent up");
     let number = generation.clone();
     executor::until_let_go(
         Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx),
@@ -353,5 +367,6 @@ pub async fn run_engine(mut cfg: Config, prompts: Prompts, face: Option<Arc<App>
     )
     .await;
     *work_tx_slot().lock().unwrap() = None;
+    crate::android::jni_bridge::log_info("run_engine: exited");
     Ok(())
 }

@@ -38,6 +38,24 @@ pub fn cursor() -> (i32, i32) {
     cursor_slot().lock().map(|g| *g).unwrap_or((0, 0))
 }
 
+fn scale_coords(x: i32, y: i32, frame_w: u32, frame_h: u32, screen_w: u32, screen_h: u32) -> (i32, i32) {
+    if frame_w == 0 || frame_h == 0 || screen_w == 0 || screen_h == 0 {
+        return (x, y);
+    }
+    if frame_w == screen_w && frame_h == screen_h {
+        return (x, y);
+    }
+    let sx = (x as f64 * screen_w as f64 / frame_w as f64).round() as i32;
+    let sy = (y as f64 * screen_h as f64 / frame_h as f64).round() as i32;
+    (sx.clamp(0, screen_w as i32 - 1), sy.clamp(0, screen_h as i32 - 1))
+}
+
+fn scale_to_screen(x: i32, y: i32) -> (i32, i32) {
+    let cs = crate::capture::stats();
+    let di = crate::android::displays::get_primary();
+    scale_coords(x, y, cs.last_w, cs.last_h, di.w, di.h)
+}
+
 fn call_bool(name: &'static str, sig: &'static str, args: &[JValue<'_>]) -> bool {
     let Some(b) = BRIDGE.get() else { return false };
     b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
@@ -84,13 +102,14 @@ pub fn is_own_app_foreground() -> bool {
 }
 
 pub fn pointer_move(x: i32, y: i32) {
+    let (sx, sy) = scale_to_screen(x, y);
     let Some(b) = BRIDGE.get() else { return };
     let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let _ = env.call_static_method(
             &b.cls,
             jni_str!("pointerMove"),
             jni_sig!("(II)V"),
-            &[JValue::Int(x), JValue::Int(y)],
+            &[JValue::Int(sx), JValue::Int(sy)],
         );
         if env.exception_check() {
             env.exception_clear();
@@ -100,13 +119,14 @@ pub fn pointer_move(x: i32, y: i32) {
 }
 
 pub fn pointer_press(x: i32, y: i32) {
+    let (sx, sy) = scale_to_screen(x, y);
     let Some(b) = BRIDGE.get() else { return };
     let _ = b.vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let _ = env.call_static_method(
             &b.cls,
             jni_str!("pointerPress"),
             jni_sig!("(II)V"),
-            &[JValue::Int(x), JValue::Int(y)],
+            &[JValue::Int(sx), JValue::Int(sy)],
         );
         if env.exception_check() {
             env.exception_clear();
@@ -169,13 +189,14 @@ fn call_str_bool(method: &'static str, text: &str) -> bool {
 
 fn dispatch_tap(x: i32, y: i32, long_press: bool) -> bool {
     crate::ball::set_action_label(if long_press { "长按" } else { "点击" });
+    let (sx, sy) = scale_to_screen(x, y);
     let Some(b) = BRIDGE.get() else { return false };
     b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
         let m = env.call_static_method(
             &b.cls,
             jni_str!("tap"),
             jni_sig!("(IIZ)Z"),
-            &[JValue::Int(x), JValue::Int(y), JValue::Bool(long_press)],
+            &[JValue::Int(sx), JValue::Int(sy), JValue::Bool(long_press)],
         );
         match m {
             Ok(v) => v.z(),
@@ -190,13 +211,15 @@ fn dispatch_tap(x: i32, y: i32, long_press: bool) -> bool {
 
 fn dispatch_swipe(x0: i32, y0: i32, x1: i32, y1: i32, dur_ms: i32) -> bool {
     crate::ball::set_action_label("滑动");
+    let (sx0, sy0) = scale_to_screen(x0, y0);
+    let (sx1, sy1) = scale_to_screen(x1, y1);
     let Some(b) = BRIDGE.get() else { return false };
     b.vm.attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
         let m = env.call_static_method(
             &b.cls,
             jni_str!("swipe"),
             jni_sig!("(IIIII)Z"),
-            &[JValue::Int(x0), JValue::Int(y0), JValue::Int(x1), JValue::Int(y1), JValue::Int(dur_ms)],
+            &[JValue::Int(sx0), JValue::Int(sy0), JValue::Int(sx1), JValue::Int(sy1), JValue::Int(dur_ms)],
         );
         match m {
             Ok(v) => v.z(),
@@ -335,5 +358,25 @@ impl InputSink for AndroidInput {
         self.flush_text();
         crate::ball::set_action_label(format!("Open \"{name}\""));
         Some(call_str_bool("openApp", name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_coords_maps_portrait_frame_to_screen() {
+        // 576x1280 frame -> 1200x2670 screen
+        assert_eq!(scale_coords(288, 640, 576, 1280, 1200, 2670), (600, 1335));
+        assert_eq!(scale_coords(0, 0, 576, 1280, 1200, 2670), (0, 0));
+        assert_eq!(scale_coords(576, 1280, 576, 1280, 1200, 2670), (1199, 2669));
+    }
+
+    #[test]
+    fn scale_coords_identity_and_zero_fallback() {
+        assert_eq!(scale_coords(300, 700, 1200, 2670, 1200, 2670), (300, 700));
+        assert_eq!(scale_coords(300, 700, 0, 1280, 1200, 2670), (300, 700));
+        assert_eq!(scale_coords(300, 700, 576, 1280, 0, 2670), (300, 700));
     }
 }

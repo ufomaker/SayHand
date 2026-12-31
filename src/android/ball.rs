@@ -110,6 +110,10 @@ fn sub_slot() -> &'static Mutex<VecDeque<String>> {
     SUBTITLES.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+pub fn push_error_subtitle(text: &str) {
+    push_subtitle("error", text);
+}
+
 fn push_subtitle(kind: &str, text: &str) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -233,6 +237,9 @@ impl Ball {
             match f {
                 Front::Face(face) => {
                     s.face = face;
+                    if s.engine == "starting" {
+                        s.engine = "on".into();
+                    }
                 }
                 Front::Note(text) => {
                     s.reply_text = text.clone();
