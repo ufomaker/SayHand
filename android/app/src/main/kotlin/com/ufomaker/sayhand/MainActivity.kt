@@ -675,6 +675,7 @@ class MainActivity : Activity() {
         lastBusy = barStop || question.isNotEmpty() || phase == "acting" || phase == "thinking"
 
         modelChip.text = if (SayHandCore.isLoaded) SayHandCore.nativeModelSummary() else "未加载"
+        heroHint.text = HotkeyPrefs.heroHint(this)
 
         val dotColor: Int
         statusText.text = when {

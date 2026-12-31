@@ -10,17 +10,24 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
@@ -40,6 +47,182 @@ class SayHandAccessibilityService : AccessibilityService() {
     @Volatile private var activeImeWindowId: Int = -1
     @Volatile var lastTakeScreenshotElapsedMs: Long = 0L
     @Volatile var lastWindowChangeElapsedMs: Long = 0L
+
+    // Hardware voice hotkey state (volume keys / headset button)
+    private var holdKeyCode: Int = 0
+    private var holdTriggered: Boolean = false
+    private var lastVolDownUpMs: Long = 0L
+    private var doubleTapConsumed: Boolean = false
+    private var volDownPressedAtMs: Long = 0L
+
+    private val longPressRunnable = Runnable {
+        if (holdKeyCode == 0) return@Runnable
+        holdTriggered = true
+        vibrateShort()
+        SubtitleStore.clear()
+        if (isAgentBusyNow() && SayHandCore.isLoaded) {
+            SayHandCore.nativeSendStop()
+            LiveSpeechStore.triggerPaused("hotkey_interrupt")
+        }
+        VoiceForegroundService.startPtt(this)
+    }
+
+    private val pendingSingleVolDownRunnable = Runnable {
+        lastVolDownUpMs = 0L
+        adjustVolume(AudioManager.ADJUST_LOWER)
+    }
+
+    private fun clearHotkeyState() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(pendingSingleVolDownRunnable)
+        holdKeyCode = 0
+        holdTriggered = false
+        lastVolDownUpMs = 0L
+        doubleTapConsumed = false
+        volDownPressedAtMs = 0L
+    }
+
+    private fun isDeviceInteractiveAndUnlocked(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) return false
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return false
+        return true
+    }
+
+    private fun isAgentBusyNow(): Boolean {
+        if (!SayHandCore.isLoaded) return false
+        return try {
+            val st = JSONObject(SayHandCore.nativeAgentStatus())
+            val phase = st.optString("phase", "idle")
+            st.optBoolean("bar_stop", false) || phase == "acting" || phase == "thinking"
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun adjustVolume(direction: Int) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            am.adjustSuggestedStreamVolume(
+                direction,
+                AudioManager.USE_DEFAULT_STREAM_TYPE,
+                AudioManager.FLAG_SHOW_UI,
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun vibrateShort() {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(HOTKEY_VIBRATE_MS, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(HOTKEY_VIBRATE_MS)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null) return false
+        val mode = HotkeyPrefs.getMode(this)
+        if (mode == HotkeyPrefs.Mode.NONE) return false
+        if (!isDeviceInteractiveAndUnlocked()) return false
+
+        val keyCode = event.keyCode
+        val now = SystemClock.elapsedRealtime()
+
+        if (mode == HotkeyPrefs.Mode.VOL_DOWN_DOUBLE) {
+            if (keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (event.repeatCount == 0) {
+                        if (lastVolDownUpMs > 0L && now - lastVolDownUpMs <= DOUBLE_TAP_WINDOW_MS) {
+                            mainHandler.removeCallbacks(pendingSingleVolDownRunnable)
+                            lastVolDownUpMs = 0L
+                            doubleTapConsumed = true
+                            vibrateShort()
+                            SubtitleStore.clear()
+                            if (VoiceForegroundService.isRunning || isAgentBusyNow()) {
+                                if (SayHandCore.isLoaded && isAgentBusyNow()) {
+                                    SayHandCore.nativeSendStop()
+                                    LiveSpeechStore.triggerPaused("hotkey_stop")
+                                }
+                                VoiceForegroundService.stop(this)
+                            } else {
+                                VoiceForegroundService.startSingleTurn(this)
+                            }
+                            return true
+                        }
+                        doubleTapConsumed = false
+                        volDownPressedAtMs = now
+                        return true
+                    } else {
+                        if (doubleTapConsumed) return true
+                        adjustVolume(AudioManager.ADJUST_LOWER)
+                        return true
+                    }
+                }
+                KeyEvent.ACTION_UP -> {
+                    if (doubleTapConsumed) {
+                        doubleTapConsumed = false
+                        return true
+                    }
+                    if (now - volDownPressedAtMs < LONG_PRESS_MS + 90L) {
+                        lastVolDownUpMs = now
+                        mainHandler.removeCallbacks(pendingSingleVolDownRunnable)
+                        mainHandler.postDelayed(pendingSingleVolDownRunnable, DOUBLE_TAP_WINDOW_MS)
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+
+        val matchesHold = when (mode) {
+            HotkeyPrefs.Mode.VOL_DOWN_HOLD -> keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+            HotkeyPrefs.Mode.VOL_UP_HOLD -> keyCode == KeyEvent.KEYCODE_VOLUME_UP
+            HotkeyPrefs.Mode.HEADSET_HOLD -> keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            else -> false
+        }
+        if (!matchesHold) return false
+
+        return when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount == 0) {
+                    holdKeyCode = keyCode
+                    holdTriggered = false
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
+                }
+                true
+            }
+            KeyEvent.ACTION_UP -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                val fired = holdTriggered
+                holdTriggered = false
+                holdKeyCode = 0
+                if (fired) {
+                    VoiceForegroundService.stopPtt(this)
+                } else {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_VOLUME_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+                        KeyEvent.KEYCODE_VOLUME_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
+                    }
+                }
+                true
+            }
+            else -> false
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -87,6 +270,7 @@ class SayHandAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        clearHotkeyState()
         activeImePackage = ""
         activeImeWindowId = -1
         if (instance === this) {
@@ -97,6 +281,7 @@ class SayHandAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        clearHotkeyState()
         activeImePackage = ""
         activeImeWindowId = -1
         if (instance === this) {
@@ -698,6 +883,9 @@ class SayHandAccessibilityService : AccessibilityService() {
         private const val TAKE_SCREENSHOT_COOLDOWN_MS = 1020L
         private const val TAKE_SCREENSHOT_RETRY_DELAY_MS = 450L
         private const val MAX_UI_TREE_NODES = 64
+        private const val LONG_PRESS_MS = 260L
+        private const val DOUBLE_TAP_WINDOW_MS = 320L
+        private const val HOTKEY_VIBRATE_MS = 28L
 
         @Volatile
         var instance: SayHandAccessibilityService? = null

@@ -1,6 +1,31 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.33` / `versionCode=40` — 隐藏桌面专用 `快捷键 F8`，未推送）
+## 当前状态（Android `android-port` `v1.0.34` / `versionCode=41` — 可自定义实体语音快捷键，未推送）
+- **功能**：在保留上游 `assets/settings.html` 原貌的前提下，接入 Android 无障碍 `onKeyEvent` 实体键监听与原生单选弹窗，提供 5 档快捷键模式（电源键受 Android 系统限制不可拦截）：
+  - **`长按音量减`（默认）**：短按照常减音量，长按 `260ms` 震动触发按住说话（运行中自动先中断当前任务）、松开执行；
+  - **`长按音量加`**：短按照常加音量，长按 `260ms` 触发按住说话、松开执行；
+  - **`双击音量减`**：`320ms` 内双击触发免按住单句流式识别（运行中双击停止），单按照常减音量；
+  - **`耳机线控键`**：按住 `HEADSETHOOK` / `MEDIA_PLAY_PAUSE` 说话、松开执行；
+  - **`仅悬浮胶囊`**：关闭实体键拦截，仅使用悬浮胶囊或圆球。
+- **修改**：
+  - [AndroidManifest.xml](android/app/src/main/AndroidManifest.xml)：新增 `VIBRATE` 权限；
+  - [accessibility_service_config.xml](android/app/src/main/res/xml/accessibility_service_config.xml)：启用 `canRequestFilterKeyEvents` 与 `flagRequestFilterKeyEvents`；
+  - [HotkeyPrefs.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/HotkeyPrefs.kt)（新增）：`SharedPreferences("sayhand_hotkey")` 持久化 + `@Volatile` 内存缓存零 I/O 读取；
+  - [AndroidSpeechEngine.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/AndroidSpeechEngine.kt) / [VoiceForegroundService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/VoiceForegroundService.kt)：新增免按住单句流式识别 `ACTION_START_SINGLE_TURN` / `MODE_SINGLE_TURN` / `startSingleTurn()`；
+  - [SayHandAccessibilityService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SayHandAccessibilityService.kt)：实现 `onKeyEvent` 拦截（锁屏/熄屏自动放行、短按透传调音量、长按震动与任务中断、双击免按住切换、解绑/销毁清理回调）；
+  - [src/android/settings_window.rs](src/android/settings_window.rs) / [src/android/jni_bridge.rs](src/android/jni_bridge.rs)：恢复 `#hot` 行并美化 PhoneDive 胶囊样式，新增 `HOTKEY_LABEL` + `nativeSetHotkeyLabel`，`grab` 改为触发原生 `_pick_hotkey` 弹窗（仅 `on != false`）；
+  - [SayHandCore.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SayHandCore.kt) / [SettingsActivity.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SettingsActivity.kt) / [MainActivity.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/MainActivity.kt)：启动/开设置页同步快捷键文案，弹出 5 项单选 `AlertDialog`（未开无障碍时提示），主界面提示语动态联动所选快捷键；
+  - [android/app/build.gradle.kts](android/app/build.gradle.kts)：升版至 `v1.0.34` (`versionCode=41`)。
+- **验证与产物**：
+  - `390×844` Headless Chrome 预览（`v1034-home.png`、`v1034-talk.png`）目检无溢出/折行；
+  - `PROFILE=release ./scripts/build-android.sh` → **BUILD SUCCESSFUL**（48s）；
+  - Release APK：`dist/SayHand-1.0.34-android-arm64-release.apk`（**25M**，SHA-256 `9f9025e3909f5d418fc61ddecd9937d4acf89da683bb7147513bf143414fbd57`）；
+  - 真机状态：`adb devices -l` 为空，待手机重连后 `adb install -r` 实测音量键短按/长按/双击与弹窗交互。
+- **未推送远端**：`android-port` 含 `v1.0.30`~`v1.0.34`，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.33` / `versionCode=40` — 隐藏桌面专用 `快捷键 F8`，未推送）
 - **原因**：Android 1:1 复用了桌面版 `assets/settings.html`，导致「说话方式」与设置首页出现桌面键盘专用行 `快捷键 [F8]`，完成页也提示 `按住 F8 说话`。
 - **修复**：
   - [src/android/settings_window.rs](src/android/settings_window.rs)：注入 CSS 隐藏 `#hot` 与仅包含 `#hot` 的空 `.rows` 卡片，并在 `state_of()` 将 `talk.name` 设为 `悬浮胶囊`（英文 `Floating Pill`），不改动上游 `assets/settings.html`；

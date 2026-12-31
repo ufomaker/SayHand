@@ -28,6 +28,27 @@ static APP_REF: OnceLock<Mutex<Option<Arc<App>>>> = OnceLock::new();
 static EAR: OnceLock<Mutex<Option<Ear>>> = OnceLock::new();
 static DOING: OnceLock<Mutex<Option<tokio::task::AbortHandle>>> = OnceLock::new();
 static ASKING: OnceLock<Mutex<Option<tokio::task::AbortHandle>>> = OnceLock::new();
+static HOTKEY_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn hotkey_label_slot() -> &'static Mutex<String> {
+    HOTKEY_LABEL.get_or_init(|| Mutex::new("长按音量减".to_string()))
+}
+
+fn hotkey_label() -> String {
+    hotkey_label_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "长按音量减".to_string())
+}
+
+pub fn set_hotkey_label(label: &str) {
+    let trimmed = label.trim();
+    let value = if trimmed.is_empty() { "长按音量减" } else { trimmed };
+    if let Ok(mut slot) = hotkey_label_slot().lock() {
+        *slot = value.to_string();
+    }
+    refresh();
+}
 
 fn wanted_slot() -> &'static Mutex<String> {
     WANTED.get_or_init(|| Mutex::new(String::new()))
@@ -302,9 +323,18 @@ pub fn render_html() -> String {
     box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.35) !important;
     border-color: #1a73e8 !important;
   }
-  /* Desktop-only keyboard hotkey row is hidden on Android touch devices. */
-  #hot { display: none !important; }
-  .rows:has(> #hot:only-child) { display: none !important; }
+  .keys kbd {
+    background: #f4f8ff !important;
+    color: #1a73e8 !important;
+    border: 1px solid #d0e2ff !important;
+    border-radius: 10px !important;
+    box-shadow: 0 2px 6px rgba(26, 115, 232, 0.12) !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    height: 32px !important;
+    padding: 0 11px !important;
+    white-space: nowrap !important;
+  }
 </style>
 <script>
 (function() {
@@ -369,7 +399,7 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
     s["first"] = app.guiding().into();
     s["page"] = wanted_slot().lock().unwrap().clone().into();
-    s["talk"]["name"] = json!(t("悬浮胶囊", "Floating Pill"));
+    s["talk"]["name"] = json!(hotkey_label());
     s["services"] = more(app, s["services"].take());
     s
 }
@@ -656,8 +686,13 @@ pub fn handle_message(json_str: &str) {
                 start_hear(&app);
             }
         }
-        // Android has no physical desktop hotkey grabber; cancel gracefully.
-        "grab" => emit(json!({"say": "key", "stop": true})),
+        // Android uses customizable hardware voice hotkeys via a native picker dialog.
+        "grab" => {
+            emit(json!({"say": "key", "stop": true}));
+            if m["on"].as_bool().unwrap_or(true) {
+                emit(json!({"say": "_pick_hotkey"}));
+            }
+        }
         "finish" => {
             app.guided(None);
             close();

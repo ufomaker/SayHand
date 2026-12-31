@@ -13,6 +13,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -138,6 +142,7 @@ class SettingsActivity : Activity() {
         }
 
         if (SayHandCore.isLoaded) {
+            SayHandCore.nativeSetHotkeyLabel(HotkeyPrefs.displayLabel(this))
             val page = intent.getStringExtra(EXTRA_PAGE).orEmpty()
             SayHandCore.nativeSettingsOpen(page)
             val html = SayHandCore.nativeSettingsHtml()
@@ -191,6 +196,7 @@ class SettingsActivity : Activity() {
                 "_paste" -> pasteToRust()
                 "_close" -> finish()
                 "_alert" -> showAlert(obj.optString("text", ""))
+                "_pick_hotkey" -> showHotkeyPicker()
                 else -> {
                     val quoted = JSONObject.quote(itemStr)
                     webView.evaluateJavascript("window.__sayhandSay && window.__sayhandSay($quoted);", null)
@@ -222,6 +228,43 @@ class SettingsActivity : Activity() {
         if (SayHandCore.isLoaded) {
             SayHandCore.nativeSettingsClipboardPaste(text)
         }
+    }
+
+    private fun showHotkeyPicker() {
+        if (isFinishing || isDestroyed) return
+        val modes = HotkeyPrefs.Mode.entries
+        val current = HotkeyPrefs.getMode(this)
+        val checkedIdx = modes.indexOf(current).coerceAtLeast(0)
+        val labels = modes.map { mode ->
+            val full = "${mode.label}\n${mode.description}"
+            SpannableString(full).apply {
+                val nl = full.indexOf('\n')
+                if (nl >= 0) {
+                    setSpan(ForegroundColorSpan(SayHandTheme.TEXT_MUTED), nl + 1, full.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(RelativeSizeSpan(0.84f), nl + 1, full.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }.toTypedArray<CharSequence>()
+
+        AlertDialog.Builder(this)
+            .setTitle("选择语音快捷键")
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val chosen = modes.getOrNull(which) ?: return@setSingleChoiceItems
+                HotkeyPrefs.setMode(this, chosen)
+                if (SayHandCore.isLoaded) {
+                    SayHandCore.nativeSetHotkeyLabel(chosen.label)
+                }
+                val a11yOk = SayHandAccessibilityService.statusString(this) == SayHandAccessibilityService.STATUS_ENABLED
+                val msg = if (chosen != HotkeyPrefs.Mode.NONE && !a11yOk) {
+                    "已设为「${chosen.label}」，请先开启无障碍服务后生效"
+                } else {
+                    "已设为「${chosen.label}」"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun showAlert(text: String) {

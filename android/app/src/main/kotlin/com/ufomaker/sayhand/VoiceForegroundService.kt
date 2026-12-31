@@ -55,7 +55,7 @@ class VoiceForegroundService : Service() {
                 }
             },
             onPttFinished = {
-                if (!usingCloudFallback && currentMode == MODE_PTT) {
+                if (!usingCloudFallback && (currentMode == MODE_PTT || currentMode == MODE_SINGLE_TURN)) {
                     isRunning = false
                     currentMode = MODE_IDLE
                     SayHandCore.syncRuntimeState(this)
@@ -78,6 +78,7 @@ class VoiceForegroundService : Service() {
                     speechEngine?.stopPtt()
                 }
             }
+            ACTION_START_SINGLE_TURN -> startMode(MODE_SINGLE_TURN)
             ACTION_START_OPEN_MIC -> startMode(MODE_OPEN_MIC)
             ACTION_STOP -> {
                 if (usingCloudFallback) {
@@ -117,10 +118,10 @@ class VoiceForegroundService : Service() {
             stopCloudCaptureOnly()
             SayHandCore.syncRuntimeState(this)
             notifyStateChanged()
-            if (mode == MODE_PTT) {
-                speechEngine?.startPtt()
-            } else {
-                speechEngine?.startOpenMic()
+            when (mode) {
+                MODE_PTT -> speechEngine?.startPtt()
+                MODE_SINGLE_TURN -> speechEngine?.startSingleTurn()
+                else -> speechEngine?.startOpenMic()
             }
         } else {
             usingCloudFallback = true
@@ -247,7 +248,13 @@ class VoiceForegroundService : Service() {
             Notification.Builder(this)
         }
             .setContentTitle("SayHand")
-            .setContentText(if (mode == MODE_PTT) "正在实时聆听…" else "常开语音聆听中")
+            .setContentText(
+                when (mode) {
+                    MODE_PTT -> "正在实时聆听…"
+                    MODE_SINGLE_TURN -> "请说话，说完自动执行…"
+                    else -> "常开语音聆听中"
+                },
+            )
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -284,11 +291,13 @@ class VoiceForegroundService : Service() {
 
         const val ACTION_START_PTT = "com.ufomaker.sayhand.action.VOICE_START_PTT"
         const val ACTION_STOP_PTT = "com.ufomaker.sayhand.action.VOICE_STOP_PTT"
+        const val ACTION_START_SINGLE_TURN = "com.ufomaker.sayhand.action.VOICE_START_SINGLE_TURN"
         const val ACTION_START_OPEN_MIC = "com.ufomaker.sayhand.action.VOICE_START_OPEN_MIC"
         const val ACTION_STOP = "com.ufomaker.sayhand.action.VOICE_STOP"
 
         const val MODE_IDLE = "idle"
         const val MODE_PTT = "ptt"
+        const val MODE_SINGLE_TURN = "single_turn"
         const val MODE_OPEN_MIC = "open_mic"
 
         private val pttSeq = AtomicLong(0L)
@@ -359,6 +368,26 @@ class VoiceForegroundService : Service() {
             } catch (t: Throwable) {
                 setError("停止录音服务失败：${t.message}")
                 notifyStateChanged()
+            }
+        }
+
+        fun startSingleTurn(context: Context): Boolean {
+            if (!SayHandCore.hasRecordAudioPermission(context)) {
+                setError("缺少麦克风权限 (RECORD_AUDIO)")
+                notifyStateChanged()
+                return false
+            }
+            return try {
+                context.startForegroundService(
+                    Intent(context, VoiceForegroundService::class.java).apply {
+                        action = ACTION_START_SINGLE_TURN
+                    },
+                )
+                true
+            } catch (t: Throwable) {
+                setError("无法启动单句语音：${t.message}")
+                notifyStateChanged()
+                false
             }
         }
 

@@ -86,6 +86,7 @@ object SayHandCore {
     external fun nativeSettingsPostMessage(json: String)
     external fun nativeSettingsPollMessages(): String
     external fun nativeSettingsClipboardPaste(text: String)
+    external fun nativeSetHotkeyLabel(label: String)
 
     private val initLock = Any()
 
@@ -99,6 +100,7 @@ object SayHandCore {
         synchronized(initLock) {
             SayHandActionBridge.setAppContext(appCtx)
             nativeInit(appCtx.filesDir.absolutePath)
+            nativeSetHotkeyLabel(HotkeyPrefs.displayLabel(appCtx))
         }
     }
 

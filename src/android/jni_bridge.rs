@@ -491,3 +491,17 @@ pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSettingsClipb
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ufomaker_sayhand_SayHandCore_nativeSetHotkeyLabel<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    label: JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let l = jstr(env, &label)?;
+        settings_window::set_hotkey_label(&l);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}

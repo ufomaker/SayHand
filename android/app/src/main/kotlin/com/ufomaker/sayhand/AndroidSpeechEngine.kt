@@ -90,6 +90,15 @@ class AndroidSpeechEngine(
         }
     }
 
+    /**
+     * Hands-free single-turn recognition (e.g. triggered by double-tapping Volume Down):
+     * streams live partials until SpeechRecognizer detects end-of-speech, submits once,
+     * and notifies [onPttFinished] to stop the foreground service cleanly.
+     */
+    fun startSingleTurn() {
+        startPtt()
+    }
+
     fun stopPtt() {
         mainHandler.post {
             if (!active || continuous) return@post
