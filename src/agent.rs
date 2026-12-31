@@ -3390,6 +3390,30 @@ impl Agent {
         if matches!(a, Action::Reply { near: None, .. }) {
             frame = self.store.latest().unwrap_or(frame);
         }
+        #[cfg(target_os = "android")]
+        if let Action::Reply { text, .. } = &a {
+            if !whole {
+                return true;
+            }
+            let clean = text.trim_end();
+            self.counter += 1;
+            let id = self.counter as usize;
+            let label = a.label();
+            self.we_said(clean);
+            say!("→ 回复：{}", clean.trim());
+            crate::ball::set_reply_text(clean);
+            self.task.steps.push(Step {
+                flight,
+                private: a.private(),
+                mark: true,
+                made: None,
+                words: Some(clean.to_string()),
+                call: call.unwrap_or_default(),
+                ..Step::plain(id, &a.describe(), &label, "shown to the user")
+            });
+            (self.task.engaged, self.task.touched) = (true, Instant::now());
+            return true;
+        }
         let scale = self.view.scale(frame.display);
         let (x, y) = (frame.x as f32, frame.y as f32);
         let place = Place { bounds: [x, y, x + frame.w as f32, y + frame.h as f32], scale };
@@ -3492,10 +3516,6 @@ impl Agent {
             self.we_said(text);
         }
         if result.starts_with("failed") { say!("→ {label}（失败）") } else if let Action::Reply { text, .. } = &a { say!("→ 回复：{}", text.trim()) } else { say!("→ {label}") }
-        #[cfg(target_os = "android")]
-        if whole && let Action::Reply { text, .. } = &a && !result.starts_with("failed") {
-            crate::ball::set_reply_text(text);
-        }
         let words = if let Action::Reply { text, .. } = &a && !result.starts_with("failed") { Some(text.clone()) } else { None };
         self.task.steps.push(Step { flight, private: a.private(), mark: true, made, words, call: call.unwrap_or_default(), ..Step::plain(id, &a.describe(), &label, result) });
         (self.task.engaged, self.task.touched) = (true, Instant::now());
@@ -4121,7 +4141,8 @@ impl Agent {
         self.confirm = Some(Confirm { what: what.clone(), step, since: Instant::now(), heard: self.task.heard.len() });
         self.task.utterance.clear();
         self.task.phrase_checked = true;
-        // beside the ball there are buttons for it
+        // beside the ball there are buttons for it (Android renders confirmation in SubtitleOverlay)
+        #[cfg(not(target_os = "android"))]
         if let Some(f) = self.store.latest().filter(|_| !ui::has_front()) {
             let scale = self.view.scale(f.display);
             let (x, y, look) = (f.x as f32, f.y as f32, Look::default());

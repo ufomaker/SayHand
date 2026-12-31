@@ -29,11 +29,15 @@ impl D2 {
     }
 }
 
-pub struct Canvas;
+pub struct Canvas {
+    last_payload: Vec<String>,
+}
 
 impl Canvas {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self {
+            last_payload: Vec::new(),
+        })
     }
 }
 
@@ -46,16 +50,20 @@ impl Measure for Canvas {
 impl Painter for Canvas {
     fn show(&mut self, draws: &[Draw], _area: Option<Rf>) -> Result<()> {
         if draws.is_empty() {
-            crate::android::input::annotate_json(&json!({"clear": true}).to_string());
+            if !self.last_payload.is_empty() {
+                self.last_payload.clear();
+                crate::android::input::annotate_json(&json!({"clear": true}).to_string());
+            }
             return Ok(());
         }
+        let mut batch = Vec::with_capacity(draws.len());
         for (idx, d) in draws.iter().enumerate() {
             match d {
                 Draw::Text { area, text, .. } | Draw::Writing { area, text, .. } => {
                     let t = text.trim();
                     if !t.is_empty() {
-                        crate::android::input::annotate_json(
-                            &json!({
+                        batch.push(
+                            json!({
                                 "id": format!("txt_{idx}"),
                                 "shape": "text",
                                 "x0": area[0],
@@ -72,8 +80,8 @@ impl Painter for Canvas {
                 }
                 Draw::Stroke { points, .. } if points.len() >= 2 => {
                     let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.0, p.1]).collect();
-                    crate::android::input::annotate_json(
-                        &json!({
+                    batch.push(
+                        json!({
                             "id": format!("stk_{idx}"),
                             "shape": "line",
                             "points": pts,
@@ -84,8 +92,8 @@ impl Painter for Canvas {
                     );
                 }
                 Draw::Fill { rect, ellipse, .. } => {
-                    crate::android::input::annotate_json(
-                        &json!({
+                    batch.push(
+                        json!({
                             "id": format!("fil_{idx}"),
                             "shape": if *ellipse { "circle" } else { "box" },
                             "x0": rect[0],
@@ -101,6 +109,16 @@ impl Painter for Canvas {
                 _ => {}
             }
         }
+        if batch == self.last_payload {
+            return Ok(());
+        }
+        if !self.last_payload.is_empty() {
+            crate::android::input::annotate_json(&json!({"clear": true}).to_string());
+        }
+        for payload in &batch {
+            crate::android::input::annotate_json(payload);
+        }
+        self.last_payload = batch;
         Ok(())
     }
 }
