@@ -70,6 +70,8 @@ pub fn poll_messages_json() -> String {
 }
 
 pub fn notify_open_url(url: &str) {
+    #[cfg(target_os = "android")]
+    crate::android::jni_bridge::log_info("settings_window::notify_open_url");
     emit(json!({"say": "_open_url", "url": url}));
 }
 
@@ -554,6 +556,8 @@ pub fn handle_message(json_str: &str) {
                     Ok(()) => connected(&app2, Side::Work, Who::Plan, first),
                     Err(e) => {
                         let why = format!("{e:#}");
+                        #[cfg(target_os = "android")]
+                        crate::android::jni_bridge::log_error(&format!("chatgpt login failed: {why}"));
                         json!({"say": "failed", "why": why_not(&why), "cure": if other_account(&why) { "other" } else { "again" }})
                     }
                 }

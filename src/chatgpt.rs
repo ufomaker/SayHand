@@ -98,7 +98,19 @@ struct Store(PathBuf);
 
 impl Store {
     fn usual() -> Result<Self> {
+        #[cfg(target_os = "android")]
+        {
+            let dir = crate::android::self_check::files_dir();
+            if dir.is_empty() {
+                bail!("files_dir 未初始化");
+            }
+            return Ok(Self(PathBuf::from(dir).join("chatgpt.dat")));
+        }
+        #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
+        #[cfg(not(any(windows, target_os = "android")))]
+        let home = std::env::var_os("HOME").context("缺少 HOME")?;
+        #[cfg(not(target_os = "android"))]
         Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
     }
 

@@ -1,6 +1,19 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.31` / `versionCode=38` — 实机根治启动卡死 / 设置闪退 / 小米流式语音，已装机验证，未推送）
+## 当前状态（Android `android-port` `v1.0.32` / `versionCode=39` — 修复 ChatGPT OAuth `USERPROFILE` 路径导致无法拉起浏览器，已装机，未推送）
+- **根因**：合并上游 `v0.3.0` 时 [src/chatgpt.rs](src/chatgpt.rs) `Store::usual()` 被覆盖为 Windows 专用的 `std::env::var_os("USERPROFILE")`，导致登录（及「换个账号」「重试」）和读取旧凭据均在拉起浏览器前直接失败并返回 `"缺少 USERPROFILE"`。
+- **修复**：
+  - [src/chatgpt.rs](src/chatgpt.rs)：恢复 `#[cfg(target_os = "android")]` 使用 `files_dir()/chatgpt.dat`（与 `v1.0.27` 一致），非 Android 平台兼容 `USERPROFILE` / `HOME`；
+  - [src/android/settings_window.rs](src/android/settings_window.rs)：新增 `chatgpt login failed` 与 `notify_open_url` 日志（不打印 token/state）；
+  - 升版 [android/app/build.gradle.kts](android/app/build.gradle.kts) 至 `v1.0.32` (`versionCode=39`)。
+- **构建与装机**：
+  - Release APK：`dist/SayHand-1.0.32-android-arm64-release.apk`（**25M**，SHA-256 `f8c59c63259b0c209a0d1f12f403001e6e8f6f81bf6aa2001a46cb6e5eb17cd2`），已 `adb install -r` 覆盖安装至 `cd9fbfc4`；
+  - 待用户本人切回 SayHand → `⚙` 实测点开浏览器完成 ChatGPT 授权（检测到用户当前在前台使用 Muse，未抢占屏幕操作）。
+- **未推送远端**：`android-port` 含 `v1.0.30`~`v1.0.32`，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.31` / `versionCode=38` — 实机根治启动卡死 / 设置闪退 / 小米流式语音，已装机验证，未推送）
 - **在真机 `cd9fbfc4`（小米 `25113PN0EC` / HyperOS）上定位并根治 3 个实机 Bug**：
   1. **卡在「启动中…」**：`defaults/settings.toml` 残留旧 `[budget]` 3 行（`refresh_s` / `since` / `show_on_ball`），导致 `Config::delivered()` 每次启动 TOML 解析 panic。已清理（与 `upstream/main` 100% 一致），并增加 `SayHandRust` Android logcat panic hook + `8 MB` 栈 + `catch_unwind` + `on_created` 提前写入。
   2. **设置页打开即闪退回主页**：`SettingsActivity.onDestroy()` 调用 `settings_window::close()` 写入残留 `{"say": "_close"}`，下次打开 50ms 轮询立即触发 `finish()`。已拆分 `close_from_ui()`、在 `open_page_from_ui()` 清理残留 `_close`，并在 `destroy()` 前先移除 `webView`。
