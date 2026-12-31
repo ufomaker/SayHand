@@ -619,6 +619,13 @@ impl FrameStore {
         Some(r.as_ref()?.looks(&f, area(&f), since, Instant::now()))
     }
 
+    /// Deduplicated keyframes around a local acoustic voice onset. Empty on static screens.
+    pub fn looks_around_onset(&self, area: impl FnOnce(&Frame) -> [u32; 4], onset: Instant) -> Option<Vec<Look>> {
+        let r = self.replay.lock().unwrap();
+        let f = self.latest()?;
+        Some(r.as_ref()?.looks_around_onset(&f, area(&f), onset, Instant::now()))
+    }
+
     /// Where in this part of the screen something came and went since then, see `Replay::passing`, and since when that is known. What moves by
     /// itself does not count.
     pub fn passing(&self, area: [u32; 4], since: Instant, all: bool) -> Option<(Vec<[u32; 4]>, Instant)> {

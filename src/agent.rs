@@ -241,6 +241,8 @@ struct Step {
     point: Option<(i32, i32)>,
     /// Nothing on the screen was seen to change after it.
     unmoved: bool,
+    /// Only a compact popover/control near the click anchor changed.
+    control_only: bool,
     /// What it pressed, in the model's words.
     what: Option<String>,
     /// And whether that is small, so that it may well have been missed.
@@ -275,7 +277,7 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, small: false, words: None, acts: vec![], theirs: None }
+        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, control_only: false, what: None, small: false, words: None, acts: vec![], theirs: None }
     }
 
     /// From now on it is told with the places as they are on this picture.
@@ -780,6 +782,10 @@ struct Acting {
     insist: bool,
     /// Where its own texts and filled shapes lay that it has wiped: what is under them nobody has seen yet.
     wiped: Vec<[f32; 4]>,
+    /// Micro-batch guard counters for this answer.
+    batch_steps: usize,
+    batch_clicks: usize,
+    last_was_submit: bool,
 }
 
 impl Acting {
@@ -2358,13 +2364,23 @@ impl Agent {
 
     /// How the place has looked that the newest answer wanted to watch: since its picture if it did something, for what came of that is what
     /// counts then, and otherwise as far back as is remembered.
+    /// Falls back to automatic zero-RTT voice-onset keyframes when a dynamic change happened around speech onset (0 overhead on static screens).
     fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<crops::Strip> {
-        let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
-        let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
-        let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
         let whole = Whole { screen: (frame.w, frame.h), sent, scale: self.view.scale(frame.display) as f64, limit: self.vision.limit() };
-        let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
-        whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did)
+        if let Some(f) = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight)) {
+            let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
+            let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
+            let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
+            return whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did);
+        }
+        if self.vision.case.film
+            && self.task.steps.is_empty()
+            && self.task.last_heard.elapsed() < Duration::from_secs(6)
+            && let Some(onset) = crate::voice_onset::peek_recent(Duration::from_secs(6))
+        {
+            return whole.onset_film(&self.store, onset);
+        }
+        None
     }
 
     /// What the user's own files say about the occasion of this question.
@@ -2810,7 +2826,7 @@ impl Agent {
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
+        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![], batch_steps: 0, batch_clicks: 0, last_was_submit: false });
         true
     }
 
@@ -3696,10 +3712,27 @@ impl Agent {
         } else {
             let frame = &a.seen.frame;
             let (name, action) = (action.name(), action.with_points(|p| frame.to_desktop(p.0, p.1, size)));
+            let policy = crate::batch_guard::BatchPolicy::for_agent(self.opts.sim.is_some() || cfg!(test));
             if a.unseen(&action) {
                 self.log.ev("ignored", json!({"id": a.flight, "action": name}));
                 a.closed = true;
+            } else if let Err(reject) = crate::batch_guard::check_enqueue(
+                policy,
+                a.batch_steps,
+                a.batch_clicks,
+                a.last_was_submit,
+                &action,
+                target.as_ref().map(|t| t.what.as_str()),
+            ) {
+                let desc = if action.private() { action.name() } else { action.describe() };
+                let receipt = crate::batch_guard::format_not_executed(&desc, reject.reason());
+                self.log.ev("batch_guard_reject", json!({"id": a.flight, "action": name, "reason": reject.reason()}));
+                self.fates.push((a.flight, call, name, receipt));
+                a.closed = true;
             } else {
+                a.batch_steps += 1;
+                a.batch_clicks += crate::batch_guard::is_click(&action) as usize;
+                a.last_was_submit = crate::batch_guard::is_submit_hotkey(&action);
                 a.queue.push_back(Queued { action, call, target });
                 // what comes after the next picture is for the next answer
                 a.closed = last;
@@ -3763,6 +3796,9 @@ impl Agent {
             // for all of this answer: a click may come after a move to the same moving thing
             a.insist = std::mem::take(&mut self.task.sent_back);
             a.basis.insist = a.insist;
+            a.batch_steps = 1;
+            a.batch_clicks = crate::batch_guard::is_click(&action) as usize;
+            a.last_was_submit = crate::batch_guard::is_submit_hotkey(&action);
         }
         self.task.engaged = true;
         if let Some(f) = self.flights.get_mut(&a.flight) {
@@ -3828,6 +3864,12 @@ impl Agent {
             st.result += "; enlarged, it was found a little beside the place you gave, and pressed there";
         }
         st.unmoved = o.kind == Kind::Done { changed: false } && ["click(", "double_click(", "right_click(", "wait(", "pause("].iter().any(|k| st.text.starts_with(k));
+        st.control_only = o.notes.progress == crate::progress::ProgressTier::ControlOnly;
+        if st.text.starts_with("scroll(") && o.kind == (Kind::Done { changed: false }) && st.result == "done" {
+            st.result = "done; screen did not scroll (may have reached the edge)".into();
+        }
+        let cur_stalled = st.unmoved || st.control_only;
+        let cur_control_only = st.control_only;
         // that much is known without looking: the taskbar has a place of its own
         let bar = st.what.as_ref().is_some_and(|w| w.contains("任务栏") || w.to_lowercase().contains("taskbar"));
         if let Some(side) = st.point.filter(|_| bar && st.result.starts_with(DONE) && !self.practice).and_then(|p| displays::beside((self.taskbar)(p)?, p)) {
@@ -3849,6 +3891,8 @@ impl Agent {
                 "after_last_word": o.started.map(since), "kept_moving": busy, "hurried": o.hurried, "rested": o.rested, "drifted": o.drifted, "times_here": times,
                 "waited_ms": o.notes.waited.map(|w| w.0.as_millis() as u64), "wait_over": o.notes.waited.map(|w| w.1.name()),
                 "changed_target": o.notes.recolored.map(|r| r.map(told_in_numbers)), "only_color": o.notes.recolored.map(|r| r[0].is_some_and(|r| r.only_color())),
+                "progress": o.notes.progress.as_str(),
+                "caret_detected": o.notes.caret_detected,
                 "pressed": o.notes.pressed.map(|p| [p.0, p.1]), "why": match &o.kind { Kind::Stale((_, why)) => Some(*why), _ => None }}),
         );
         if let Some(v) = self.laps.done(o.step, o.started, o.acted) {
@@ -3872,11 +3916,43 @@ impl Agent {
         };
         say!("→ {}（{result}）", st.label);
         let news = format!("{}（{result}）", st.label);
+        let prev_stalled = self.task.steps.iter().rev()
+            .find(|s| !s.mark && s.id != o.step)
+            .is_some_and(|s| s.unmoved || s.control_only);
+        if !cfg!(test)
+            && self.opts.sim.is_none()
+            && crate::progress::should_trigger_reflection(cur_stalled, prev_stalled, self.cfg.provider.think != "none")
+        {
+            self.task.think = true;
+            self.log.ev("on_demand_reflect", json!({"step": o.step, "reason": if cur_control_only { "control_only" } else { "unmoved" }}));
+        }
         self.tell(&news);
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
-        let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
+        let mut going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
+        let mut break_reason: Option<&'static str> = None;
+        if going && !a.queue.is_empty() {
+            let policy = crate::batch_guard::BatchPolicy::for_agent(self.opts.sim.is_some() || cfg!(test));
+            let completed_action = self.task.steps.iter().find(|s| s.id == o.step).and_then(|s| s.acts.first());
+            if let Some(next_q) = a.queue.front()
+                && let Some(why) = crate::batch_guard::runtime_break_reason(
+                    policy,
+                    completed_action,
+                    o.notes.progress,
+                    a.front,
+                    self.foreground(),
+                    &next_q.action,
+                    self.practice,
+                )
+            {
+                going = false;
+                break_reason = Some(why);
+                self.log.ev("batch_guard_break", json!({"id": a.flight, "step": o.step, "reason": why}));
+            }
+        }
         if !going && !a.queue.is_empty() {
-            self.leave_out(a.flight, std::mem::take(&mut a.queue), matches!(o.kind, Kind::Done { .. } | Kind::Aborted { .. }));
+            let user = break_reason.is_none() && matches!(o.kind, Kind::Done { .. } | Kind::Aborted { .. });
+            let reason = break_reason.unwrap_or(if user { "the user spoke or took over first" } else { "the step before could not be done" });
+            self.leave_out(a.flight, std::mem::take(&mut a.queue), reason, user);
         }
         if o.kind == Kind::Failed(OUT_OF_REACH) {
             // what to do about it is for the model to say, but the user should know how it could be done
@@ -3929,18 +4005,24 @@ impl Agent {
         if there.iter().any(|s| s.flight != st.flight) { there.len() } else { 0 }
     }
 
-    /// Steps of an answer that are not done because of the one before them.
-    fn leave_out(&mut self, flight: u64, rest: VecDeque<Queued>, user: bool) {
+    /// Steps of an answer that are not done because of the one before them or a micro-batch circuit breaker.
+    fn leave_out(&mut self, flight: u64, rest: VecDeque<Queued>, reason: &str, user: bool) {
         self.counter += 1;
         let id = self.counter as usize;
         let list = |f: fn(&Action) -> String, by: &str| rest.iter().map(|q| f(&q.action)).collect::<Vec<_>>().join(by);
         let private = rest.iter().any(|q| q.action.private());
-        let why = if user { "not done: the user spoke or took over first" } else { "not done: the step before could not be done" };
-        self.fates.extend(rest.iter().map(|q| (flight, q.call.clone(), q.action.name().to_string(), why.to_string())));
-        self.log.ev("left_out", json!({"id": flight, "steps": rest.len(), "user": user}));
-        say!("→ {}（未执行，{}）", list(Action::label, "、"), if user { "有新的输入" } else { "前一步失败" });
+        let skipped: Vec<String> = rest
+            .iter()
+            .map(|q| if q.action.private() { q.action.name() } else { q.action.describe() })
+            .collect();
+        self.fates.extend(rest.iter().zip(skipped.iter()).map(|(q, desc)| {
+            (flight, q.call.clone(), q.action.name().to_string(), crate::batch_guard::format_not_executed(desc, reason))
+        }));
+        self.log.ev("left_out", json!({"id": flight, "steps": rest.len(), "user": user, "reason": reason, "skipped": skipped}));
+        say!("→ {}（未执行，{}）", list(Action::label, "、"), if user { "有新的输入" } else { reason });
         let text = list(Action::describe, THEN);
-        self.task.steps.push(Step { flight, private, acts: rest.into_iter().map(|q| q.action).collect(), ..Step::plain(id, &text, "", why) });
+        let why = format!("not done: {reason} [NOT_EXECUTED]");
+        self.task.steps.push(Step { flight, private, acts: rest.into_iter().map(|q| q.action).collect(), ..Step::plain(id, &text, "", &why) });
     }
 
     fn after_step(&mut self, why: &'static str) {
@@ -3967,6 +4049,7 @@ impl Agent {
 
     fn drop_work(&mut self) {
         self.interrupt();
+        crate::voice_onset::clear();
         self.acting = None;
         self.take_question();
         self.paused = None;

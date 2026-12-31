@@ -8,6 +8,7 @@ use crate::annotate::Watch;
 use crate::keys::{Combo, ENTER, TAB, modifier};
 use crate::pointer_lease::{Lease, Point};
 use crate::overlay::{Tip, way_in};
+use crate::progress::{ProgressTier, classify_frame_change};
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -204,6 +205,10 @@ pub struct Notes {
     pub waited: Option<(Duration, Over)>,
     /// The target had changed, so it was not pressed: how it had, in the area that is compared and in the inner half of it.
     pub recolored: Option<[Option<Recolored>; 2]>,
+    /// Three-tier visual progress classification (dispatched_only / control_only / substantive).
+    pub progress: ProgressTier,
+    /// True when a zero-AX blinking/appearing text caret was visually confirmed after a click.
+    pub caret_detected: bool,
 }
 
 pub struct Outcome {
@@ -311,6 +316,8 @@ pub struct Executor {
     pub closer: Option<Closer>,
     /// What this look is for, in the step being done.
     pub look: Option<String>,
+    /// One-shot text input license issued when a visual caret is confirmed near the last click.
+    pub caret_license: Option<crate::caret::TextInputLicense>,
 }
 
 /// A place that is no further off is as good as the same one, and the pointer makes no way of its own to it.
@@ -877,6 +884,7 @@ impl Executor {
                     started.get_or_insert_with(Instant::now);
                     self.last_press = Instant::now();
                     let moved = self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
+                    self.notes.progress = ProgressTier::Substantive;
                     (moved, self.body.is_front_app(&app_name))
                 } else {
                     // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
@@ -958,12 +966,28 @@ impl Executor {
         }
         let moved = self.waited(t0, over);
         let (Some(b), Some(now)) = (before, self.store.latest()) else { return Ok(false) };
-        if moved && self.store.differs(&b, &now, self.last_press) {
+        let global_changed = moved && self.store.differs(&b, &now, self.last_press);
+        let anchor = self.notes.pressed.or(a.point());
+        let small = if global_changed {
+            false
+        } else {
+            // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
+            let near = anchor.map(|(x, y)| Rect::around(x, y, 120, 80));
+            self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE
+        };
+        self.notes.progress = classify_frame_change(&b, &now, anchor, global_changed, small);
+        if a.presses()
+            && let Some(click_px) = anchor
+            && matches!(self.notes.progress, ProgressTier::DispatchedOnly | ProgressTier::ControlOnly)
+            && matches!(crate::caret::detect_visual_caret(&b, &now, click_px, 1.0), crate::caret::CaretCheck::Detected { .. })
+        {
+            self.notes.caret_detected = true;
+            self.notes.progress = ProgressTier::ControlOnly;
+            self.caret_license = Some(crate::caret::TextInputLicense::issue(&now, click_px, Instant::now()));
+        }
+        if global_changed {
             return Ok(true);
         }
-        // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
-        let near = self.notes.pressed.or(a.point()).map(|(x, y)| Rect::around(x, y, 120, 80));
-        let small = self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE;
         // what was meant for the start menu or the run box must not end up in the window that is still in front
         if opens && !moved && !small && !self.practice && self.generation.load(Ordering::Relaxed) == gen_ {
             return Err(Kind::Failed(NOTHING_OPENED));
@@ -1038,7 +1062,16 @@ impl Executor {
         self.last_press = Instant::now();
         match a {
             Action::Hotkey { keys } => self.hotkey(keys)?,
-            Action::Type { text } => self.type_text(gen_, text)?,
+            Action::Type { text } => {
+                if !self.practice
+                    && let Some(mut lic) = self.caret_license.take()
+                    && let Some(cur) = self.store.latest()
+                    && let Err("recipient_header_changed") = lic.consume(&cur, Instant::now())
+                {
+                    return Err(Kind::Stale(TARGET_CHANGED));
+                }
+                self.type_text(gen_, text)?
+            }
             Action::Hold { keys } => {
                 if let (Some(b), Some(at), None) = (basis.filter(|_| a.grabs()), self.tip.last(), self.grip.button) {
                     self.confirm(gen_, at, b, before)?;
@@ -1326,6 +1359,7 @@ mod tests {
             short,
             closer,
             look: None,
+            caret_license: None,
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));

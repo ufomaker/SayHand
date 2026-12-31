@@ -160,6 +160,7 @@ fn m1_live_acceptance() {
         short: false,
         closer: None,
         look: None,
+        caret_license: None,
     };
     let (jtx, jrx) = channel();
     let (otx, orx) = channel::<Outcome>();
@@ -622,6 +623,7 @@ fn m2_live_voice_acceptance() {
             short: false,
             closer: None,
             look: None,
+            caret_license: None,
         };
         let (jtx, jrx) = channel();
         let htx = tx.clone();
