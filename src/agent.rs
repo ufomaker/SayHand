@@ -1500,6 +1500,8 @@ impl Agent {
     }
 
     fn show_bar(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::ball::set_work_phase(!self.flights.is_empty(), self.acting.is_some());
         if ui::has_front() {
             let face = self.face();
             if face != self.face {

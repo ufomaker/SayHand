@@ -1,6 +1,21 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.29` / `versionCode=36` — 方向 A 1:1 对齐上游 `v0.3.0` 已构建合并，待手机重连装机，未推送）
+## 当前状态（Android `android-port` `v1.0.30` / `versionCode=37` — PhoneDive 级交互/流式语音/视觉改版完成，已本地合并，未推送）
+- **已完成 `feat-phonedive-ux`（基于 `android-port` `c54fdae`）**：
+  - **极速本地流式识别 + 顶部实时文字**：新增 `AndroidSpeechEngine.kt` + `LiveSpeechStore.kt`，并在 `AndroidManifest.xml` `<queries>` 补齐 `android.speech.RecognitionService`；使用 Android 原生 `SpeechRecognizer` 实时流式上屏 `partialResults`（支持 0-LLM 本地秒停关键词与 `550ms` 松手兜底提交，不可用/连续致命错误自动无缝回退云端 `AudioRecord -> nativePushPcm16`）。
+  - **顶部挖孔区 `Paused` + 实时语音胶囊**：新增 `TopStatusOverlay.kt`（100% 触摸穿透，接管/手动停弹 `1.8s` `Paused`，说话中红点实时文字，定稿后绿 `✓` 保持 `1.6s` 自动淡出）。
+  - **右侧深色动态胶囊（Agent-VScreen / PhoneDive 形态）**：重写 `FloatingBallService.kt`，支持 `Idle`（`SH` + 状态点）、`Listening`（红点）、`Thinking`（琥珀黄旋转圆环）、`Acting · <动作>`（左展限宽 + 绿底白方块一键急停）；接入 IME 软键盘自动避让与右滑贴边收起。
+  - **Rust 动作级阶段上报**：`src/android/ball.rs`、`src/android/input.rs`、`src/agent.rs`、`src/push_to_talk.rs` 新增 `phase`（`thinking`/`acting`/`idle`）、`action_label` 与 `heard_text`（并消除 `input.rs` 无用 `unsafe` 警告）。
+  - **PhoneDive 视觉统一**：升级 `SayHandTheme.kt`（浅蓝→暖桃渐变背景、毛玻璃白卡片、电光蓝胶囊主按钮），重绘 `MainActivity.kt`（含顶部实时语音条）、`PermissionGuideActivity.kt`（`第 X 步，共 4 步` 四段进度条 + 橙色 ①/② 操作示意图，保留全部原权限与保活入口）、`SettingsActivity.kt` 顶栏及 `src/android/settings_window.rs` WebView 皮肤 CSS（经 `390×844` Headless Chrome 自检发现并修复 `.seg` 窄屏溢出，复拍 `phonedive-settings-390x844-v2.png` 零裁切）。
+- **构建与验证**：
+  - `PROFILE=release ./scripts/build-android.sh` → **BUILD SUCCESSFUL**（Rust `release` `libsayhand.so` 32M，0 errors / 2 warnings；Kotlin 0 errors / 0 warnings）。
+  - Release APK：`dist/SayHand-1.0.30-android-arm64-release.apk`（**25M**，SHA-256 `3dfb80335469f185fef7d889db285c291d61a7f6c9bf4f458c54aa711831f304`）。
+  - 真机状态：`adb devices -l` 为空，待手机重连后 `adb install -r` 实测原生 `SpeechRecognizer` 延迟与各页视觉效果。
+- **未推送远端**：`android-port` 本次 `v1.0.30` 合并仅在本地，等待用户确认是否推送至 `origin`。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.29` / `versionCode=36` — 方向 A 1:1 对齐上游 `v0.3.0` 已构建合并，待手机重连装机，未推送）
 - **已完成方向 A 全部 4 阶段（合并 `upstream/main` `b4b66d0`）**：
   - **Rust 共享核心统一（`cd41bd5` + 本次提交）**：删除 `gemini_live.rs`、`minicpm_duplex.rs` 与旧 `android/{agent_loop,voice,settings,account,quota_bridge}.rs`；新增统一 `android/{runtime,ball,input,settings_window,jni_bridge,self_check}.rs`，直连上游 `crate::app::App` + `crate::agent::Agent` + `assets/settings.html`；修复 `src/config.rs` `kernel32` 平台门控与 `settings_window.rs` 首次引导结束回调（`app.guided(None)`）。
   - **Kotlin 适配层瘦身（`0492c0e`）**：新增 `SayHandActionBridge.kt`；重写 `SettingsActivity.kt` 为 WebView 宿主（1:1 渲染上游 `assets/settings.html`）；精简重写 `SayHandCore.kt`、`VoiceForegroundService.kt`（16 kHz PCM16 直喂 `nativePushPcm16`）、`MainActivity.kt`、`FloatingBallService.kt`（Skydive 静默执行）；删除 `AgentRunner.kt`、`ModelPresets.kt`、`MiniCpmAudioPlayer.kt`（`ZERO_STALE_REFS`）。
