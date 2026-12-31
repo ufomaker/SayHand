@@ -671,7 +671,7 @@ impl Window {
 
 /// They have signed in with one that is not the one of the last time, or that may not be used here: only another one helps.
 fn other_account(why: &str) -> bool {
-    ["另一个账号", "不支持在第三方程序中使用订阅"].iter().any(|w| why.contains(w))
+    ["另一个账号", "不支持在第三方程序中使用订阅", "3p_login_app_membership_required"].iter().any(|w| why.contains(w))
 }
 
 /// What came of a try. `bad`: the line that is to blame, if it is one of them.
@@ -737,6 +737,7 @@ async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &st
 fn why_not(why: &str) -> String {
     let known = [
         ("另一个账号", "这不是上次登录的账号。要换成它，请选择「换个账号」", "This is not the account you used last time. To change to it, use another account"),
+        ("3p_login_app_membership_required", "当前账号无法访问上次绑定的应用注册。请点击「换个账号」重新注册，或改用 API Key", "This account can’t access the previously bound app registration. Choose “Use another account” to re-register, or use an API key"),
         ("不支持在第三方程序中使用订阅", "这个账号或工作区不能在其他程序里使用订阅。\n可以找管理员开通，或者换个账号", "The plan of this account or workspace can’t be used in other apps.\nAsk its admin, or use another account"),
         ("等待登录超时", "等了太久没有登录，请再试一次", "It took too long, please try again"),
         ("授权被拒绝", "你在网页上没有同意授权", "Access was not allowed in the browser"),
@@ -1133,12 +1134,13 @@ mod tests {
             ("换取凭据失败：HTTP 403 Forbidden unsupported_country_region_territory", "OpenAI 不支持当前网络所在的地区"),
             ("换取凭据失败：HTTP 400 Bad Request invalid_grant", "OpenAI 没有接受登录（400）"),
             ("登录失败：server_error", "OpenAI 没有接受登录（server_error）"),
+            ("登录失败：3p_login_app_membership_required", "当前账号无法访问上次绑定的应用注册。请点击「换个账号」重新注册，或改用 API Key"),
             ("登录结果校验失败: 签名无效", "登录结果没有通过检查，请再试一次"),
             ("缺少 USERPROFILE", "登录失败，请再试一次"),
         ] {
             assert_eq!(why_not(why), said);
         }
-        assert!(other_account("登录的是另一个账号，原登录保持不变") && !other_account("授权被拒绝"));
+        assert!(other_account("登录的是另一个账号，原登录保持不变") && other_account("登录失败：3p_login_app_membership_required") && !other_account("授权被拒绝"));
     }
 
     #[test]

@@ -400,8 +400,17 @@ impl WinState {
                     match done {
                         Ok(()) => connected(&app, &mics, "plan", first),
                         Err(e) => {
-                            let other = format!("{e:#}").contains("另一个账号");
-                            json!({"say": "failed", "why": if other { t("请选择「更换账号或工作区」", "Choose “Switch account or workspace”") } else { t("登录失败", "Sign-in failed") }})
+                            let msg = format!("{e:#}");
+                            let other = msg.contains("另一个账号");
+                            let membership = msg.contains("3p_login_app_membership_required");
+                            let why = if membership {
+                                t("当前账号无法访问上次绑定的应用注册。请点击「换个账号」重新注册，或改用 API Key", "This account can’t access the previously bound app registration. Choose “Use another account” to re-register, or use an API key")
+                            } else if other {
+                                t("请选择「更换账号或工作区」", "Choose “Switch account or workspace”")
+                            } else {
+                                t("登录失败", "Sign-in failed")
+                            };
+                            json!({"say": "failed", "why": why, "cure": if other || membership { "other" } else { "again" }})
                         }
                     }
                 });
