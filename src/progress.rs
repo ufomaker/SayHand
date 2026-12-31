@@ -254,4 +254,17 @@ mod tests {
         paint_rect(&mut b, 150, 70, 180, 90, 220);
         assert_eq!(classify_frame_change(&a, &b, Some((10, 10)), true, false), ProgressTier::Substantive);
     }
+
+    #[test]
+    fn reflection_triggers_only_after_two_stalled_steps_when_enabled() {
+        assert!(!should_trigger_reflection(true, false, true));
+        assert!(!should_trigger_reflection(false, true, true));
+        assert!(!should_trigger_reflection(true, true, false));
+        assert!(should_trigger_reflection(true, true, true));
+    }
+}
+
+/// Decide whether to request a single-step same-prefix reflection after two consecutive stalled steps.
+pub fn should_trigger_reflection(cur_stalled: bool, prev_stalled: bool, think_enabled: bool) -> bool {
+    cur_stalled && prev_stalled && think_enabled
 }

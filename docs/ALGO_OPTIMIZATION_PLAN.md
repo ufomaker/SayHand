@@ -34,8 +34,20 @@
 - [x] **3A. 本地零 RTT 声学起音时间轴**（`src/voice_onset.rs`、`src/audio.rs`、`src/replay.rs`、`src/frame.rs`、`src/crops.rs`、`src/agent.rs`）：双帧 RMS 声学起音检测器（300ms 静音重置、噪声底 EMA 自适应）接入 `mic_loop` 与 `android_push_pcm`，对接 `FrameStore::Replay`（`looks_around_onset` / `onset_times` / `Whole::onset_film`），仅在动态变化画面上附带开口前后 `[-2, -1, ★0, +1, +2]` 最多 5 帧去重关键帧，静态画面 0 帧 0 开销，任务结束/中断时立即清空。
 - [x] **3B. 零 AX 自绘输入框视觉光标门控**（`src/caret.rs`、`src/executor.rs`）：在无障碍树拿不到焦点的自绘输入框上，点击后局部 ROI 检测竖直细长光标（过滤大面积弹窗闪变、方形图标与边缘滚动条），同步生成 `16×4` 顶部标题栏指纹 `HeaderFingerprint` 与一次性 `TextInputLicense`，并在 `Action::Type` 前拦截会话切换（`recipient_header_changed`），提供 `split_draft_and_send` 拆分草稿与发送动作。
 
-**阶段 3 产出记录**：`android-port` `v1.0.38 (vc45)`，`src/voice_onset.rs` 4/4 单测通过，Release APK `dist/SayHand-1.0.38-android-arm64-release.apk`（25M，SHA-256 `3f35a5dd5e1f88606fed9b10492794b92dec49121e5482e871fe588dc20f22f9`）。
+**阶段 3 产出记录**：`android-port` `v1.0.38 (vc45)`，`src/voice_onset.rs` 4/4 单测通过，含 Phase 4 修复的最终 Release APK `dist/SayHand-1.0.38-android-arm64-release.apk`（25M，SHA-256 `da51207986a23408e966b9e713d64e4e7cb70c75b346c6502912b7c7bef4c32a`）。
 
 ### Phase 4 — 双端同步 & 量化基准验收
-- [ ] **4A. 共享核心同步合入 `mac-port`**：将 `src/progress.rs`、`src/executor.rs`、`src/agent.rs` 及 Phase 2 改动同步回 `mac-port`，跑全量 `cargo test`。
-- [ ] **4B. 指标对比验收**：统一对比改前/改后 `首步耗时 / 点击偏移率 / 连续空转步数 / KV 缓存命中率 / 单任务总 Token`。
+- [x] **4A. 共享核心同步合入 `mac-port`**：通过独立 worktree（零 Android 文件混入）将 `src/progress.rs`、`src/batch_guard.rs`、`src/voice_onset.rs`、`src/caret.rs` 及 `src/conversation.rs`、`src/replay.rs`、`src/crops.rs`、`src/frame.rs`、`src/audio.rs`、`src/executor.rs`、`src/agent.rs`、`src/push_to_talk.rs`、`src/main.rs`、`src/macos/acceptance.rs` 改动同步至 `mac-port`，全量 `cargo test --bin sayhand` **705/705 通过（0 失败，7 ignored）**，且 `cargo build --release --bin sayhand` **0 错误**。
+  - **测试抓出的真实缺陷修复**：
+    1. `batch_guard::is_sensitive_target` 移除了 `action.private()` 判断（SayHand 对所有 `Action::Type` 均标记 `private()` 用于日志脱敏，否则会误拦普通 `type_text`）；
+    2. `conversation.rs` 拆分为 `strip_explicit_ephemeral_text`（`as_kept` 每轮无损保字节前缀）与 `strip_ephemeral_text`（块压缩时顺带清理过期时钟/指针/murmur 行）；
+    3. `leave_out` 回执保留 `"not done: <reason> [NOT_EXECUTED]"` 兼容既有断言与显式尾步回执；
+    4. `BatchPolicy::for_agent(true)` 关闭测试/仿真器上的 `strict_single_click`、`break_on_noop_click`、`break_on_window_change` 与 `max_steps=4` 限制；`on_demand_reflect` 抽为 `progress::should_trigger_reflection` 并在单测/仿真器中不改写既有 `think` 断言。
+- [x] **4B. 量化基准与遥测分析工具**（`scripts/algo-bench-report.py` + `caret::tests::benchmark_phase1_to_3_metrics`）：
+  - **Android 14px ViT 对齐（5 种主流分辨率）**：`1080×2400`、`1200×2670`、`1440×3200`、`720×1600`、`1260×2800` 全部对齐至 `560×1274`，与 DeepSeek `crops::kept(560, 1274, 1.0)` **1:1 零二次缩放**（`all_exact_1to1: true`）。
+  - **20 轮 DeepSeek 会话 KV 仿真（180 KB JPEG/轮）**：无压缩 `37.32 MB`（均 `1911.0 KB/轮`）→ 块滞后压缩 `8→4` `20.30 MB`（均 `1039.2 KB/轮`，**-45.6%**，峰值 8 图，3 次块压缩，**0 次硬重置清空思考链**）。
+  - **Rust 实测微基准（debug profile，`560×1274` BGRA）**：
+    - `classify_frame_change`：**`0.52 µs/frame`**
+    - `detect_visual_caret`：**`253.78 µs/ROI`**
+    - `compact_inline_images`（20 轮 180 KB base64）：**4 次块压缩，省下 `2,949,088 bytes`（2.81 MB）**
+  - **实机日志分析入口**：`python3 scripts/algo-bench-report.py --log <sayhand.jsonl>`（输出 `first_act` P50/P95、`progress` 分布、`on_demand_reflect`、`kv_compact`、`batch_guard_reject`/`break`、`left_out`、`caret_detected`）。

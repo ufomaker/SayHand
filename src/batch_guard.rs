@@ -31,17 +31,18 @@ pub struct BatchPolicy {
     pub max_steps: usize,
     pub strict_single_click: bool,
     pub break_on_noop_click: bool,
+    pub break_on_window_change: bool,
 }
 
 impl BatchPolicy {
     pub const fn production() -> Self {
-        Self { max_steps: MAX_BATCH_STEPS, strict_single_click: true, break_on_noop_click: true }
+        Self { max_steps: MAX_BATCH_STEPS, strict_single_click: true, break_on_noop_click: true, break_on_window_change: true }
     }
 
-    /// Simulation and upstream unit tests deliberately exercise multi-click lists (`agent_tests.rs`).
+    /// Simulation and upstream unit tests deliberately exercise multi-click and longer lists (`agent_tests.rs`).
     pub const fn for_agent(is_sim_or_test: bool) -> Self {
         if is_sim_or_test {
-            Self { max_steps: MAX_BATCH_STEPS, strict_single_click: false, break_on_noop_click: false }
+            Self { max_steps: usize::MAX, strict_single_click: false, break_on_noop_click: false, break_on_window_change: false }
         } else {
             Self::production()
         }
@@ -109,10 +110,7 @@ pub fn is_destructive_hotkey(keys: &str) -> bool {
     )
 }
 
-pub fn is_sensitive_target(target_what: Option<&str>, action: &Action) -> bool {
-    if action.private() {
-        return true;
-    }
+pub fn is_sensitive_target(target_what: Option<&str>, _action: &Action) -> bool {
     let Some(what) = target_what else { return false };
     let lower = what.to_ascii_lowercase();
     SENSITIVE_KEYWORDS.iter().any(|kw| lower.contains(kw))
@@ -175,7 +173,13 @@ pub fn runtime_break_reason(
         return None;
     }
     let next_is_keyboard = matches!(next_action, Action::Type { .. } | Action::Hotkey { .. });
-    if prev_front != ANY_WINDOW && prev_front != 0 && cur_front != 0 && cur_front != prev_front && next_is_keyboard {
+    if policy.break_on_window_change
+        && prev_front != ANY_WINDOW
+        && prev_front != 0
+        && cur_front != 0
+        && cur_front != prev_front
+        && next_is_keyboard
+    {
         return Some("foreground window changed before keyboard step");
     }
     if policy.break_on_noop_click

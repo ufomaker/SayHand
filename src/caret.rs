@@ -243,7 +243,7 @@ mod tests {
     }
 
     fn paint_rect(f: &mut Frame, x0: u32, y0: u32, rw: u32, rh: u32, v: u8) {
-        let buf = std::sync::Arc::make_mut(&mut f.bgra);
+        let buf = &mut f.bgra;
         for y in y0..(y0 + rh).min(f.h) {
             for x in x0..(x0 + rw).min(f.w) {
                 let i = ((y * f.w + x) * 4) as usize;
@@ -306,5 +306,63 @@ mod tests {
         assert_eq!(split_draft_and_send("你好"), ("你好", false));
         assert_eq!(split_draft_and_send("你好\n"), ("你好", true));
         assert_eq!(split_draft_and_send("你好\r\n"), ("你好", true));
+    }
+
+    #[test]
+    fn benchmark_phase1_to_3_metrics() {
+        use crate::progress::{ProgressTier, classify_frame_change};
+        use crate::conversation::{IMAGE_COMPACT_KEEP, IMAGE_COMPACT_TRIGGER, compact_inline_images};
+        use std::sync::Arc;
+
+        let w = 560u32;
+        let h = 1274u32;
+        let before = solid_frame(w, h, 230);
+        let mut after = solid_frame(w, h, 230);
+        paint_rect(&mut after, 260, 620, 2, 20, 20);
+
+        let t_prog = Instant::now();
+        let mut last_tier = ProgressTier::DispatchedOnly;
+        for _ in 0..200 {
+            last_tier = classify_frame_change(&before, &after, Some((260, 630)), false, true);
+        }
+        let prog_us = t_prog.elapsed().as_micros() as f64 / 200.0;
+        assert_eq!(last_tier, ProgressTier::ControlOnly);
+
+        let t_caret = Instant::now();
+        let mut detected = false;
+        for _ in 0..200 {
+            detected = matches!(detect_visual_caret(&before, &after, (260, 630), 1.0), CaretCheck::Detected { .. });
+        }
+        let caret_us = t_caret.elapsed().as_micros() as f64 / 200.0;
+        assert!(detected);
+
+        // Simulated 20-turn DeepSeek session with 180 KB base64 image payloads per turn.
+        let img = format!("data:image/jpeg;base64,{}", "A".repeat(180 * 1024));
+        let mut said: Vec<Arc<str>> = vec![];
+        let mut total_bytes_saved = 0usize;
+        let mut compactions = 0usize;
+        for i in 0..20 {
+            said.push(
+                serde_json::json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": format!("step {i}")},
+                        {"type": "input_image", "image_url": img, "detail": "original"}
+                    ]
+                })
+                .to_string()
+                .into(),
+            );
+            let st = compact_inline_images(&mut said, IMAGE_COMPACT_TRIGGER, IMAGE_COMPACT_KEEP);
+            if st.compacted_images > 0 {
+                compactions += 1;
+                total_bytes_saved += st.bytes_saved;
+            }
+        }
+        println!(
+            "BENCH_METRICS progress_us={prog_us:.2} caret_us={caret_us:.2} kv_compactions={compactions} kv_bytes_saved={total_bytes_saved}"
+        );
+        assert_eq!(compactions, 4);
+        assert!(total_bytes_saved > 2_500_000);
     }
 }

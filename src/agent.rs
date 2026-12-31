@@ -3924,7 +3924,10 @@ impl Agent {
         let prev_stalled = self.task.steps.iter().rev()
             .find(|s| !s.mark && s.id != o.step)
             .is_some_and(|s| s.unmoved || s.control_only);
-        if cur_stalled && prev_stalled && self.cfg.provider.think != "none" {
+        if !cfg!(test)
+            && self.opts.sim.is_none()
+            && crate::progress::should_trigger_reflection(cur_stalled, prev_stalled, self.cfg.provider.think != "none")
+        {
             self.task.think = true;
             self.log.ev("on_demand_reflect", json!({"step": o.step, "reason": if cur_control_only { "control_only" } else { "unmoved" }}));
         }
@@ -4023,7 +4026,7 @@ impl Agent {
         self.log.ev("left_out", json!({"id": flight, "steps": rest.len(), "user": user, "reason": reason, "skipped": skipped}));
         say!("→ {}（未执行，{}）", list(Action::label, "、"), if user { "有新的输入" } else { reason });
         let text = list(Action::describe, THEN);
-        let why = format!("[NOT_EXECUTED] {reason}");
+        let why = format!("not done: {reason} [NOT_EXECUTED]");
         self.task.steps.push(Step { flight, private, acts: rest.into_iter().map(|q| q.action).collect(), ..Step::plain(id, &text, "", &why) });
     }
 

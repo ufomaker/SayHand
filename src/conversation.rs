@@ -119,6 +119,19 @@ pub fn compact_inline_images(said: &mut [Arc<str>], trigger: usize, keep: usize)
             }
         }
         if changed {
+            if let Some(arr) = v.get_mut("content").and_then(Value::as_array_mut) {
+                for part in arr.iter_mut() {
+                    let kind = part.get("type").and_then(Value::as_str);
+                    if matches!(kind, Some("input_text" | "text"))
+                        && let Some(text) = part.get("text").and_then(Value::as_str)
+                    {
+                        let cleaned = strip_ephemeral_text(text);
+                        if cleaned != text {
+                            part["text"] = Value::String(cleaned);
+                        }
+                    }
+                }
+            }
             let old_len = said[idx].len();
             let new_json = v.to_string();
             bytes_saved += old_len.saturating_sub(new_json.len());
@@ -128,7 +141,28 @@ pub fn compact_inline_images(said: &mut [Arc<str>], trigger: usize, keep: usize)
     CompactionStats { images_before: total, images_after: total.saturating_sub(compacted), compacted_images: compacted, bytes_saved }
 }
 
-/// Remove transient per-frame observation lines before committing a message into rolling history.
+/// Remove only explicit transient observation tag lines so normal turns stay byte-identical for KV prefix caching.
+pub fn strip_explicit_ephemeral_text(text: &str) -> String {
+    let is_explicit = |line: &str| {
+        let t = line.trim();
+        t.starts_with("[EPHEMERAL]") || t.starts_with("[OCR_HINT]") || t.starts_with("[TRANSIENT]")
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut first = true;
+    for line in text.split('\n') {
+        if is_explicit(line) {
+            continue;
+        }
+        if !first {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+        first = false;
+    }
+    kept
+}
+
+/// Remove explicit transient lines AND stale per-frame clock/pointer/murmur lines during block compaction.
 pub fn strip_ephemeral_text(text: &str) -> String {
     let is_ephemeral = |line: &str| {
         let t = line.trim();
@@ -206,7 +240,7 @@ fn as_kept(message: &mut Value) {
             if matches!(kind, Some("input_text" | "text"))
                 && let Some(text) = part.get("text").and_then(Value::as_str)
             {
-                let cleaned = strip_ephemeral_text(text);
+                let cleaned = strip_explicit_ephemeral_text(text);
                 if cleaned != text {
                     part["text"] = Value::String(cleaned);
                 }
@@ -917,9 +951,15 @@ pub mod tests {
         as_sent(&mut sent);
         assert_eq!(sent["content"][0]["text"].as_str().unwrap(), raw);
 
+        // as_kept strips only explicit transient tags so normal turns stay byte-identical for KV prefix reuse.
         let mut kept = json!({"role": "user", "content": [{"type": "input_text", "text": raw}]});
         as_kept(&mut kept);
-        let cleaned = kept["content"][0]["text"].as_str().unwrap();
-        assert_eq!(cleaned, "The user says: 打开微信\nclick(100, 200) -> done");
+        let cleaned_kept = kept["content"][0]["text"].as_str().unwrap();
+        assert!(!cleaned_kept.contains("[EPHEMERAL]") && !cleaned_kept.contains("[OCR_HINT]"));
+        assert!(cleaned_kept.contains("The user says: 打开微信") && cleaned_kept.contains("It is 2026-12-31"));
+
+        // Block compaction calls strip_ephemeral_text to also drop stale clock/pointer/murmur lines.
+        let cleaned_full = strip_ephemeral_text(raw);
+        assert_eq!(cleaned_full, "The user says: 打开微信\nclick(100, 200) -> done");
     }
 }
