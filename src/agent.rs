@@ -241,6 +241,8 @@ struct Step {
     point: Option<(i32, i32)>,
     /// Nothing on the screen was seen to change after it.
     unmoved: bool,
+    /// Only a compact popover/control near the click anchor changed.
+    control_only: bool,
     /// What it pressed, in the model's words.
     what: Option<String>,
     /// And whether that is small, so that it may well have been missed.
@@ -275,7 +277,7 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, small: false, words: None, acts: vec![], theirs: None }
+        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, control_only: false, what: None, small: false, words: None, acts: vec![], theirs: None }
     }
 
     /// From now on it is told with the places as they are on this picture.
@@ -3833,6 +3835,12 @@ impl Agent {
             st.result += "; enlarged, it was found a little beside the place you gave, and pressed there";
         }
         st.unmoved = o.kind == Kind::Done { changed: false } && ["click(", "double_click(", "right_click(", "wait(", "pause("].iter().any(|k| st.text.starts_with(k));
+        st.control_only = o.notes.progress == crate::progress::ProgressTier::ControlOnly;
+        if st.text.starts_with("scroll(") && o.kind == (Kind::Done { changed: false }) && st.result == "done" {
+            st.result = "done; screen did not scroll (may have reached the edge)".into();
+        }
+        let cur_stalled = st.unmoved || st.control_only;
+        let cur_control_only = st.control_only;
         // that much is known without looking: the taskbar has a place of its own
         let bar = st.what.as_ref().is_some_and(|w| w.contains("任务栏") || w.to_lowercase().contains("taskbar"));
         if let Some(side) = st.point.filter(|_| bar && st.result.starts_with(DONE) && !self.practice).and_then(|p| displays::beside((self.taskbar)(p)?, p)) {
@@ -3854,6 +3862,7 @@ impl Agent {
                 "after_last_word": o.started.map(since), "kept_moving": busy, "hurried": o.hurried, "rested": o.rested, "drifted": o.drifted, "times_here": times,
                 "waited_ms": o.notes.waited.map(|w| w.0.as_millis() as u64), "wait_over": o.notes.waited.map(|w| w.1.name()),
                 "changed_target": o.notes.recolored.map(|r| r.map(told_in_numbers)), "only_color": o.notes.recolored.map(|r| r[0].is_some_and(|r| r.only_color())),
+                "progress": o.notes.progress.as_str(),
                 "pressed": o.notes.pressed.map(|p| [p.0, p.1]), "why": match &o.kind { Kind::Stale((_, why)) => Some(*why), _ => None }}),
         );
         if let Some(v) = self.laps.done(o.step, o.started, o.acted) {
@@ -3877,6 +3886,13 @@ impl Agent {
         };
         say!("→ {}（{result}）", st.label);
         let news = format!("{}（{result}）", st.label);
+        let prev_stalled = self.task.steps.iter().rev()
+            .find(|s| !s.mark && s.id != o.step)
+            .is_some_and(|s| s.unmoved || s.control_only);
+        if cur_stalled && prev_stalled && self.cfg.provider.think != "none" {
+            self.task.think = true;
+            self.log.ev("on_demand_reflect", json!({"step": o.step, "reason": if cur_control_only { "control_only" } else { "unmoved" }}));
+        }
         self.tell(&news);
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
         let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;

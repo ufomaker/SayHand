@@ -52,6 +52,7 @@ mod overlay;
 mod phrases;
 mod pointer_lease;
 mod probe;
+mod progress;
 mod prompts;
 mod proxy;
 mod quota;

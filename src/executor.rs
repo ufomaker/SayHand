@@ -8,6 +8,7 @@ use crate::annotate::Watch;
 use crate::keys::{Combo, ENTER, TAB, modifier};
 use crate::pointer_lease::{Lease, Point};
 use crate::overlay::{Tip, way_in};
+use crate::progress::{ProgressTier, classify_frame_change};
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -204,6 +205,8 @@ pub struct Notes {
     pub waited: Option<(Duration, Over)>,
     /// The target had changed, so it was not pressed: how it had, in the area that is compared and in the inner half of it.
     pub recolored: Option<[Option<Recolored>; 2]>,
+    /// Three-tier visual progress classification (dispatched_only / control_only / substantive).
+    pub progress: ProgressTier,
 }
 
 pub struct Outcome {
@@ -867,6 +870,16 @@ impl Executor {
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
+                if let Some(ok) = self.body.open_app(&one_line(name)) {
+                    started.get_or_insert_with(Instant::now);
+                    self.last_press = Instant::now();
+                    if !ok && !self.practice {
+                        return Err(Kind::Failed(NO_NAME));
+                    }
+                    self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
+                    self.notes.progress = ProgressTier::Substantive;
+                    return Ok(true);
+                }
                 let front = self.body.foreground();
                 // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
                 if self.body.start_menu_open() {
@@ -946,12 +959,19 @@ impl Executor {
         }
         let moved = self.waited(t0, over);
         let (Some(b), Some(now)) = (before, self.store.latest()) else { return Ok(false) };
-        if moved && self.store.differs(&b, &now, self.last_press) {
+        let global_changed = moved && self.store.differs(&b, &now, self.last_press);
+        let anchor = self.notes.pressed.or(a.point());
+        let small = if global_changed {
+            false
+        } else {
+            // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
+            let near = anchor.map(|(x, y)| Rect::around(x, y, 120, 80));
+            self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE
+        };
+        self.notes.progress = classify_frame_change(&b, &now, anchor, global_changed, small);
+        if global_changed {
             return Ok(true);
         }
-        // a focus ring, a ticked box or a few typed letters are too small to count on the whole screen
-        let near = self.notes.pressed.or(a.point()).map(|(x, y)| Rect::around(x, y, 120, 80));
-        let small = self.store.changed_samples(&b, &now, self.last_press, near) >= SMALL_CHANGE;
         // what was meant for the start menu or the run box must not end up in the window that is still in front
         if opens && !moved && !small && !self.practice && self.generation.load(Ordering::Relaxed) == gen_ {
             return Err(Kind::Failed(NOTHING_OPENED));

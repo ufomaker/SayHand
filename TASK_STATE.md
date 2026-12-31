@@ -1,6 +1,22 @@
 # TASK_STATE
 
-## 当前状态（Android `android-port` `v1.0.35` / `versionCode=42` — 根治卡「连接中」/无障碍截图冻结/坐标未缩放，未推送）
+## 当前状态（Android `android-port` `v1.0.36` / `versionCode=43` — AirCue 借鉴优化 Phase 1 完成，未推送）
+- **长期优化计划**：已建立 [docs/ALGO_OPTIMIZATION_PLAN.md](docs/ALGO_OPTIMIZATION_PLAN.md)（4 阶段路线图，覆盖 DeepSeek + OpenAI 与 Android / macOS 共享核心）。
+- **Phase 1 已落地改动**：
+  1. **1A. Android 14px ViT Patch 对齐采集**：[SayHandAccessibilityService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/SayHandAccessibilityService.kt) 与 [ScreenCaptureService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/ScreenCaptureService.kt) 将 `maxEdge` 调为 `1274`（`91×14`），宽高对齐 `14px` 倍数且不放大，消除 DeepSeek 服务端二次缩放/padding 偏移。
+  2. **1B. 三态进展分类 + 紧凑弹窗空间掩码**：新增 [src/progress.rs](src/progress.rs)（并挂载至 `src/lib.rs` / `src/main.rs`），零堆分配 `20×10` 网格亮度采样区分 `dispatched_only` / `control_only`（邻近点击点 `≤38%×45%` 小弹窗且外围 `≥80%` 静默）/ `substantive`。
+  3. **1C. 同前缀按需单步反思 + 滚动触底诚实回执**：[src/agent.rs](src/agent.rs) 新增 `Step.control_only` 与 `progress` 日志字段；连续 2 步非标注动作处于 `unmoved || control_only` 时触发单步 `task.think = true`（不破 KV 前缀，记 `on_demand_reflect`）；`scroll` 无变化回执 `may have reached the edge`。
+  4. **1D. `Executor` 原生 `OpenApp` 直通**：[src/executor.rs](src/executor.rs) 优先调用 `InputSink::open_app`（Android 走 `AppLauncher` 秒开，桌面端返回 `None` 维持原逻辑）。
+  5. **升版**：[android/app/build.gradle.kts](android/app/build.gradle.kts) `versionCode=43`、`versionName="1.0.36"`。
+- **验证与产物**：
+  - `src/progress.rs` 独立测试运行：**`4 passed; 0 failed`**（`0.00s`）；
+  - `PROFILE=release ./scripts/build-android.sh` → **BUILD SUCCESSFUL**（47s）；
+  - Release APK：`dist/SayHand-1.0.36-android-arm64-release.apk`（**25M**，SHA-256 `d770292f79c79d080af4a4a371246b848119953932a91dc6026340186c2f7214`）。
+- **未推送远端**：`android-port` 含本次 `v1.0.36` 仅在本地，待确认是否推送并发送至 Muse，或继续推进 Phase 2（块滞后 KV 缓存压缩 + 5 重熔断微批 `[NOT_EXECUTED]`）。
+
+---
+
+## 历史状态（Android `android-port` `v1.0.35` / `versionCode=42` — 根治卡「连接中」/无障碍截图冻结/坐标未缩放，已推送 `724fb2e`）
 - **根因（针对真机 `v1.0.34` 反馈「黑色弹窗显示未连接账号」→「点完成后显示连接中且无法使用」）**：
   1. **无障碍截图首帧即冻结**：[src/android/capture.rs](src/android/capture.rs) `push_rgba_frame()` 错误地将 `g.capturing = true` 置位，导致推入 1 张无障碍截图后轮询线程误以为 MediaProjection 已在录屏，永久停止后续截图；`Agent::picture()` 因 `f.at < self.fresh` 永远返回 `None`，所有指令卡死或报「尚无画面」。
   2. **引擎状态永远卡在 `"starting"`（且引导锁未及时释放）**：[src/android/ball.rs](src/android/ball.rs) `Ball::told()` 缺少桌面端 `Front::Face => starting -> on` 切换；[src/android/runtime.rs](src/android/runtime.rs) `a.up()` 后未显式置 `Engine::On`；[src/android/settings_window.rs](src/android/settings_window.rs) 连上账号后未提前解除 `guiding` 锁；[FloatingBallService.kt](android/app/src/main/kotlin/com/ufomaker/sayhand/FloatingBallService.kt) 将 `starting`/`off` 一律显示为「待设置 · 未连接账号」。

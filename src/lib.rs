@@ -99,6 +99,8 @@ mod pointer_lease;
 #[cfg(target_os = "android")]
 mod probe;
 #[cfg(target_os = "android")]
+mod progress;
+#[cfg(target_os = "android")]
 mod prompts;
 #[cfg(target_os = "android")]
 mod proxy;

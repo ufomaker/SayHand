@@ -519,15 +519,23 @@ class SayHandAccessibilityService : AccessibilityService() {
                             }
                             val origW = softBitmap.width
                             val origH = softBitmap.height
-                            val maxEdge = 1280f
-                            val scale = if (max(origW, origH) > 1280) {
+                            val maxEdge = 1274f // 91 * 14: ViT patch-aligned for DeepSeek/OpenAI
+                            val scale = if (max(origW, origH) > 1274) {
                                 maxEdge / max(origW, origH).toFloat()
                             } else {
                                 1f
                             }
-                            val outBitmap = if (scale < 1f) {
-                                val nw = ((origW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
-                                val nh = ((origH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+                            val nw = if (scale < 1f) {
+                                ((origW * scale) / 14f).roundToInt().coerceAtLeast(1) * 14
+                            } else {
+                                (origW / 14).coerceAtLeast(1) * 14
+                            }
+                            val nh = if (scale < 1f) {
+                                ((origH * scale) / 14f).roundToInt().coerceAtLeast(1) * 14
+                            } else {
+                                (origH / 14).coerceAtLeast(1) * 14
+                            }
+                            val outBitmap = if (nw != origW || nh != origH) {
                                 Bitmap.createScaledBitmap(softBitmap, nw, nh, true).also {
                                     scaledBitmap = it
                                 }

@@ -150,8 +150,16 @@ class ScreenCaptureService : Service() {
         } else {
             1f
         }
-        val capW = ((rawW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
-        val capH = ((rawH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+        val capW = if (scale < 1f) {
+            ((rawW * scale) / 14f).roundToInt().coerceAtLeast(1) * 14
+        } else {
+            (rawW / 14).coerceAtLeast(1) * 14
+        }
+        val capH = if (scale < 1f) {
+            ((rawH * scale) / 14f).roundToInt().coerceAtLeast(1) * 14
+        } else {
+            (rawH / 14).coerceAtLeast(1) * 14
+        }
         return Triple(capW, capH, dpi)
     }
 
@@ -471,7 +479,7 @@ class ScreenCaptureService : Service() {
 
         private const val CHANNEL_ID = "sayhand_screen_capture"
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_CAPTURE_EDGE = 1280
+        private const val MAX_CAPTURE_EDGE = 1274 // 91 * 14: ViT patch-aligned for DeepSeek/OpenAI
         private const val MIN_FRAME_INTERVAL_MS = 80L // ~12.5 fps max when screen changes; zero extra CPU when static
         private const val STATIC_KEEPALIVE_MS = 1_000L // Joyride FrameKeepalive interval
 
