@@ -17,17 +17,22 @@ object SubtitleStyle {
     private const val KEY_BG_OPACITY = "style_bg_opacity"
     private const val KEY_ALWAYS_VISIBLE = "style_always_visible"
     private const val KEY_LIGHT_V2_MIGRATED = "style_light_v2_migrated"
+    private const val KEY_DARK_V3_MIGRATED = "style_dark_v3_migrated"
 
     const val MIN_FONT_SIZE_SP = 10f
     const val MAX_FONT_SIZE_SP = 28f
     const val DEFAULT_FONT_SIZE_SP = 13f
-    const val DEFAULT_TEXT_COLOR_HEX = "#0F172A"
-    const val DEFAULT_BG_COLOR_HEX = "#FFFFFF"
-    const val DEFAULT_BG_OPACITY = 85 // 0..100 (window alpha itself is capped at <=0.79 for touch-through)
+    const val DEFAULT_TEXT_COLOR_HEX = "#F8FAFC"
+    const val DEFAULT_BG_COLOR_HEX = "#111827"
+    const val DEFAULT_BG_OPACITY = 95 // 0..100 (window alpha itself is capped at <=0.79 for touch-through)
 
     private const val LEGACY_TEXT_COLOR_HEX = "#F1F5F9"
     private const val LEGACY_BG_COLOR_HEX = "#0B1018"
     private const val LEGACY_BG_OPACITY = 55
+
+    private const val PREV_LIGHT_TEXT_COLOR_HEX = "#0F172A"
+    private const val PREV_LIGHT_BG_COLOR_HEX = "#FFFFFF"
+    private const val PREV_LIGHT_BG_OPACITY = 85
 
     data class Config(
         val fontSizeSp: Float = DEFAULT_FONT_SIZE_SP,
@@ -119,9 +124,12 @@ object SubtitleStyle {
         val fontSize = prefs.getFloat(KEY_FONT_SIZE_SP, DEFAULT_FONT_SIZE_SP).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
         val alwaysVisible = prefs.getBoolean(KEY_ALWAYS_VISIBLE, false)
 
-        // One-time gentle migration if the user was still on untouched legacy dark defaults.
-        if (!prefs.getBoolean(KEY_LIGHT_V2_MIGRATED, false)) {
-            if (textHex == LEGACY_TEXT_COLOR_HEX && bgHex == LEGACY_BG_COLOR_HEX && bgOp == LEGACY_BG_OPACITY) {
+        // One-time gentle migration from untouched prior defaults to high-contrast dark slate card
+        // (far more legible over bright white pages under Android 12+ 0.79f touch-through alpha cap).
+        if (!prefs.getBoolean(KEY_DARK_V3_MIGRATED, false)) {
+            val isUntouchedLegacy = textHex == LEGACY_TEXT_COLOR_HEX && bgHex == LEGACY_BG_COLOR_HEX && bgOp == LEGACY_BG_OPACITY
+            val isUntouchedLight = textHex == PREV_LIGHT_TEXT_COLOR_HEX && bgHex == PREV_LIGHT_BG_COLOR_HEX && bgOp == PREV_LIGHT_BG_OPACITY
+            if (isUntouchedLegacy || isUntouchedLight) {
                 textHex = DEFAULT_TEXT_COLOR_HEX
                 bgHex = DEFAULT_BG_COLOR_HEX
                 bgOp = DEFAULT_BG_OPACITY
@@ -130,9 +138,13 @@ object SubtitleStyle {
                     .putString(KEY_BG_COLOR, bgHex)
                     .putInt(KEY_BG_OPACITY, bgOp)
                     .putBoolean(KEY_LIGHT_V2_MIGRATED, true)
+                    .putBoolean(KEY_DARK_V3_MIGRATED, true)
                     .apply()
             } else {
-                prefs.edit().putBoolean(KEY_LIGHT_V2_MIGRATED, true).apply()
+                prefs.edit()
+                    .putBoolean(KEY_LIGHT_V2_MIGRATED, true)
+                    .putBoolean(KEY_DARK_V3_MIGRATED, true)
+                    .apply()
             }
         }
 
@@ -164,6 +176,7 @@ object SubtitleStyle {
             .putInt(KEY_BG_OPACITY, clean.bgOpacity)
             .putBoolean(KEY_ALWAYS_VISIBLE, clean.alwaysVisible)
             .putBoolean(KEY_LIGHT_V2_MIGRATED, true)
+            .putBoolean(KEY_DARK_V3_MIGRATED, true)
             .apply()
         val targets = synchronized(listeners) { listeners.toList() }
         if (targets.isNotEmpty()) {

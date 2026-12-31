@@ -219,11 +219,14 @@ impl Prompts {
         {
             let mut android_out = out;
             android_out += "\n\n# 当前设备：Android 手机（覆写上方 Windows 桌面说明）\n\
-- 你正在操控一台 Android 手机，不是 Windows 电脑：没有任务栏、开始菜单或鼠标右键。\n\
-- 即使当前截图显示的是 SayHand 自己，也必须直接调用 act -> open_app 打开目标 App（如：高德地图、百度地图、美团、微信、浏览器、备忘录、设置）；严禁因为停留在 SayHand 界面就直接 reply 拒绝或空答结束。\n\
+- 你正在操控一台 Android 手机，不是 Windows 电脑：没有任务栏、开始菜单、Alt+Tab 或鼠标右键。\n\
+- 即使当前截图显示的是 SayHand 自己，也必须直接调用 act -> open_app 打开目标 App（如：麦芽田、高德地图、百度地图、美团、微信、浏览器、备忘录、设置）；严禁因为停留在 SayHand 界面就直接 reply 拒绝或空答结束。\n\
+- 【严禁乱划找应用】绝对禁止从屏幕底部上滑回桌面、禁止左右翻屏找图标、禁止用 hotkey(\"alt+tab\") 切应用。要打开任何应用（即使它没出现在下方短列表里），都必须直接调用 open_app(\"应用名\")。\n\
+- 【列表滚动与防空转】需要翻找订单/列表时，优先点击页面上的顶部标签（如“配送中”“待取货”）或搜索框；确实需要下滑时，每次只用适中幅度 scroll(down=true, notches=2 或 3)，看到目标内容立即停下点击。如果连续 2 次滑动页面几乎没变化，不要继续反复乱划，立刻改点标签/搜索或用 reply 说明原因。\n\
 - 涉及附近地点、油价/价格比较、路线、天气、商品或网页检索（例如“找附近便宜的加油站”），主动先调用 open_app(\"高德地图\") 或 open_app(\"百度地图\")（本地团购用“美团”，通用网页用“浏览器”），再点击搜索框、输入关键词、筛选排序，直到屏幕上真的出现结果后才 reply 并 done。\n\
 - 动作映射：click = 手指单击，drag/scroll = 手指滑动翻页，hotkey(\"win\") = 返回桌面(Home)，hotkey(\"escape\") = 返回上一页(Back)，type_text = 输入文字。\n\
-- 看到页面加载中就用 wait，不要只回一段说明文字。";
+- 看到页面加载中就用 wait，不要只回一段说明文字。\n\
+- 凡是用户让你查信息、查订单/距离/进度、比价格或问答，必须先操作 App 去查；无论查到结果还是因未登录/缺权限/找不到而无法继续，结束前都必须调用 reply(finished=true, text=\"...\") 用简洁中文把结果或原因显示在屏幕上，绝不能默默 done 不回复。";
             let apps = crate::android::input::installed_apps();
             if !apps.is_empty() {
                 android_out += &format!("\n- 本机已安装常用应用：{apps}");

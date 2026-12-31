@@ -880,6 +880,12 @@ impl Executor {
                     if !ok && !self.practice {
                         return Err(Kind::Failed(NO_NAME));
                     }
+                    #[cfg(target_os = "android")]
+                    if !crate::capture::stats().capturing {
+                        let gone = || self.generation.load(Ordering::Relaxed) != gen_;
+                        nap(350);
+                        crate::capture::wait_for_fresh_frame_after(self.last_press, Duration::from_millis(1400), gone);
+                    }
                     self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
                     self.notes.progress = ProgressTier::Substantive;
                     return Ok(true);
@@ -948,6 +954,13 @@ impl Executor {
             return Ok(false);
         }
         let gone = || self.generation.load(Ordering::Relaxed) != gen_;
+        #[cfg(target_os = "android")]
+        if !crate::capture::stats().capturing && !matches!(a, Action::Hold { .. } | Action::Move { .. }) {
+            // Allow the app animation to start before polling Accessibility `takeScreenshot`,
+            // ensuring FrameStore holds a post-action frame instead of the pre-action one.
+            nap(180);
+            crate::capture::wait_for_fresh_frame_after(self.last_press, Duration::from_millis(1350), gone);
+        }
         let next = || if whole { self.next.get() } else { 0 };
         let t0 = Instant::now();
         let mut over = self.store.wait(self.last_press, self.settle, || gone() || next() != 0);
@@ -1113,6 +1126,15 @@ impl Executor {
             }
             Action::Drag { to, .. } => self.drag(gen_, *to)?,
             Action::Scroll { down, notches, .. } => {
+                #[cfg(target_os = "android")]
+                {
+                    let n = (*notches).clamp(1, 10) as i32;
+                    self.live(gen_)?;
+                    self.last_press = Instant::now();
+                    Self::sent(self.body.wheel(if *down { -n } else { n }))?;
+                    nap(120);
+                }
+                #[cfg(not(target_os = "android"))]
                 for _ in 0..*notches {
                     self.live(gen_)?;
                     self.last_press = Instant::now();

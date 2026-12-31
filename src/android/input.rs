@@ -281,6 +281,37 @@ impl AndroidInput {
     }
 }
 
+fn scroll_swipe_segment(
+    x: i32,
+    y: i32,
+    delta: i32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (i32, i32, i32, i32) {
+    let fw = if frame_w > 0 { frame_w as i32 } else { 576 };
+    let fh = if frame_h > 0 { frame_h as i32 } else { 1280 };
+    let notches = delta.unsigned_abs().clamp(1, 10) as f64;
+    let frac = (0.20 + 0.08 * (notches - 1.0)).min(0.56);
+    let dist = (fh as f64 * frac).round() as i32;
+    let min_x = (fw as f64 * 0.15).round() as i32;
+    let max_x = (fw as f64 * 0.85).round() as i32;
+    let min_y = (fh as f64 * 0.18).round() as i32;
+    let max_y = (fh as f64 * 0.80).round() as i32;
+    let sx = x.clamp(min_x, max_x.max(min_x));
+    let safe_span = (max_y - min_y).max(1);
+    let clamped_dist = dist.min(safe_span);
+    let center = y.clamp(min_y + clamped_dist / 2, max_y - clamped_dist / 2);
+    let y_high = (center - clamped_dist / 2).clamp(min_y, max_y);
+    let y_low = (y_high + clamped_dist).clamp(min_y, max_y);
+    if delta < 0 {
+        // Scroll down (reveal content below): swipe finger UP.
+        (sx, y_low, sx, y_high)
+    } else {
+        // Scroll up (reveal content above): swipe finger DOWN.
+        (sx, y_high, sx, y_low)
+    }
+}
+
 impl InputSink for AndroidInput {
     fn cursor(&self) -> (i32, i32) {
         self.pos
@@ -349,11 +380,9 @@ impl InputSink for AndroidInput {
     fn wheel(&mut self, delta: i32) -> bool {
         self.flush_text();
         crate::ball::set_action_label("滚动");
-        let (x, y) = self.pos;
-        let dy = if delta > 0 { 360 } else { -360 };
-        let y0 = (y - dy / 2).max(120);
-        let y1 = (y + dy / 2).max(120);
-        dispatch_swipe(x, y0, x, y1, 260)
+        let cs = crate::capture::stats();
+        let (x0, y0, x1, y1) = scroll_swipe_segment(self.pos.0, self.pos.1, delta, cs.last_w, cs.last_h);
+        dispatch_swipe(x0, y0, x1, y1, 340)
     }
 
     fn foreground(&self) -> u64 {
@@ -393,5 +422,23 @@ mod tests {
         assert_eq!(scale_coords(300, 700, 1200, 2670, 1200, 2670), (300, 700));
         assert_eq!(scale_coords(300, 700, 0, 1280, 1200, 2670), (300, 700));
         assert_eq!(scale_coords(300, 700, 576, 1280, 0, 2670), (300, 700));
+    }
+
+    #[test]
+    fn scroll_swipe_stays_in_safe_zone_and_scales_with_notches() {
+        let (x0, y0, x1, y1) = scroll_swipe_segment(10, 1260, -1, 576, 1280);
+        assert_eq!(x0, x1);
+        assert!(x0 >= 86 && x0 <= 490, "x={x0} must stay inside safe horizontal band");
+        assert!(y0 > y1, "scroll down must swipe up (y0={y0} -> y1={y1})");
+        assert!(y1 >= 230 && y0 <= 1024, "y segment ({y0}->{y1}) must avoid status/gesture bars");
+        let d1 = y0 - y1;
+
+        let (_, y0_3, _, y1_3) = scroll_swipe_segment(288, 640, -3, 576, 1280);
+        let d3 = y0_3 - y1_3;
+        assert!(d3 > d1, "notches=3 ({d3}) should scroll further than notches=1 ({d1})");
+        assert!(d3 <= (1280.0 * 0.57) as i32, "single swipe ({d3}) must not overshoot multiple screens");
+
+        let (_, uy0, _, uy1) = scroll_swipe_segment(288, 640, 2, 576, 1280);
+        assert!(uy0 < uy1, "scroll up must swipe down (uy0={uy0} -> uy1={uy1})");
     }
 }

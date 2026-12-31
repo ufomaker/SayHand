@@ -411,8 +411,8 @@ class SubtitleOverlay(
             isLongClickable = false
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D9FFFFFF"))
-                setStroke(dp(1), Color.parseColor("#99CBD5E1"))
+                setColor(Color.parseColor("#F2111827"))
+                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
                 cornerRadius = dp(12).toFloat()
             }
         }
@@ -421,7 +421,7 @@ class SubtitleOverlay(
             isClickable = false
             isFocusable = false
             isLongClickable = false
-            maxLines = 3
+            maxLines = 6
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(SayHandTheme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, SubtitleStyle.DEFAULT_FONT_SIZE_SP)
@@ -472,7 +472,7 @@ class SubtitleOverlay(
         lastRenderedKey = key
 
         val lightBg = currentStyle.isLightBackground
-        val tagReply = if (lightBg) Color.parseColor("#047857") else Color.parseColor("#6EE7B7")
+        val tagReply = if (lightBg) Color.parseColor("#047857") else Color.parseColor("#4ADE80")
         val tagConfirm = if (lightBg) Color.parseColor("#B45309") else Color.parseColor("#FDE68A")
         val bodyError = if (lightBg) Color.parseColor("#991B1B") else Color.parseColor("#FFE4E6")
         val placeholderColor = if (lightBg) Color.parseColor("#64748B") else Color.parseColor("#CBD5E1")
@@ -491,6 +491,14 @@ class SubtitleOverlay(
             val prefix = "需确认 · "
             sb.append(prefix)
             sb.setSpan(ForegroundColorSpan(tagConfirm), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(StyleSpan(Typeface.BOLD), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val bodyStart = sb.length
+            sb.append(current.text)
+            sb.setSpan(ForegroundColorSpan(currentStyle.textColor), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else if (current.kind == SubtitleStore.Kind.REPLY && !current.isError) {
+            val prefix = "AI 回复 · "
+            sb.append(prefix)
+            sb.setSpan(ForegroundColorSpan(tagReply), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(StyleSpan(Typeface.BOLD), 0, prefix.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             val bodyStart = sb.length
             sb.append(current.text)
@@ -544,9 +552,9 @@ class SubtitleOverlay(
         private const val HANDLE_H_DP = 28
         private const val HANDLE_GAP_DP = 5
         private const val MIN_HEIGHT_DP = 32
-        private const val MAX_BODY_HEIGHT_DP = 76
+        private const val MAX_BODY_HEIGHT_DP = 160
         private const val DEFAULT_BOTTOM_OFFSET_DP = 165
-        private const val IDLE_HIDE_REPLY_MS = 5_000L
-        private const val IDLE_HIDE_ALERT_MS = 8_000L
+        private const val IDLE_HIDE_REPLY_MS = 18_000L
+        private const val IDLE_HIDE_ALERT_MS = 18_000L
     }
 }

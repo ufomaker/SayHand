@@ -410,8 +410,14 @@ object AppLauncher {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return null
 
-        // 1. Exact label match
-        apps.firstOrNull { it.labelLower == q }?.let { return it }
+        // 1. Canonical built-in alias package match first (prevents disguised apps such as
+        //    renamed Magisk labeled "Settings" from hijacking com.android.settings).
+        val aliasPkgs = ALIAS_PACKAGES[q]
+        if (aliasPkgs != null) {
+            for (pkg in aliasPkgs) {
+                apps.firstOrNull { it.pkg.equals(pkg, ignoreCase = true) }?.let { return it }
+            }
+        }
 
         // 2. Default system browser when user asks for "浏览器" / "browser"
         if (q == "浏览器" || q == "browser") {
@@ -420,13 +426,8 @@ object AppLauncher {
             }
         }
 
-        // 3. Built-in alias package match
-        val aliasPkgs = ALIAS_PACKAGES[q]
-        if (aliasPkgs != null) {
-            for (pkg in aliasPkgs) {
-                apps.firstOrNull { it.pkg.equals(pkg, ignoreCase = true) }?.let { return it }
-            }
-        }
+        // 3. Exact label match
+        apps.firstOrNull { it.labelLower == q }?.let { return it }
 
         // 4. Label contains query (prefer shortest label)
         apps.filter { it.labelLower.contains(q) }
@@ -441,10 +442,11 @@ object AppLauncher {
         return null
     }
 
-    fun getTopLaunchableAppNames(context: Context, maxCount: Int = 36): List<String> {
+    fun getTopLaunchableAppNames(context: Context, maxCount: Int = 80): List<String> {
         val apps = loadLaunchableApps(context, forceRefresh = false)
         val result = mutableListOf<String>()
         val seen = HashSet<String>()
+        val pm = context.packageManager
         for (alias in ALIAS_PACKAGES.keys) {
             val target = findBestApp(context, alias, apps) ?: continue
             val display = if (alias.length >= 2) alias else target.label
@@ -454,8 +456,15 @@ object AppLauncher {
                 if (result.size >= maxCount) return result
             }
         }
-        for (app in apps) {
-            if (app.label.length in 2..12 && seen.add(app.labelLower)) {
+        // Prioritize third-party user-installed apps (e.g. 麦芽田) before extra system tools.
+        val (userApps, sysApps) = apps.partition { app ->
+            runCatching {
+                val ai = pm.getApplicationInfo(app.pkg, 0)
+                (ai.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0
+            }.getOrDefault(false)
+        }
+        for (app in userApps + sysApps) {
+            if (app.label.length in 2..14 && seen.add(app.labelLower)) {
                 result.add(app.label)
                 if (result.size >= maxCount) break
             }

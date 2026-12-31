@@ -13,6 +13,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -413,12 +416,20 @@ class AnnotationOverlay(
         private fun drawLabelPill(canvas: Canvas, text: String, anchorX: Float, anchorY: Float, accent: Int, alpha: Float) {
             val padX = dp(10f)
             val padY = dp(6f)
-            val tw = textPaint.measureText(text)
-            val fm = textPaint.fontMetrics
-            val th = fm.descent - fm.ascent
-            val w = tw + padX * 2f
-            val h = th + padY * 2f
             val (sw, sh, _) = SayHandCore.getScreenMetrics(context)
+            val maxTextW = max(dp(120f), sw - dp(48f) - padX * 2f).toInt()
+            val tp = TextPaint(textPaint)
+            val layout = StaticLayout.Builder.obtain(text, 0, text.length, tp, maxTextW)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(dp(2f), 1f)
+                .setIncludePad(false)
+                .build()
+            var maxLineW = 0f
+            for (i in 0 until layout.lineCount) {
+                maxLineW = max(maxLineW, layout.getLineWidth(i))
+            }
+            val w = maxLineW + padX * 2f
+            val h = layout.height + padY * 2f
             val left = (anchorX - w * 0.5f).coerceIn(dp(12f), max(dp(12f), sw - w - dp(12f)))
             val top = (anchorY - h * 0.5f).coerceIn(dp(36f), max(dp(36f), sh - h - dp(36f)))
             textRect.set(left, top, left + w, top + h)
@@ -431,8 +442,11 @@ class AnnotationOverlay(
             strokePaint.color = Color.argb((a255 * 0.85f).toInt(), Color.red(accent), Color.green(accent), Color.blue(accent))
             canvas.drawRoundRect(textRect, dp(10f), dp(10f), strokePaint)
 
-            textPaint.color = Color.argb(a255, 15, 23, 42)
-            canvas.drawText(text, left + padX, top + padY - fm.ascent, textPaint)
+            tp.color = Color.argb(a255, 15, 23, 42)
+            canvas.save()
+            canvas.translate(left + padX, top + padY)
+            layout.draw(canvas)
+            canvas.restore()
         }
     }
 

@@ -3492,6 +3492,10 @@ impl Agent {
             self.we_said(text);
         }
         if result.starts_with("failed") { say!("→ {label}（失败）") } else if let Action::Reply { text, .. } = &a { say!("→ 回复：{}", text.trim()) } else { say!("→ {label}") }
+        #[cfg(target_os = "android")]
+        if whole && let Action::Reply { text, .. } = &a && !result.starts_with("failed") {
+            crate::ball::set_reply_text(text);
+        }
         let words = if let Action::Reply { text, .. } = &a && !result.starts_with("failed") { Some(text.clone()) } else { None };
         self.task.steps.push(Step { flight, private: a.private(), mark: true, made, words, call: call.unwrap_or_default(), ..Step::plain(id, &a.describe(), &label, result) });
         (self.task.engaged, self.task.touched) = (true, Instant::now());

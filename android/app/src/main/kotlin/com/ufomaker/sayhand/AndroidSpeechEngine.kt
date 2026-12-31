@@ -438,6 +438,9 @@ class AndroidSpeechEngine(
         if (cleaned.isEmpty()) return
         LiveSpeechStore.onFinal(cleaned)
         if (!isInstantStopPhrase(cleaned)) {
+            if (android.provider.Settings.canDrawOverlays(context) && !FloatingBallService.isRunning) {
+                FloatingBallService.start(context)
+            }
             if (AppLauncher.tryHandleLocalFastCommand(context, cleaned)) {
                 Log.i(TAG, "0-LLM local fast command handled len=${cleaned.length}")
                 return

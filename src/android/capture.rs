@@ -88,6 +88,30 @@ pub fn request_fresh_if_needed(max_age: std::time::Duration) {
     });
 }
 
+/// When MediaProjection is inactive (Accessibility `takeScreenshot`-only mode), wait until
+/// a fresh frame captured strictly after `after` lands in `FrameStore` (or `max_wait` elapses).
+/// Prevents `executor.rs` from comparing or sending the stale pre-action screenshot.
+pub fn wait_for_fresh_frame_after(
+    after: Instant,
+    max_wait: std::time::Duration,
+    abort: impl Fn() -> bool,
+) -> bool {
+    if stats().capturing {
+        return true;
+    }
+    let start = Instant::now();
+    loop {
+        if frame_store().latest().is_some_and(|f| f.at > after) {
+            return true;
+        }
+        if abort() || start.elapsed() >= max_wait {
+            return false;
+        }
+        request_fresh_if_needed(std::time::Duration::from_millis(180));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CaptureStats {
     pub frames_pushed: u64,

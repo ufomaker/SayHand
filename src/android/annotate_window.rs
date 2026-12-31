@@ -49,17 +49,15 @@ impl Painter for Canvas {
             crate::android::input::annotate_json(&json!({"clear": true}).to_string());
             return Ok(());
         }
-        let mut latest_text: Option<&str> = None;
         for (idx, d) in draws.iter().enumerate() {
             match d {
                 Draw::Text { area, text, .. } | Draw::Writing { area, text, .. } => {
                     let t = text.trim();
                     if !t.is_empty() {
-                        latest_text = Some(t);
                         crate::android::input::annotate_json(
                             &json!({
                                 "id": format!("txt_{idx}"),
-                                "shape": "label",
+                                "shape": "text",
                                 "x0": area[0],
                                 "y0": area[1],
                                 "x1": area[2],
@@ -102,9 +100,6 @@ impl Painter for Canvas {
                 }
                 _ => {}
             }
-        }
-        if let Some(t) = latest_text {
-            crate::ball::set_reply_text(t);
         }
         Ok(())
     }

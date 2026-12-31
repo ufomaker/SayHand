@@ -102,12 +102,27 @@ object SayHandCore {
             SayHandActionBridge.setAppContext(appCtx)
             val (w, h, dpi) = getScreenMetrics(appCtx)
             nativeSetDisplayInfo(w, h, dpi)
-            val apps = runCatching { AppLauncher.getTopLaunchableAppNames(appCtx, 32).joinToString("、") }.getOrDefault("")
+            val apps = runCatching { AppLauncher.getTopLaunchableAppNames(appCtx, 80).joinToString("、") }.getOrDefault("")
             if (apps.isNotEmpty()) {
                 nativeSetInstalledApps(apps)
             }
+            seedPresetKeyIfMissing(appCtx)
             nativeInit(appCtx.filesDir.absolutePath)
             nativeSetHotkeyLabel(HotkeyPrefs.displayLabel(appCtx))
+        }
+    }
+
+    private fun seedPresetKeyIfMissing(appCtx: Context) {
+        val preset = BuildConfig.DEFAULT_OFFICIAL_OPENAI_KEY
+        if (preset.isBlank()) return
+        val envFile = java.io.File(appCtx.filesDir, ".env")
+        if (envFile.exists()) return
+        runCatching {
+            envFile.writeText("OPENAI_API_KEY=$preset\n", Charsets.UTF_8)
+            envFile.setReadable(false, false)
+            envFile.setReadable(true, true)
+            envFile.setWritable(false, false)
+            envFile.setWritable(true, true)
         }
     }
 

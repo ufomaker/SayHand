@@ -550,6 +550,9 @@ class MainActivity : Activity() {
                 if (txt.isNotEmpty()) {
                     SubtitleStore.clear()
                     LiveSpeechStore.onFinal(txt)
+                    if (Settings.canDrawOverlays(this) && !FloatingBallService.isRunning) {
+                        FloatingBallService.start(this)
+                    }
                     if (!AppLauncher.tryHandleLocalFastCommand(this, txt) && SayHandCore.isLoaded) {
                         SayHandCore.nativeSendText(txt)
                     }
