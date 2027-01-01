@@ -1,6 +1,6 @@
 //! Click accuracy and latency on still test pages, through the same request code the real loop uses.
 use crate::action::Action;
-use crate::config::{Api, Config};
+use crate::config::Config;
 use crate::conversation::Line;
 use crate::wire::Service;
 use crate::vision::{Ask, Vision, ModelEv, client};
@@ -27,7 +27,7 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
     let ledger = Ledger::open(&logs.join("costs.jsonl"), cfg.budget.for_tests(), cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = client()?;
     let line = service.map(|s| Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(Some(s)));
-    let vision = Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api != Api::OpenAi, twice: cfg.provider.second_look, ..Case::default() }, line };
+    let vision = Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: !cfg.provider.api.traits().aims, twice: cfg.provider.second_look, words: cfg.provider.by_words, ..Case::default() }, line };
     let mut sent = (0, 0);
     let mut closer = 0;
     vision.warm().await;
@@ -63,7 +63,7 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
                 ModelEv::Failed(e) => error = Some(e),
                 _ => {}
             };
-            vision.ask(Ask { frame: Some(frame.clone()), size: sent, ..Ask::quick(text, (false, false)) }, hold, on).await;
+            vision.ask(Ask::about(frame.clone(), sent, text), hold, on).await;
             n += 1;
             let b: Vec<f64> = t["box"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
             let hit = matches!(got, Some(Action::Click { .. }))
@@ -76,7 +76,7 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
             log.ev("bench", json!({"page": page, "key": t["key"], "ms": first.map(|f| f.0), "point": first.map(|f| f.1), "aimed": aimed, "box": b, "hit": hit, "target": what,
                 "action": got.as_ref().map(Action::describe), "error": error, "usage": used}));
             if !hit {
-                println!("未命中：{page}/{} {instr} -> {:?} {:?} 目标 {b:?} {}", t["key"], got.map(|g| g.describe()), first, error.unwrap_or_default());
+                println!("miss: {page}/{} {instr} -> {:?} {:?} 目标 {b:?} {}", t["key"], got.map(|g| g.describe()), first, error.unwrap_or_default());
             }
         }
     }

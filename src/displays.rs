@@ -79,8 +79,7 @@ pub fn list() -> Vec<Display> {
 }
 
 /// Windows that belong to no display in particular: the desktop itself and the taskbars.
-#[cfg(windows)]
-fn spans_all(class: &str) -> bool {
+pub fn spans_all(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
@@ -205,7 +204,8 @@ fn side(d: &Display, of: &Display) -> &'static str {
 }
 
 /// One line for the model. Empty with a single display, so that nothing changes there.
-pub fn layout(displays: &[Display], now: usize) -> String {
+/// `keys`: the display of the window that has the keyboard, if it is another one.
+pub fn layout(displays: &[Display], now: usize, keys: Option<usize>) -> String {
     if displays.len() < 2 {
         return String::new();
     }
@@ -219,8 +219,9 @@ pub fn layout(displays: &[Display], now: usize) -> String {
         }
         parts.push(s);
     }
+    let keys = keys.map_or(String::new(), |k| format!(" The window in front is on screen {}, so keys and text go there and not to what you see: before you type anything here, click into the window you mean.", k + 1));
     format!(
-        "Screens: {}. You see screen {}. Windows can open on any screen; if what you need is not on this one, call switch_display.",
+        "Screens: {}. You see screen {}. Windows can open on any screen; if what you need is not on this one, call switch_display.{keys}",
         parts.join("; "),
         now + 1
     )
@@ -321,6 +322,14 @@ impl View {
         self.follow(now.window, now.on)
     }
 
+    /// The display of the window in front, if another one is looked at and that window is no news: somebody chose to look away from it. Whatever
+    /// is typed goes there all the same.
+    pub fn keys_elsewhere(&self, now: Front) -> Option<usize> {
+        let known = *self.seen.lock().unwrap() == Some((now.window, now.on));
+        let came = self.after_ours.lock().unwrap().came == Some(now.window);
+        now.on.filter(|&d| (known || came) && d != self.want())
+    }
+
     /// Moves the view when the window in front or its display changed.
     pub fn follow(&self, fg: u64, on: Option<usize>) -> Option<usize> {
         let all = self.displays.read().unwrap();
@@ -376,12 +385,25 @@ mod tests {
     #[test]
     fn the_model_hears_about_screens_only_when_there_are_several() {
         let one = [d(0, 0, 2560, 1440, 100, true)];
-        assert_eq!(layout(&one, 0), "");
+        assert_eq!(layout(&one, 0, None), "");
         let two = [d(0, 0, 2560, 1440, 100, true), d(2560, 249, 2560, 1440, 100, false)];
-        let l = layout(&two, 1);
+        assert!(layout(&two, 0, Some(1)).ends_with("The window in front is on screen 2, so keys and text go there and not to what you see: before you type anything here, click into the window you mean."));
+        let l = layout(&two, 1, None);
         assert!(l.contains("screen 2 is 2560x1440, right of screen 1") && l.contains("You see screen 2"), "{l}");
         let above = [d(0, 0, 1920, 1080, 100, true), d(0, -1080, 1920, 1080, 100, false)];
-        assert!(layout(&above, 0).contains("above screen 1"));
+        assert!(layout(&above, 0, None).contains("above screen 1"));
+    }
+
+    #[test]
+    fn it_is_known_when_the_keyboard_is_elsewhere() {
+        let view = View::new(vec![d(0, 0, 1920, 1080, 100, true), d(1920, 0, 1920, 1080, 100, false)], 0);
+        let at = |window, on| Front { window, on, ..Default::default() };
+        view.follow(7, Some(1));
+        assert_eq!(view.keys_elsewhere(at(7, Some(1))), None, "it is looked at");
+        view.switch(0);
+        assert_eq!(view.keys_elsewhere(at(7, Some(1))), Some(1));
+        assert_eq!(view.keys_elsewhere(at(8, Some(1))), None, "the view is about to follow this one");
+        assert_eq!((view.keys_elsewhere(at(7, Some(0))), view.keys_elsewhere(at(7, None))), (None, None));
     }
 
     #[test]
@@ -460,7 +482,6 @@ mod tests {
         assert_eq!(v.follow(7, Some(1)), Some(1), "plugged in again, with the same window on it");
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn real_displays_can_be_listed() {
         let all = list();

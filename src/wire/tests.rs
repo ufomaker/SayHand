@@ -48,6 +48,23 @@ pub async fn service(reply: impl Fn(&Asked) -> Reply + Send + Sync + 'static) ->
     (url, got)
 }
 
+/// A client to whom this service is OpenCode, and the address it has then. Nothing goes to the real one.
+pub fn as_opencode(url: &str) -> (reqwest::Client, String) {
+    let here: std::net::SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+    (reqwest::Client::builder().no_proxy().resolve("opencode.ai", here).build().unwrap(), format!("http://opencode.ai:{}/zen/go", here.port()))
+}
+
+impl Asked {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    /// The conversation it says it belongs to, as OpenCode wants it.
+    pub fn talk(&self) -> &str {
+        self.header("x-opencode-session").unwrap_or("")
+    }
+}
+
 /// As an event stream.
 pub fn stream(events: &[Value]) -> String {
     events.iter().map(|e| format!("data: {e}\n\n")).collect()
@@ -196,6 +213,19 @@ fn what_is_not_taken_is_left_out() {
         (m, n) = (next, n + 1);
     }
     assert_eq!((n, m.depth), (5, Depth::Silent));
+}
+
+#[test]
+fn whoever_turns_down_how_long_to_think_is_told_to_think_little() {
+    let chat = Manner { depth: Depth::Effort, least: "none".into(), ..Manner::new(Format::Chat) };
+    let of = |m: &Manner| m.head(&json!({"model": "m", "reasoning": {"effort": "high"}, "input": []}))["reasoning_effort"].clone();
+    let calm = chat.after("reasoning_effort must be one of none, low").unwrap();
+    assert_eq!((of(&chat), of(&calm)), (json!("high"), json!("none")));
+    // if that is no help either, nothing is said about it
+    assert_eq!(of(&calm.after("unknown field reasoning_effort").unwrap()), Value::Null);
+    // anything else has nothing to do with it, and it is not remembered for the next time
+    assert!(!chat.after("tool_choice is not supported").unwrap().turned_down);
+    assert!(!serde_json::from_value::<Manner>(json!(calm)).unwrap().turned_down);
 }
 
 #[test]
@@ -396,12 +426,12 @@ async fn it_goes_there_and_back() {
     ] {
         let (url, got) = service(move |_| (200, kind, text.clone())).await;
         let (m, address) = (Manner::new(format), addresses(&format!("{url}/v1")).unwrap().into_iter().find(|a| a.0 == format).unwrap().1);
-        let first = m.post(&http, &address, Some(&key), m.whole(&question()).to_string().into()).await.unwrap();
+        let first = m.post(&http, &address, Some(&key), &Talk::begin(), m.whole(&question()).to_string().into()).await.unwrap();
         let out = all(first, format).await.unwrap();
         assert_eq!(calls(&out), [("act".into(), "{}".into())], "{format:?} {kind}");
         let mut next = m.whole(&question());
         next[format.field()].as_array_mut().unwrap().extend(m.kept(&out.last().unwrap()["response"]["kept"]));
-        m.post(&http, &address, Some(&key), next.to_string().into()).await.unwrap();
+        m.post(&http, &address, Some(&key), &Talk::begin(), next.to_string().into()).await.unwrap();
         let got = got.lock().unwrap().clone();
         assert!(got[0].path.ends_with(format.path()) && got[1].body.to_string().starts_with(&got[0].body[format.field()].to_string()[..1].replace('[', "{")), "{}", got[0].path);
         assert_eq!((got[0].head.contains("x-api-key: secret"), got[0].head.contains("authorization: bearer secret")), (format == Format::Messages, format != Format::Messages));
@@ -409,6 +439,31 @@ async fn it_goes_there_and_back() {
         assert!(back.contains("\"act\"") && back.contains("\"a\""), "{back}");
     }
     let (url, _) = service(|_| (200, "text/html", "<html>welcome</html>".into())).await;
-    let r = Manner::new(Format::Chat).post(&http, &url, None, "{}".into()).await.unwrap();
+    let r = Manner::new(Format::Chat).post(&http, &url, None, &Talk::begin(), "{}".into()).await.unwrap();
     assert!(all(r, Format::Chat).await.is_err(), "a web page is no answer");
+}
+
+#[tokio::test]
+async fn opencode_is_told_which_conversation_it_is_and_nobody_else_is() {
+    let (one, other) = (Talk::begin(), Talk::begin());
+    let number = |t: &Talk, a: &str| t.papers(a).get("x-opencode-session").map(|v| v.to_str().unwrap().to_string());
+    for a in ["https://opencode.ai/zen/go/v1/chat/completions", "https://OpenCode.ai/inference/go/v1/models", "wss://opencode.ai/x", "https://eu.opencode.ai/v1"] {
+        let n = number(&one, a).unwrap();
+        assert!(n.len() == 32 && n.chars().all(|c| c.is_ascii_hexdigit()), "{n}");
+        assert_eq!((number(&one, a), number(&other, a) == Some(n.clone())), (Some(n), false));
+        assert_eq!(one.papers(a)["user-agent"], concat!("SayHand/", env!("CARGO_PKG_VERSION")));
+        assert_eq!(one.papers(a).len(), 2);
+    }
+    for a in ["https://api.deepseek.com/v1", "https://notopencode.ai/v1", "https://opencode.ai.example.com/v1", "https://example.com/opencode.ai/v1", "https://example.com/?a=opencode.ai", "http://127.0.0.1:1234/v1", "opencode.ai", ""] {
+        assert!(one.papers(a).is_empty(), "{a}");
+    }
+    // what arrives at anybody else has not changed by a letter
+    let (url, got) = service(|_| (200, "application/json", "{}".into())).await;
+    let http = crate::vision::client().unwrap();
+    let key = HeaderValue::from_static("Bearer secret");
+    Manner::new(Format::Chat).post(&http, &format!("{url}/v1/chat/completions"), Some(&key), &one, "{}".into()).await.unwrap();
+    let head = got.lock().unwrap()[0].head.clone();
+    let mut lines: Vec<_> = head.lines().skip(1).map(|l| l.split(':').next().unwrap()).collect();
+    lines.sort();
+    assert_eq!(lines, ["accept", "authorization", "content-length", "content-type", "host"], "{head}");
 }

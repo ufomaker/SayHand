@@ -1,6 +1,6 @@
 //! The settings window: an ordinary window of Windows, and in it the page assets/settings.html, shown by WebView2. The page is part of the
 //! program, so it opens without the network. Everything here lives on a thread of its own that ends with the window, and with it goes all the
-//! memory the page needed.
+//! memory the page needed. The advanced settings have a second window of the same kind, which shows another part of the same page.
 //! The library for WebView2 uses an older version of the windows crate. Only this file knows both.
 use crate::accounts::{Side, Who};
 use crate::app::App;
@@ -8,7 +8,7 @@ use crate::audio::{self, AudioEv, Source};
 use crate::auth::Auth;
 use crate::overlay::scaling;
 use crate::ui::t;
-use crate::{chatgpt, hearing, keys, level_meter, offers, probe, prompts, tray};
+use crate::{chatgpt, hearing, keys, latency, level_meter, offers, probe, prompts, tray};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::AbortHandle;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, take_pwstr};
 use windows::Win32::Foundation::*;
@@ -35,10 +37,11 @@ use windows62::core::{Interface, PCWSTR as OldPcwstr, PWSTR as OldPwstr};
 
 /// Inside, in pixels at 100 % scaling and with text of the usual size.
 const SIZE: (f32, f32) = (440.0, 672.0);
+const SIZE_ADVANCED: (f32, f32) = (920.0, 460.0);
 /// Where the ball is on the last page of the first steps: its middle, and how wide its picture is. The same numbers stand in the page.
 const BALL: ((f32, f32), f32) = ((220.0, 226.0), 264.0);
 /// Colors as Windows wants them: blue, green, red.
-const PAGE: u32 = 0xFDFCFC;
+const PAGE: u32 = 0xFFFFFF;
 const TITLE: u32 = 0x716764;
 
 /// Something for the page has arrived from another thread.
@@ -53,53 +56,93 @@ const LATE_MS: u32 = 1500;
 const AGAIN: usize = 2;
 const AGAIN_MS: u32 = 4000;
 const LOADS: u32 = 3;
+/// Before the window goes, the page keeps what is being written in it. If it does not say within this time that it has, the window goes anyway.
+const LEAVING: usize = 3;
+const LEAVING_MS: u32 = 500;
 /// What drew the page has ended.
 const LOST: u32 = WM_APP + 4;
 /// Something the page shows has turned out differently while it is open.
 const ANEW: u32 = WM_APP + 5;
+/// The page is ready to go.
+const LEFT: u32 = WM_APP + 6;
 
 const HTML: &str = include_str!("../assets/settings.html");
 
-pub fn is_open() -> bool {
-    OPEN.load(Ordering::SeqCst) != 0
+/// Which of the two windows.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    First,
+    Advanced,
 }
 
-/// The one that is open; 0: none, -1: it is just being made.
-static OPEN: AtomicIsize = AtomicIsize::new(0);
+/// The two of them; 0: it is not open, -1: it is just being made.
+static OPEN: [AtomicIsize; 2] = [const { AtomicIsize::new(0) }; 2];
 
-/// The page that is wanted: "work", "hear", "speak", or "" for the first one.
+/// The page that is wanted in the first one: "work", "hear", "speak", or "" for the first page.
 static WANTED: Mutex<&str> = Mutex::new("");
 
-/// Show it, or bring it to the front.
+impl Which {
+    const BOTH: [Self; 2] = [Self::First, Self::Advanced];
+
+    fn size(self) -> (f32, f32) {
+        if self == Self::First { SIZE } else { SIZE_ADVANCED }
+    }
+
+    fn title(self) -> &'static str {
+        if self == Self::First { "SayHand" } else { t("进阶设置", "Advanced") }
+    }
+
+    fn there(self) -> &'static AtomicIsize {
+        &OPEN[self as usize]
+    }
+
+    /// Tell it something, if it is open.
+    fn tell(self, what: u32) {
+        let h = self.there().load(Ordering::SeqCst);
+        if h > 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), what, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    /// Show it, or bring it to the front.
+    fn open(self, app: Arc<App>) {
+        match self.there().compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => drop(std::thread::spawn(move || {
+                let end = serve(self, app.clone());
+                self.there().store(0, Ordering::SeqCst);
+                if self == Self::First {
+                    // whoever closes it in the middle of the first steps is through with them, too
+                    app.guided(None);
+                    app.greet();
+                }
+                if let Err(e) = end {
+                    complain(&format!("{e:#}"));
+                }
+            })),
+            Err(-1) => {}
+            Err(h) => unsafe {
+                let _ = ShowWindow(HWND(h as *mut _), SW_RESTORE);
+                let _ = SetForegroundWindow(HWND(h as *mut _));
+            },
+        }
+    }
+}
+
+/// The first one is.
+pub fn is_open() -> bool {
+    Which::First.there().load(Ordering::SeqCst) != 0
+}
+
+/// Show the first one, or bring it to the front.
 pub fn open(app: Arc<App>, page: &'static str) {
     *WANTED.lock().unwrap() = page;
     crate::fast::settings_opened();
-    match OPEN.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => drop(std::thread::spawn(move || {
-            let end = serve(app.clone());
-            OPEN.store(0, Ordering::SeqCst);
-            // whoever closes it in the middle of the first steps is through with them, too
-            app.guided(None);
-            app.greet();
-            if let Err(e) = end {
-                complain(&format!("{e:#}"));
-            }
-        })),
-        Err(-1) => {}
-        Err(h) => unsafe {
-            let h = HWND(h as *mut _);
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
-            let _ = PostMessageW(Some(h), GO, WPARAM(0), LPARAM(0));
-        },
-    }
+    Which::First.open(app);
+    Which::First.tell(GO);
 }
 
 pub fn close() {
-    let h = OPEN.load(Ordering::SeqCst);
-    if h > 0 {
-        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    }
+    Which::BOTH.iter().for_each(|w| w.tell(WM_CLOSE));
 }
 
 pub fn complain(what: &str) {
@@ -118,18 +161,16 @@ pub fn show(what: &str) {
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
         "pay-api" => "https://platform.openai.com/settings/organization/billing/overview",
         "usage" => chatgpt::USAGE,
+        "release" => crate::newest::LATEST,
         "webview2" => "https://developer.microsoft.com/microsoft-edge/webview2/",
         _ => return,
     };
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
 }
 
-/// What the page shows is not true any more, if it is open.
+/// What the page shows is not true any more, wherever it is open.
 pub fn refresh() {
-    let h = OPEN.load(Ordering::SeqCst);
-    if h > 0 {
-        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), ANEW, WPARAM(0), LPARAM(0)) };
-    }
+    Which::BOTH.iter().for_each(|w| w.tell(ANEW));
 }
 
 /// The text on the clipboard, as far as it can be a key.
@@ -296,7 +337,17 @@ enum News {
     Mics(Vec<String>),
 }
 
+/// Something that takes a while. When nobody keeps this any more, it is given up.
+struct Doing(AbortHandle);
+
+impl Drop for Doing {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Window {
+    which: Which,
     app: Arc<App>,
     hwnd: HWND,
     controller: ICoreWebView2Controller,
@@ -311,9 +362,11 @@ struct Window {
     ear: Option<Ear>,
     hooks: Option<Hooks>,
     /// The user is signing in, or a service of theirs is being tried. Whoever goes somewhere else does not want it any more.
-    doing: Option<tokio::task::AbortHandle>,
+    doing: Option<Doing>,
     /// A service of theirs is being asked which models it has.
-    asking: Option<tokio::task::AbortHandle>,
+    asking: Option<Doing>,
+    /// It is being tried how long the models take, each by its `Side`.
+    timing: [Option<Doing>; 2],
 }
 
 thread_local! {
@@ -332,8 +385,19 @@ impl Window {
         if self.ready {
             let mut state = state_of(&self.app, self.mics.as_deref().unwrap_or_default());
             state["talk"]["looking"] = json!(self.mics.is_none());
+            if self.which == Which::Advanced {
+                state["advanced"] = self.app.accounts().advanced();
+                // the language may be another one now
+                let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(self.which.title())) };
+            }
             self.say(&json!({"say": "state", "state": state}));
         }
+    }
+
+    /// Something is different from now on, here and in the other window.
+    fn changed(&self) {
+        self.state();
+        Which::BOTH.iter().filter(|w| **w != self.which).for_each(|w| w.tell(ANEW));
     }
 
     /// Load the page, and look later whether it has come.
@@ -374,23 +438,46 @@ impl Window {
 
     /// From now on the page is told how loud it is.
     fn hear(&mut self) {
+        let (to, mut sound) = unbounded_channel();
+        self.app.runtime.spawn(async move { while sound.recv().await.is_some() {} });
+        self.listen(to);
+    }
+
+    /// The same, and `to` gets every sound. The microphone is closed when nobody is there any more to get them.
+    fn listen(&mut self, to: UnboundedSender<Vec<i16>>) {
         let (tell, over) = (self.teller(), Arc::new(AtomicBool::new(false)));
         self.ear = Some(Ear(over.clone()));
         let mic = self.app.accounts().microphone();
         // opening it takes a moment, and it lives as long as this thread
         std::thread::spawn(move || {
-            let (tx, mut sound) = tokio::sync::mpsc::unbounded_channel();
             let level = move |e| {
                 if let AudioEv::Level(l) = e {
                     tell(News::Say(json!({"say": "level", "v": loud(l)})));
                 }
             };
-            let _open = audio::start(&Source::Mic(mic), tx, level);
-            while !over.load(Ordering::Relaxed) {
+            let Ok(_open) = audio::start(&Source::Mic(mic), to.clone(), level) else { return };
+            while !over.load(Ordering::Relaxed) && !to.is_closed() {
                 std::thread::sleep(Duration::from_millis(40));
-                while sound.try_recv().is_ok() {}
             }
         });
+    }
+
+    /// See how long the model on this side takes at the moment.
+    fn time(&mut self, side: Side) -> Doing {
+        let cfg = self.app.accounts().in_use();
+        let now = move |step: &str, times: Value, why: &str| json!({"say": "time", "side": side.name(), "step": step, "times": times, "why": why});
+        let end = move |r: Result<Value, String>| match r {
+            Ok(times) => now("done", times, ""),
+            Err(why) => now("failed", Value::Null, &why),
+        };
+        match side {
+            Side::Work => self.later(async move { end(latency::work(&cfg).await) }),
+            Side::Hear => {
+                let ((to, sound), tell) = (unbounded_channel(), self.teller());
+                self.listen(to);
+                self.later(async move { end(latency::hear(&cfg, sound, |step| tell(News::Say(now(step, Value::Null, "")))).await) })
+            }
+        }
     }
 
     /// The user has pressed something while looking for a key to hold.
@@ -421,16 +508,15 @@ impl Window {
         self.app.guided(Some(((corner.x as f32 + BALL.0.0 * k, corner.y as f32 + BALL.0.1 * k), BALL.1 * k)));
     }
 
-    /// Do something that takes a while; what comes of it goes to the page.
-    fn later(&self, f: impl Future<Output = Value> + Send + 'static) -> tokio::task::AbortHandle {
-        let tell = self.teller();
-        self.app.runtime.spawn(async move { tell(News::Say(f.await)) }).abort_handle()
+    /// Do something that takes a while; what comes of it goes to the page, if anybody still wants it then.
+    fn later(&self, f: impl Future<Output = Value> + Send + 'static) -> Doing {
+        Doing(self.in_any_case(f))
     }
 
-    fn give_up(&mut self) {
-        if let Some(d) = self.doing.take() {
-            d.abort();
-        }
+    /// The same, whatever happens to the window.
+    fn in_any_case(&self, f: impl Future<Output = Value> + Send + 'static) -> AbortHandle {
+        let tell = self.teller();
+        self.app.runtime.spawn(async move { tell(News::Say(f.await)) }).abort_handle()
     }
 
     /// Something was pressed.
@@ -443,12 +529,14 @@ impl Window {
                 let _ = unsafe { KillTimer(Some(self.hwnd), AGAIN) };
                 self.state();
                 let _ = self.fit(m["scale"].as_f64().unwrap_or(1.0));
-                let (tell, app) = (self.teller(), self.app.clone());
-                self.app.runtime.spawn(async move {
-                    if called_anew(&app).await {
-                        tell(News::Say(json!({"say": "full", "services": services(&app)})));
-                    }
-                });
+                if self.which == Which::First {
+                    let (tell, app) = (self.teller(), self.app.clone());
+                    self.app.runtime.spawn(async move {
+                        if called_anew(&app).await {
+                            tell(News::Say(json!({"say": "full", "services": services(&app)})));
+                        }
+                    });
+                }
             }
             // there is something to see now
             "drawn" => {
@@ -467,19 +555,19 @@ impl Window {
                 if s("id") == "mic" && self.ear.is_some() {
                     self.hear();
                 }
-                self.state();
+                self.changed();
             }
             "reset" => {
                 match self.app.accounts().reset() {
                     Ok(()) => self.app.changed(false),
                     Err(e) => complain(&format!("{e:#}")),
                 }
-                self.state();
+                self.changed();
             }
             "connect" => {
                 let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
                 let mics = self.mics.clone().unwrap_or_default();
-                self.later(async move {
+                self.in_any_case(async move {
                     let (all, first) = (app.accounts(), !app.accounts().ready());
                     match all.connect(side, who, &key).await {
                         Ok(()) => connected(&app, &mics, side, who, first),
@@ -488,7 +576,7 @@ impl Window {
                 });
             }
             "login" => {
-                self.give_up();
+                self.doing = None;
                 let fresh = m["fresh"].as_bool().unwrap_or(false);
                 let (app, mics) = (self.app.clone(), self.mics.clone().unwrap_or_default());
                 self.doing = Some(self.later(async move {
@@ -512,16 +600,14 @@ impl Window {
                     }
                 }));
             }
-            "cancel" => self.give_up(),
+            "cancel" => self.doing = None,
             "test" => {
-                self.give_up();
+                self.doing = None;
                 let (Some(side), app, [id, url, key, model]) = (side, self.app.clone(), ["id", "url", "key", "model"].map(|k| s(k).to_string())) else { return };
                 self.doing = Some(self.later(async move { tried(&app, side, &id, &url, &key, &model).await }));
             }
             "models" => {
-                if let Some(a) = self.asking.take() {
-                    a.abort();
-                }
+                self.asking = None;
                 let (Some(side), n, app, [id, url, key]) = (side, m["n"].clone(), self.app.clone(), ["id", "url", "key"].map(|k| s(k).to_string())) else { return };
                 self.asking = Some(self.later(async move { json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key).await.into_iter().map(|o| [o.id, o.full]).collect::<Vec<_>>()}) }));
             }
@@ -548,13 +634,13 @@ impl Window {
                     Ok(()) => self.app.changed(false),
                     Err(e) => complain(&format!("{e:#}")),
                 }
-                self.state();
+                self.changed();
             }
             "rename" => {
                 if let Err(e) = self.app.accounts().rename(s("id"), s("name")) {
                     complain(&format!("{e:#}"));
                 }
-                self.state();
+                self.changed();
             }
             // without its key nobody can go on with it, so if it is in use, it stops now
             "drop" => {
@@ -562,13 +648,14 @@ impl Window {
                     Ok(used) => self.app.changed(used),
                     Err(e) => complain(&format!("{e:#}")),
                 }
-                self.state();
+                self.changed();
             }
             "cut" => {
                 let (Some(who), app, mics) = (who, self.app.clone(), self.mics.clone().unwrap_or_default()) else { return };
-                self.later(async move {
+                self.in_any_case(async move {
                     let _ = app.accounts().cut(who).await;
                     app.changed(true);
+                    Which::Advanced.tell(ANEW);
                     json!({"say": "state", "state": state_of(&app, &mics)})
                 });
             }
@@ -608,6 +695,14 @@ impl Window {
                     self.look_for_mics();
                 }
             }
+            "advanced" => Which::Advanced.open(self.app.clone()),
+            "time" => {
+                let Some(side) = side else { return };
+                self.timing[side as usize] = None;
+                if m["on"] == true {
+                    self.timing[side as usize] = Some(self.time(side));
+                }
+            }
             "grab" => {
                 self.hooks = None;
                 if m["on"] == true {
@@ -622,6 +717,7 @@ impl Window {
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
             "close" => drop(unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }),
+            "left" => drop(unsafe { PostMessageW(Some(self.hwnd), LEFT, WPARAM(0), LPARAM(0)) }),
             _ => {}
         }
     }
@@ -646,7 +742,7 @@ impl Window {
             let mut w = RECT::default();
             GetWindowRect(self.hwnd, &mut w)?;
             let (on, k) = display(POINT { x: (w.left + w.right) / 2, y: (w.top + w.bottom) / 2 });
-            let (r, page) = place(on, k, wants as f32)?;
+            let (r, page) = place(self.which.size(), on, k, wants as f32)?;
             if (page as f64) < wants {
                 let (c, mut now) = (self.controller.cast::<ICoreWebView2Controller3>()?, 0.0);
                 c.RasterizationScale(&mut now)?;
@@ -802,6 +898,7 @@ fn connected(app: &App, mics: &[String], side: Side, who: Who, first: bool) -> V
         app.first_account();
     }
     app.changed(false);
+    Which::Advanced.tell(ANEW);
     json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, mics)})
 }
 
@@ -815,6 +912,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 f(x);
             }
         })
+    };
+    // the page goes first, then the window it is in
+    let go = || unsafe {
+        let _ = ShowWindow(h, SW_HIDE);
+        PostQuitMessage(0)
     };
     match m {
         NEWS => with(&mut |x| {
@@ -864,11 +966,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let r = &*(l.0 as *const RECT);
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         },
-        // the page goes first, then the window it is in
-        WM_CLOSE => unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-            PostQuitMessage(0)
-        },
+        WM_CLOSE => {
+            let mut told = false;
+            with(&mut |x| {
+                told = x.ready;
+                if told {
+                    x.say(&json!({"say": "leave"}));
+                }
+            });
+            if told { _ = unsafe { SetTimer(Some(h), LEAVING, LEAVING_MS, None) } } else { go() }
+        }
+        WM_TIMER if w.0 == LEAVING => go(),
+        LEFT => go(),
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     }
     LRESULT(0)
@@ -878,12 +987,12 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYS
 
 /// Where the window goes, in the middle of this display, and how much larger than at 100 % its page can be. `k`: scaling of the display.
 /// `page`: how much larger the page wants to be, for whoever has set larger text in Windows gets a larger page.
-fn place(on: RECT, k: f32, page: f32) -> Result<(RECT, f32)> {
+fn place(size: (f32, f32), on: RECT, k: f32, page: f32) -> Result<(RECT, f32)> {
     let mut rim = RECT::default();
     unsafe { AdjustWindowRectExForDpi(&mut rim, STYLE, false, WINDOW_EX_STYLE(0), (96.0 * k) as u32)? };
     let (rw, rh) = (rim.right - rim.left, rim.bottom - rim.top);
-    let page = page.min((on.right - on.left - rw) as f32 / SIZE.0).min((on.bottom - on.top - rh) as f32 / SIZE.1);
-    let (w, h) = ((SIZE.0 * page).round() as i32 + rw, (SIZE.1 * page).round() as i32 + rh);
+    let page = page.min((on.right - on.left - rw) as f32 / size.0).min((on.bottom - on.top - rh) as f32 / size.1);
+    let (w, h) = ((size.0 * page).round() as i32 + rw, (size.1 * page).round() as i32 + rh);
     let (left, top) = ((on.left + on.right - w) / 2, (on.top + on.bottom - h) / 2);
     Ok((RECT { left, top, right: left + w, bottom: top + h }, page))
 }
@@ -896,7 +1005,7 @@ fn display(p: POINT) -> (RECT, f32) {
 }
 
 /// On the display with the mouse on it. Not shown yet.
-fn frame() -> Result<HWND> {
+fn frame(which: Which) -> Result<HWND> {
     unsafe {
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
@@ -913,8 +1022,8 @@ fn frame() -> Result<HWND> {
             hIcon: tray::icon(tray::COLORED, 0).unwrap_or_default(),
             ..Default::default()
         });
-        let (r, _) = place(on, k, k)?;
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("SayHand"), STYLE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
+        let (r, _) = place(which.size(), on, k, k)?;
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(which.title()), STYLE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
         // as white as the page. Windows 10 does not know these, and keeps its own colors
         for (what, color) in [(DWMWA_CAPTION_COLOR, PAGE), (DWMWA_TEXT_COLOR, TITLE), (DWMWA_BORDER_COLOR, 0xEAE7E6)] {
             let _ = DwmSetWindowAttribute(hwnd, what, (&raw const color).cast(), size_of::<u32>() as u32);
@@ -927,14 +1036,14 @@ fn frame() -> Result<HWND> {
 }
 
 /// Ends when the user closes the window.
-fn serve(app: Arc<App>) -> Result<()> {
+fn serve(which: Which, app: Arc<App>) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let end = inside(app);
+    let end = inside(which, app);
     unsafe { CoUninitialize() };
     end
 }
 
-fn inside(app: Arc<App>) -> Result<()> {
+fn inside(which: Which, app: Arc<App>) -> Result<()> {
     if available().is_none() {
         let sure = unsafe { MessageBoxW(None, t(w!("需要 Microsoft Edge WebView2"), w!("Microsoft Edge WebView2 is required")), w!("SayHand"), MB_OKCANCEL) };
         if sure == IDOK {
@@ -942,7 +1051,7 @@ fn inside(app: Arc<App>) -> Result<()> {
         }
         return Ok(());
     }
-    let hwnd = frame()?;
+    let hwnd = frame(which)?;
     unsafe { SetTimer(Some(hwnd), LATE, LATE_MS, None) };
     let made = page(hwnd);
     let (controller, web) = match made {
@@ -952,7 +1061,7 @@ fn inside(app: Arc<App>) -> Result<()> {
             return Err(e.context(t("无法打开设置窗口", "The settings window can’t be opened")));
         }
     };
-    WINDOW.set(Some(Window { app, hwnd, controller: controller.clone(), web: web.clone(), news: channel(), mics: None, ready: false, loads: 0, ear: None, hooks: None, doing: None, asking: None }));
+    WINDOW.set(Some(Window { which, app, hwnd, controller: controller.clone(), web: web.clone(), news: channel(), mics: None, ready: false, loads: 0, ear: None, hooks: None, doing: None, asking: None, timing: [None, None] }));
     WINDOW.with_borrow(|x| {
         let x = x.as_ref().expect("just set");
         x.look_for_mics();
@@ -962,7 +1071,7 @@ fn inside(app: Arc<App>) -> Result<()> {
             x.appear();
         }
     });
-    OPEN.store(hwnd.0 as isize, Ordering::SeqCst);
+    which.there().store(hwnd.0 as isize, Ordering::SeqCst);
     // if that fails, it is tried again like a page that does not come
     WINDOW.with_borrow_mut(|x| drop(x.as_mut().expect("just set").load()));
     unsafe {
@@ -974,11 +1083,7 @@ fn inside(app: Arc<App>) -> Result<()> {
         // the processes behind the page end with this
         let _ = controller.Close();
     }
-    let window = WINDOW.take();
-    let never = window.as_ref().is_some_and(|w| w.loads > LOADS);
-    if let Some(d) = window.and_then(|w| w.doing) {
-        d.abort();
-    }
+    let never = WINDOW.take().is_some_and(|w| w.loads > LOADS);
     let _ = unsafe { DestroyWindow(hwnd) };
     if never {
         return Err(anyhow!(t("无法打开设置窗口", "The settings window can’t be opened")));
@@ -1036,7 +1141,7 @@ fn page(hwnd: HWND) -> Result<(ICoreWebView2Controller, ICoreWebView2)> {
     unsafe {
         let web = controller.CoreWebView2()?;
         if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
-            c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 252, G: 252, B: 253 })?;
+            c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
         }
         // nothing in it reminds of a browser
         let s = web.Settings()?;
@@ -1157,13 +1262,13 @@ mod tests {
     fn the_window_is_as_large_as_its_page_and_stays_on_the_display() {
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
         let on = RECT { left: 100, top: 0, right: 2660, bottom: 1392 };
-        let (usual, _) = place(on, 1.0, 1.0).unwrap();
-        let (large, page) = place(on, 1.0, 1.1).unwrap();
+        let (usual, _) = place(SIZE, on, 1.0, 1.0).unwrap();
+        let (large, page) = place(SIZE, on, 1.0, 1.1).unwrap();
         assert_eq!((size(large).0 - size(usual).0, size(large).1 - size(usual).1, page), (44, 67, 1.1), "only the page grows, not the rim");
         assert!((usual.left + usual.right - 2760).abs() <= 1);
         // a small display, and text more than twice as large
         let on = RECT { left: 0, top: 0, right: 1366, bottom: 728 };
-        let (r, page) = place(on, 1.0, 2.25).unwrap();
+        let (r, page) = place(SIZE, on, 1.0, 2.25).unwrap();
         assert!(r.top >= 0 && r.bottom <= 728 && page > 0.95 && page < 1.1, "{r:?} {page}");
     }
 

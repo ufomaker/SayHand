@@ -70,6 +70,7 @@ pub struct Snapshot {
     pub last_error: Option<String>,
     pub retry_in_s: Option<u64>,
     pub ball: Option<BallQuota>,
+    pub usage: ledger::UsageBreakdown,
 }
 
 /// Strip API keys, bearer headers, and JWT tokens from any external/error text before logging or display.
@@ -713,12 +714,13 @@ impl Tracker {
         let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
+        let usage = ledger::summarize_usage_for_today(&costs, &today);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
         let snap = {
             let mut st = self.inner.lock().unwrap();
             st.last_mtime = mtime;
             let retry_in_s = st.retry_at.map(|t| t.saturating_duration_since(tokio::time::Instant::now()).as_secs());
-            let snap = build_snapshot(
+            let mut snap = build_snapshot(
                 &cfg,
                 &summary,
                 has_openai,
@@ -730,6 +732,7 @@ impl Tracker {
                 st.snapshot.refreshing,
                 retry_in_s,
             );
+            snap.usage = usage;
             st.snapshot = snap.clone();
             snap
         };
@@ -761,6 +764,7 @@ impl Tracker {
         let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
+        let usage = ledger::summarize_usage_for_today(&costs, &today);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
         let now_utc = Utc::now();
 
@@ -847,7 +851,7 @@ impl Tracker {
                 st.updated = Some(updated_pair);
             }
             let retry_in_s = st.retry_at.map(|t| t.saturating_duration_since(tokio::time::Instant::now()).as_secs());
-            let snap = build_snapshot(
+            let mut snap = build_snapshot(
                 &cfg,
                 &summary,
                 has_openai,
@@ -859,6 +863,7 @@ impl Tracker {
                 false,
                 retry_in_s,
             );
+            snap.usage = usage;
             st.snapshot = snap.clone();
             snap
         };

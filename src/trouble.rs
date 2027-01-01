@@ -59,8 +59,9 @@ impl Trouble {
         // a number that stands alone, and not one inside an id
         let code = |n: &str| low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == n);
         Some(match () {
-            _ if has(&["订阅额度已用完", "usage_limit"]) => Self::Used,
-            _ if has(&["login", "已退出登录", "登录被拒绝"]) => Self::Login,
+            // nobody signs in to a service with a key, whatever it says
+            _ if api != Api::Custom && has(&["订阅额度已用完", "usage_limit"]) => Self::Used,
+            _ if api != Api::Custom && has(&["login", "已退出登录", "登录被拒绝"]) => Self::Login,
             _ if has(&["insufficient_quota", "credit_balance", "spend_limit", "insufficient balance", "exceeded your current quota", "billing_hard_limit", "余额不足"]) || code("402") => Self::Money(api),
             _ if has(&["country, region", "unsupported_country"]) => Self::Region(api),
             _ if has(&["invalid_api_key", "incorrect api key", "authentication fails", "已在设置中断开", "不是有效的 key"]) || code("401") => Self::Key(api),
@@ -175,6 +176,7 @@ mod tests {
             ("凭据续期失败", OpenAi, None),
             // whoever else is at work
             ("自定义 API：HTTP 401 Key 无效", DeepSeek, Some(Trouble::Key(Api::Custom))),
+            ("自定义 API：HTTP 401 Key 无效，或没有权限使用这个模型：please login again", OpenAi, Some(Trouble::Key(Api::Custom))),
             ("自定义 API：连不上", OpenAi, Some(Trouble::Unreachable(Api::Custom))),
             ("自定义 API：回答超时", OpenAi, Some(Trouble::Quiet(Api::Custom))),
             ("自定义 API：这个模型看不了图，不能用来操作电脑", OpenAi, Some(Trouble::Unfit)),

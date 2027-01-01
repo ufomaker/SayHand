@@ -48,6 +48,7 @@ pub fn step(a: &Action, pressed: Option<&str>) -> Option<String> {
         Action::DoubleClick { .. } => on("double click"),
         Action::RightClick { .. } => on("right click"),
         Action::Drag { .. } => on("drag"),
+        Action::ClickText { .. } => "click".into(),
         // whatever it is, it belongs to the user
         Action::Type { text } => format!("typed {} characters", text.chars().count()),
         Action::Hotkey { keys } => format!("pressed {keys}"),
@@ -110,7 +111,7 @@ impl Over {
     /// The question, as the Responses API has it.
     pub fn question(&self, prompts: &Prompts, p: &Provider, auth: &Auth) -> Value {
         let mut b = json!({"model": writer(p, auth), "stream": true, "reasoning": {"effort": "none"}, "instructions": prompts.note("afterwards", &[]), "input": self.told()});
-        if p.api == Api::OpenAi {
+        if p.api.traits().stores {
             b["store"] = json!(false);
         }
         b

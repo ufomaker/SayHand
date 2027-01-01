@@ -31,6 +31,7 @@ fn main() {
                 "Security",
                 "SystemConfiguration",
                 "Network",
+                "Vision",
             ] {
                 println!("cargo:rustc-link-lib=framework={fw}");
             }

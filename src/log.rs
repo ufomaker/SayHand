@@ -3,9 +3,7 @@
 use crate::config;
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::fs::File;
-#[cfg(windows)]
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -46,7 +44,7 @@ fn crashed(what: &str, place: Option<String>) {
     let v = json!({"at": chrono::Local::now().format("%FT%T%.3f").to_string(), "version": env!("CARGO_PKG_VERSION"), "thread": thread.name(), "place": place, "what": what});
     let Some(path) = CRASHES_IN.try_lock().ok().and_then(|p| p.clone()) else { return };
     let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > CRASHES_MOST);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!full).truncate(full).open(&path) {
+    if let Ok(mut f) = OpenOptions::new().create(true).write(true).append(!full).truncate(full).open(&path) {
         let _ = f.write_all(format!("{v}\n").as_bytes()).and_then(|()| f.sync_all());
     }
 }
@@ -60,7 +58,8 @@ fn no_contents(s: &str) -> String {
 }
 
 struct Out {
-    file: File,
+    /// None: nothing is kept.
+    file: Option<File>,
     dir: PathBuf,
     /// The name without its ending.
     stem: String,
@@ -89,13 +88,16 @@ impl Out {
     }
 
     fn write(&mut self, line: &str) {
+        if self.file.is_none() {
+            return;
+        }
         if self.written > 0 && self.written + line.len() as u64 > self.most {
             self.part += 1;
             match File::create(self.dir.join(self.name())) {
                 Ok(f) => {
                     #[cfg(target_os = "macos")]
                     let _ = crate::macos::crypto_bridge::try_flock(&f, false);
-                    (self.file, self.written) = (f, 0);
+                    (self.file, self.written) = (Some(f), 0);
                 }
                 Err(_) => self.part -= 1,
             }
@@ -104,7 +106,7 @@ impl Out {
             self.tidy();
         }
         self.written += line.len() as u64;
-        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.as_mut().map(|f| f.write_all(line.as_bytes()));
     }
 
     /// In the background: the main loop writes the log, and must not wait for the disk.
@@ -125,8 +127,17 @@ impl Log {
         let file = File::create(dir.join(format!("{stem}.jsonl")))?;
         #[cfg(target_os = "macos")]
         let _ = crate::macos::crypto_bridge::try_flock(&file, false);
+        Ok(Self::to(Some(file), dir, stem, text))
+    }
+
+    /// Nothing is kept of what it is told.
+    pub fn none() -> Self {
+        Self::to(None, Path::new(""), String::new(), false)
+    }
+
+    fn to(file: Option<File>, dir: &Path, stem: String, text: bool) -> Self {
         let out = Out { file, dir: dir.into(), stem, part: 1, written: 0, most: PART, keep_days: 0, max_total: 0, tidied: Instant::now() };
-        Ok(Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false })
+        Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false }
     }
 
     /// As the settings say.
@@ -198,15 +209,18 @@ fn in_use(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn in_use(path: &Path) -> bool {
-    let Ok(f) = std::fs::OpenOptions::new().read(true).open(path) else {
-        return false;
-    };
+    let Ok(f) = OpenOptions::new().read(true).open(path) else { return false };
     !matches!(crate::macos::crypto_bridge::try_flock(&f, true), Ok(true))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn in_use(_path: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+pub(crate) fn in_use_for_test(path: &Path) -> bool {
+    in_use(path)
 }
 
 /// Delete run logs older than `keep_days`, then the oldest until the rest is no larger than `max_total` bytes. 0: no limit.
@@ -226,11 +240,6 @@ pub fn tidy(dir: &Path, keep_days: u64, max_total: u64) {
             total -= size;
         }
     }
-}
-
-#[cfg(test)]
-pub fn in_use_for_test(path: &Path) -> bool {
-    in_use(path)
 }
 
 #[cfg(test)]
@@ -317,12 +326,13 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_log_that_is_being_written_stays() {
         let d = folder("busy");
         file(&d, "run-20261201-000001-7.jsonl", 1000, 30);
         let open = OpenOptions::new().append(true).open(d.join("run-20261201-000001-7.jsonl")).unwrap();
+        #[cfg(target_os = "macos")]
+        let _ = crate::macos::crypto_bridge::try_flock(&open, false);
         tidy(&d, 14, 1);
         assert_eq!(names(&d).len(), 1);
         drop(open);
@@ -344,23 +354,6 @@ mod tests {
         let text: String = all.iter().map(|n| std::fs::read_to_string(d.join(n)).unwrap()).collect();
         assert_eq!(text.lines().count(), 10, "nothing is lost in between");
         drop(log);
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn active_log_is_marked_in_use_by_flock() {
-        let d = folder("flock");
-        let log = Log::open(&d, false).unwrap();
-        log.ev("test", json!({"ok": true}));
-        let path = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
-        assert!(in_use(&path));
-        tidy(&d, 0, 1);
-        assert_eq!(names(&d).len(), 1, "active log must not be deleted by tidy");
-        drop(log);
-        assert!(!in_use(&path));
-        tidy(&d, 0, 1);
-        assert!(names(&d).is_empty(), "closed log can be deleted by tidy");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

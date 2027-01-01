@@ -1,5 +1,4 @@
 //! The latest picture of the screen, plus "did it change / has it settled" tests. Nothing here leaves the machine.
-use crate::replay::{Look, Replay};
 use crate::wire::GRID;
 use anyhow::Result;
 use fast_image_resize::{PixelType, ResizeOptions, Resizer, images::Image, images::ImageRef};
@@ -12,10 +11,16 @@ pub const FULL: u32 = 1080;
 /// Share of sampled pixels that must differ before the whole screen counts as changed (a blinking caret does not).
 const SCREEN_CHANGED: f64 = 0.0005;
 const REGION_CHANGED: f64 = 0.15;
+/// The same where nothing but a few letters is looked at: they are thin.
+const LETTERS_CHANGED: f64 = 0.05;
 /// Side of the squares in which motion is tracked.
 pub const TILE: usize = 64;
 /// How far back the store remembers what moved.
 const MEMORY: Duration = Duration::from_secs(10);
+/// For so long before a moment it is looked whether things passed by some place.
+const PASSING: Duration = Duration::from_secs(2);
+/// What has not moved for so long has stopped.
+const STOPPED: Duration = Duration::from_millis(400);
 /// How long to look at a display that just came into view before calling the screen settled.
 const SWITCHED: Duration = Duration::from_millis(500);
 
@@ -235,6 +240,45 @@ impl Frame {
         Some(out)
     }
 
+    /// Where within each of these squares samples have changed.
+    fn boxes(&self, o: &Frame, squares: impl Iterator<Item = usize>, mask: Option<&Mask>) -> Vec<(usize, Rect)> {
+        let (w, h, tw) = (self.w as usize, self.h as usize, self.tiles().0);
+        let mut out = vec![];
+        for k in squares {
+            let (left, top) = (k % tw * TILE, k / tw * TILE);
+            let mut b: Option<Rect> = None;
+            for y in (top..(top + TILE).min(h)).step_by(2) {
+                for x in (left..(left + TILE).min(w)).step_by(2).filter(|&x| mask.is_none_or(|m| !m.hides(x, y))) {
+                    let i = (y * w + x) * 4;
+                    if differs(self.bgra[i..].first_chunk().expect("inside"), o.bgra[i..].first_chunk().expect("inside")) {
+                        let (x, y) = (x as i32, y as i32);
+                        let b = b.get_or_insert(Rect { x0: x, y0: y, x1: x + 2, y1: y + 2 });
+                        *b = Rect { x0: b.x0.min(x), y0: b.y0, x1: b.x1.max(x + 2), y1: y + 2 };
+                    }
+                }
+            }
+            out.extend(b.map(|b| (k, b)));
+        }
+        out
+    }
+
+    /// Changed samples per cell of a mask.
+    fn cell_diff(&self, o: &Frame, mask: Option<&Mask>) -> Option<(usize, Vec<u16>)> {
+        if !self.same_place(o) {
+            return None;
+        }
+        let (cw, ch) = ((self.w as usize >> CELL) + 1, (self.h as usize >> CELL) + 1);
+        let (mut out, row) = (vec![0u16; cw * ch], self.w as usize * 4);
+        for y in (0..self.h as usize).step_by(2) {
+            let (a, b) = (&self.bgra[y * row..(y + 1) * row], &o.bgra[y * row..(y + 1) * row]);
+            let line = &mut out[(y >> CELL) * cw..((y >> CELL) + 1) * cw];
+            for (x, (p, q)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).enumerate().step_by(2) {
+                line[x >> CELL] += (differs(p, q) && mask.is_none_or(|m| !m.hides(x, y))) as u16;
+            }
+        }
+        Some((cw, out))
+    }
+
     /// The point on the picture of this frame that is uploaded in size `sent`, for a point on the virtual desktop; it may lie outside.
     pub fn from_desktop(&self, x: f32, y: f32, sent: (u32, u32)) -> (i32, i32) {
         let k = sent.0 as f32 / self.w as f32;
@@ -298,12 +342,6 @@ impl Frame {
         (self.x + (best.0 * S) as i32, self.y + (best.1 * S) as i32)
     }
 
-    /// The pixels, and the size they are in now.
-    pub fn fitted(&self, height: u32) -> Result<(std::borrow::Cow<'_, [u8]>, u32, u32)> {
-        let (w, h) = self.size_in(height);
-        Ok((self.in_size((w, h))?, w, h))
-    }
-
     fn in_size(&self, (w, h): (u32, u32)) -> Result<std::borrow::Cow<'_, [u8]>> {
         resized(&self.bgra, (self.w, self.h), (w, h))
     }
@@ -335,11 +373,19 @@ impl Frame {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        let im = image::open(path)?.into_rgba8();
+        Ok(Self::of_image(image::open(path)?))
+    }
+
+    pub fn from_jpeg(jpeg: &[u8]) -> Result<Self> {
+        Ok(Self::of_image(image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)?))
+    }
+
+    fn of_image(im: image::DynamicImage) -> Self {
+        let im = im.into_rgba8();
         let (w, h) = im.dimensions();
         let mut bgra = im.into_raw();
         bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-        Ok(Self::new(w, h, bgra))
+        Self::new(w, h, bgra)
     }
 }
 
@@ -355,19 +401,19 @@ type Moved = Option<Vec<u16>>;
 struct Inner {
     frame: Option<Arc<Frame>>,
     history: VecDeque<(Instant, Moved)>,
+    /// Where exactly within these squares, in pixels of the picture; nothing for a time at which more moved than is worth looking at closely.
+    places: VecDeque<(Instant, Vec<(usize, Rect)>)>,
 }
 
 pub struct FrameStore {
     inner: Mutex<Inner>,
     ours: Mutex<Ours>,
-    /// What places looked like during the last seconds, if anybody wants to know. Always locked before `inner`.
-    replay: Mutex<Option<Replay>>,
     cv: Condvar,
 }
 
 impl Default for FrameStore {
     fn default() -> Self {
-        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new() }), ours: Mutex::default(), replay: Mutex::default(), cv: Condvar::new() }
+        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new(), places: VecDeque::new() }), ours: Mutex::default(), cv: Condvar::new() }
     }
 }
 
@@ -446,10 +492,22 @@ pub struct Recolored {
 }
 
 impl Recolored {
-    /// As a button does when the pointer is over it, or when it has been chosen. Only for the log so far: nothing is pressed because of it.
+    /// As a button does when the pointer is over it, or when it has been chosen. Only for the log.
     pub fn only_color(&self) -> bool {
         let (a, b) = self.contrast;
         self.alike.is_some_and(|k| k.abs() >= 0.9) && b >= a * 0.4 && a >= b * 0.4
+    }
+
+    /// The same thing written in the same place, on a ground that is still fading in or has got another shade: it can be pressed. Not what has
+    /// become paler, as a page does behind a question that came up, and not light on dark instead of dark on light.
+    pub fn only_shade(&self) -> bool {
+        let (a, b) = self.contrast;
+        self.alike.is_some_and(|k| k >= 0.97) && b >= a * 0.85 && a >= b * 0.4
+    }
+
+    /// There was something, and next to nothing is left of it.
+    pub fn emptied(&self) -> bool {
+        self.contrast.1 < self.contrast.0 * 0.25
     }
 }
 
@@ -504,17 +562,6 @@ fn restless_since(history: &VecDeque<(Instant, Moved)>, since: Instant, now: Ins
 }
 
 impl Inner {
-    /// Squares that moved all the time just before this moment, as a video does. Messages that follow each other quickly do not.
-    fn streaming(&self, at: Instant) -> Vec<bool> {
-        const OFTEN: usize = 8;
-        let mut times: Vec<usize> = vec![];
-        for m in self.history.iter().filter(|(t, _)| *t <= at && at - *t <= Duration::from_millis(800)).filter_map(|(_, m)| m.as_ref()) {
-            times.resize(m.len().max(times.len()), 0);
-            times.iter_mut().zip(m).for_each(|(n, &m)| *n += (m > 0) as usize);
-        }
-        times.into_iter().map(|n| n >= OFTEN).collect()
-    }
-
     fn calm(&self, at: Instant) -> Calm {
         let Some(f) = &self.frame else { return Calm { restless: vec![], threshold: 0, blind: false } };
         let (tw, th) = f.tiles();
@@ -589,6 +636,42 @@ impl FrameStore {
         if after.diff(before, r, Some(&mask)) > REGION_CHANGED { Drift::Changed } else { Drift::Always }
     }
 
+    /// Whether what is different at `r` has only passed by, as in a game that scrolls. Something around there never stopped moving, neither before
+    /// the picture `before` was taken nor up to now, and every square that looks different had things coming through it before. So not a file in
+    /// a list that was sorted anew beside a moving bar, nor a list that is written anew every second, nor a box that came up and stands there.
+    pub fn passes_by(&self, before: &Frame, now: &Frame, r: Rect) -> bool {
+        if !before.same_place(now) {
+            return false;
+        }
+        let mut mask = self.ours.lock().unwrap().mask(before, now).unwrap_or_else(|| Mask::none(now));
+        let (tw, th) = now.tiles();
+        let (across, down) = (|x: i32| (x.max(0) as usize / TILE).min(tw - 1), |y: i32| (y.max(0) as usize / TILE).min(th - 1));
+        let near: Vec<(usize, usize)> = (down(r.y0 - now.y)..=down(r.y1 - 1 - now.y)).flat_map(|y| (across(r.x0 - now.x)..=across(r.x1 - 1 - now.x)).map(move |x| (x, y))).collect();
+        let i = self.inner.lock().unwrap();
+        let moved = |at: Instant, squares: &[(usize, usize)]| -> Vec<Instant> {
+            let hit = |m: &Moved| m.as_ref().is_some_and(|m| squares.iter().any(|&(x, y)| m.get(y * tw + x).is_some_and(|&n| n > 0)));
+            i.history.iter().filter(|(t, m)| *t <= at && at - *t <= PASSING && hit(m)).map(|(t, _)| *t).collect()
+        };
+        let goes_on = |at: Instant| {
+            let mut last = at - PASSING;
+            moved(at, &near).into_iter().chain([at]).all(|t| t - std::mem::replace(&mut last, t) <= STOPPED)
+        };
+        for &(x, y) in &near {
+            let times = moved(before.at, &[(x, y)]);
+            if times.last().is_some_and(|&t| t - times[0] >= PASSING / 2) {
+                mask.hide_tile(x, y);
+            }
+        }
+        goes_on(before.at) && goes_on(Instant::now()) && now.diff(before, r, Some(&mask)) <= REGION_CHANGED
+    }
+
+    /// Whether the letters that stand here now were not there before. `r` is the place they take up and no more: a short word on a white list that
+    /// has come up on a white page changes next to nothing of a larger one.
+    pub fn written(&self, before: &Frame, after: &Frame, r: Rect) -> bool {
+        let mask = self.ours.lock().unwrap().mask(before, after);
+        !before.same_place(after) || after.diff(before, r, mask.as_ref()) > LETTERS_CHANGED
+    }
+
     /// How a place has changed since `before`, apart from our own marks.
     pub fn recolored(&self, before: &Frame, after: &Frame, r: Rect) -> Option<Recolored> {
         let mask = self.ours.lock().unwrap().mask(before, after);
@@ -607,35 +690,11 @@ impl FrameStore {
         after.diff(before, r, mask.as_ref()) > 0.02
     }
 
-    /// From now on it is remembered what every place looks like.
-    pub fn film(&self) {
-        self.replay.lock().unwrap().get_or_insert_default();
-    }
-
-    /// How a part of the screen has looked since then: the newest picture, and the looks, oldest first. None: nobody films.
-    pub fn looks(&self, area: impl Fn(&Frame) -> [u32; 4], since: Instant) -> Option<Vec<Look>> {
-        let r = self.replay.lock().unwrap();
-        let f = self.latest()?;
-        Some(r.as_ref()?.looks(&f, area(&f), since, Instant::now()))
-    }
-
-    /// Deduplicated keyframes around a local acoustic voice onset. Empty on static screens.
-    pub fn looks_around_onset(&self, area: impl FnOnce(&Frame) -> [u32; 4], onset: Instant) -> Option<Vec<Look>> {
-        let r = self.replay.lock().unwrap();
-        let f = self.latest()?;
-        Some(r.as_ref()?.looks_around_onset(&f, area(&f), onset, Instant::now()))
-    }
-
-    /// Where in this part of the screen something came and went since then, see `Replay::passing`, and since when that is known. What moves by
-    /// itself does not count.
-    pub fn passing(&self, area: [u32; 4], since: Instant, all: bool) -> Option<(Vec<[u32; 4]>, Instant)> {
-        let streams = {
-            let i = self.inner.lock().unwrap();
-            [i.streaming(since), i.streaming(Instant::now())]
-        };
-        let r = self.replay.lock().unwrap();
-        let (r, f) = (r.as_ref()?, self.latest()?);
-        Some((r.passing(&f, area, since, all, |k| streams.iter().any(|s| s.get(k) == Some(&true))), r.reaches(since)))
+    /// Which squares of the screen look different, and in how many pixels, apart from our own marks. None: these are two displays.
+    pub fn changed_squares(&self, before: &Frame, after: &Frame) -> Option<Vec<(usize, u32)>> {
+        // one pixel in four is compared
+        let squares = self.tile_diff(before, after)?.into_iter().enumerate().filter(|&(_, n)| n > 0);
+        Some(squares.map(|(k, n)| (k, n as u32 * 4)).collect())
     }
 
     pub fn push(&self, f: Frame) {
@@ -645,24 +704,25 @@ impl FrameStore {
             Some(Some(t)) => t.iter().map(|&n| n as u32).sum::<u32>() > f.threshold(),
             _ => true,
         };
-        let now = Instant::now();
-        // held until the new picture is in its place, so that the two always belong together
-        let mut replay = self.replay.lock().unwrap();
-        match (replay.as_mut(), &old, &moved) {
-            (Some(r), Some(o), Some(Some(t))) if t.iter().any(|&n| n > 0) => r.note(o, t.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, _)| k), now),
-            (Some(r), _, Some(None)) => r.clear(now),
-            _ => {}
+        let mut places = vec![];
+        if let (Some(o), Some(Some(t)), false) = (&old, &moved, changed) {
+            let mask = self.ours.lock().unwrap().mask(o, &f);
+            places = f.boxes(o, t.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, _)| k), mask.as_ref());
         }
+        let now = Instant::now();
         let mut i = self.inner.lock().unwrap();
         i.frame = Some(Arc::new(f));
-        drop(replay);
         match moved {
             Some(Some(t)) if t.iter().all(|&n| n == 0) => {}
-            Some(m) => i.history.push_back((now, m)),
+            Some(m) => {
+                i.history.push_back((now, m));
+                i.places.push_back((now, places));
+            }
             None => {}
         }
         while i.history.front().is_some_and(|(t, _)| now - *t > MEMORY) {
             i.history.pop_front();
+            i.places.pop_front();
         }
         if changed {
             self.cv.notify_all();
@@ -710,6 +770,11 @@ impl FrameStore {
         t.iter().enumerate().filter(|&(k, _)| !c.restless.get(k).copied().unwrap_or(false) && touches(k)).map(|(_, &n)| n as u32).sum()
     }
 
+    /// Whether nothing at all is different, not even where something moves all the time.
+    pub fn same(&self, before: &Frame, after: &Frame) -> bool {
+        self.tile_diff(before, after).is_some_and(|t| t.iter().all(|&n| n == 0))
+    }
+
     /// Whether `after` differs from `before` in more than what was moving anyway at `at`.
     pub fn differs(&self, before: &Frame, after: &Frame, at: Instant) -> bool {
         let c = self.calm(at);
@@ -748,6 +813,54 @@ impl FrameStore {
                     }
                 }
             }
+        }
+        changed.iter().zip(&going).filter(|(_, g)| !**g).map(|(&n, _)| n as u32).sum::<u32>() > threshold
+    }
+
+    /// The same, but something may still move close by, as long as it is something of its own: a menu can be read while a thin bar runs along above
+    /// it, and nobody has to wait for that. What the bar has left behind belongs to the bar.
+    pub fn something_rests(&self, before: &Frame, rest: Duration, now: Instant) -> bool {
+        let (after, threshold, moving) = {
+            let i = self.inner.lock().unwrap();
+            let Some(f) = i.frame.clone() else { return false };
+            let calm = i.calm(now - rest);
+            let tw = f.tiles().0;
+            let mut moving = vec![];
+            for ((t, m), (_, places)) in i.history.iter().zip(&i.places).rev() {
+                if now.saturating_duration_since(*t) >= rest {
+                    break;
+                }
+                if calm.moved(m) {
+                    return false;
+                }
+                for (k, _) in m.iter().flatten().enumerate().filter(|(_, n)| **n > 0) {
+                    let (x, y) = ((k % tw * TILE) as i32, (k / tw * TILE) as i32);
+                    let all = Rect { x0: x, y0: y, x1: x + TILE as i32, y1: y + TILE as i32 };
+                    moving.push(places.iter().find(|p| p.0 == k).map_or(all, |p| p.1));
+                }
+            }
+            (f, calm.threshold, moving)
+        };
+        let mask = self.ours.lock().unwrap().mask(before, &after);
+        let Some((cw, changed)) = after.cell_diff(before, mask.as_ref()) else { return true };
+        let ch = changed.len() / cw;
+        let mut going = vec![false; changed.len()];
+        let mut edge = vec![];
+        // `r` and one cell around it
+        let mut spread = |x0: usize, y0: usize, x1: usize, y1: usize, edge: &mut Vec<usize>| {
+            for k in (y0.saturating_sub(1)..=(y1 + 1).min(ch - 1)).flat_map(|y| (x0.saturating_sub(1)..=(x1 + 1).min(cw - 1)).map(move |x| y * cw + x)) {
+                if !going[k] && changed[k] > 0 {
+                    going[k] = true;
+                    edge.push(k);
+                }
+            }
+        };
+        for r in &moving {
+            let cell = |v: i32| v.max(0) as usize >> CELL;
+            spread(cell(r.x0), cell(r.y0), cell(r.x1 - 1), cell(r.y1 - 1), &mut edge);
+        }
+        while let Some(k) = edge.pop() {
+            spread(k % cw, k / cw, k % cw, k / cw, &mut edge);
         }
         changed.iter().zip(&going).filter(|(_, g)| !**g).map(|(&n, _)| n as u32).sum::<u32>() > threshold
     }
@@ -825,6 +938,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_short_word_that_came_up_on_white_is_new() {
+        let st = FrameStore::default();
+        let (before, mut after) = (flat(800, 600, 255), flat(800, 600, 255));
+        // three thin letters, as 305 in a list that opened over a white page
+        for x in [400, 408, 416] {
+            paint(&mut after, Rect { x0: x, y0: 300, x1: x + 2, y1: 311 }, 30);
+        }
+        let word = Rect { x0: 396, y0: 298, x1: 425, y1: 313 };
+        assert!(!st.region_changed(&before, &after, Rect::around(410, 305, 60, 40)), "next to nothing of a larger place");
+        assert!(st.written(&before, &after, word));
+        assert!(!st.written(&after, &after, word), "it stood there before");
+        assert!(!st.written(&before, &after, Rect { x0: 396, y0: 330, x1: 425, y1: 345 }), "beside it");
+    }
+
+    #[test]
     fn what_we_draw_ourselves_is_no_change() {
         let st = FrameStore::default();
         let (mark, near) = (Rect { x0: 400, y0: 300, x1: 600, y1: 340 }, Rect::around(500, 320, 60, 40));
@@ -863,8 +991,42 @@ pub mod tests {
         let n = st.inner.lock().unwrap().history.len();
         st.push(f);
         // a picture like the last one is no motion
-        if let Some(h) = st.inner.lock().unwrap().history.get_mut(n) {
+        let mut i = st.inner.lock().unwrap();
+        if let Some(h) = i.history.get_mut(n) {
             h.0 = at;
+            i.places[n].0 = at;
+        }
+    }
+
+    /// A menu with a bar that runs along above it for a second, as thin as a line, close to four buttons.
+    #[test]
+    fn a_menu_can_be_read_while_a_bar_runs_along_above_it() {
+        let ms = Duration::from_millis;
+        for (gap, buttons) in [(39, true), (39, false), (0, true)] {
+            let (st, t0) = (FrameStore::default(), Instant::now());
+            let screen = |n: i32| {
+                let mut f = flat(2560, 1440, 240);
+                paint(&mut f, Rect { x0: 825, y0: 613, x1: 825 + 33 * n, y1: 619 }, 90);
+                for k in 0..4 {
+                    // its color changes all the time, by so little that nobody sees it from one picture to the next
+                    let at = 834 + k * 227;
+                    // a bar right on top of one single surface is part of it
+                    let wide = if gap > 0 { 209 } else { 227 };
+                    paint(&mut f, Rect { x0: at, y0: 619 + gap, x1: at + wide, y1: 736 + gap }, if buttons { 120 - n as u8 } else { 240 });
+                }
+                f
+            };
+            st.push(flat(2560, 1440, 240));
+            let seen = st.latest().unwrap();
+            for n in 1..=27 {
+                let now = t0 + ms(33) * n as u32;
+                push_at(&st, screen(n), now);
+                let rests = st.something_rests(&seen, ms(100), now + ms(2));
+                // the first picture brings the menu itself
+                assert_eq!(rests, n > 3 && buttons && gap > 0, "{n}, {gap} pixels below it");
+                assert!(!st.came_to_rest(&seen, ms(100), now + ms(2)), "{n}: for whoever waits for the end of all of it");
+            }
+            assert!(st.something_rests(&seen, ms(100), t0 + ms(1200)) && st.came_to_rest(&seen, ms(100), t0 + ms(1200)), "the bar is through");
         }
     }
 
@@ -888,6 +1050,7 @@ pub mod tests {
                 let now = t0 + ms(100) * n as u32;
                 push_at(&st, screen(n), now);
                 assert!(!st.came_to_rest(&seen, rest, now + ms(20)), "{n}: what it has left behind stands still, but it is on its way");
+                assert!(!st.something_rests(&seen, rest, now + ms(20)), "{n}: and that is nothing of its own");
             }
             // from now on only the wallpaper moves, if there is one
             for n in 81..=100 {
@@ -897,27 +1060,6 @@ pub mod tests {
             let done = st.latest().unwrap();
             assert!(!st.came_to_rest(&done, rest, t0 + ms(10_020)), "whoever has seen it like that already learns nothing new");
         }
-    }
-
-    /// Four messages in one place, each for a moment, beside a video.
-    #[test]
-    fn messages_that_follow_each_other_are_no_video() {
-        let (s, t0) = (FrameStore::default(), Instant::now());
-        s.film();
-        let draw = |ms: u64| {
-            let mut f = flat(1280, 960, 200);
-            paint(&mut f, Rect { x0: 0, y0: 0, x1: 300, y1: 200 }, (ms / 40 * 60 % 250) as u8);
-            if ms >= 900 {
-                paint(&mut f, Rect { x0: 800, y0: 700, x1: 1100, y1: 800 }, [30, 100, 160, 60][((ms - 900) / 320).min(3) as usize]);
-            }
-            f
-        };
-        while t0.elapsed() < Duration::from_millis(2100) {
-            s.push(draw(t0.elapsed().as_millis() as u64));
-            std::thread::sleep(Duration::from_millis(33));
-        }
-        let (found, _) = s.passing([0, 0, 1280, 960], t0 + Duration::from_millis(850), false).unwrap();
-        assert_eq!(found, [[768, 640, 1152, 832]]);
     }
 
     #[test]
@@ -1186,12 +1328,16 @@ pub mod tests {
         assert!(same.changed == 0.0 && same.only_color() && same.shift == [0.0; 3]);
         let lit = how(&before, &button(170, 20, 110));
         assert!(lit.changed > 0.5 && lit.only_color() && lit.shift[0] < -30.0, "{lit:?}");
+        // a card that is still fading in, white on a ground that gets darker; a page that goes pale behind a question
+        let (card, page) = (how(&button(100, 255, 110), &button(60, 255, 110)), how(&before, &button(115, 15, 110)));
+        assert!(card.changed > 0.5 && card.only_shade(), "{card:?}");
+        assert!(page.only_color() && !page.only_shade(), "{page:?}");
         let chosen = how(&before, &button(40, 240, 110));
-        assert!(chosen.only_color() && chosen.alike.unwrap() < -0.9, "light on dark instead of dark on light: {chosen:?}");
+        assert!(chosen.only_color() && !chosen.only_shade() && chosen.alike.unwrap() < -0.9, "light on dark instead of dark on light: {chosen:?}");
         let moved = how(&before, &button(230, 30, 116));
-        assert!(!moved.only_color(), "{moved:?}");
+        assert!(!moved.only_color() && !moved.only_shade(), "{moved:?}");
         let gone = how(&before, &flat(320, 240, 230));
-        assert!(gone.alike.is_none() && !gone.only_color());
+        assert!(gone.alike.is_none() && !gone.only_color() && !gone.only_shade());
         assert!(st.recolored(&before, &flat(640, 480, 230), place).is_none(), "another display");
     }
 

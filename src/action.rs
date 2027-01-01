@@ -11,6 +11,8 @@ pub enum WaitFor {
     /// The user does the next step by hand.
     Step,
     Screen,
+    /// The screen as well, but something there is about to happen or keeps moving: looked at again after so many milliseconds at the latest.
+    Again(u64),
 }
 
 /// What `draw` can draw.
@@ -38,12 +40,41 @@ impl Pen {
     }
 }
 
+/// In which way something is pressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Click,
+    Double,
+    Right,
+}
+
+impl Way {
+    pub fn read(word: &str) -> Option<Self> {
+        Some(match word.to_lowercase().as_str() {
+            "click" => Self::Click,
+            "double" => Self::Double,
+            "right" => Self::Right,
+            _ => return None,
+        })
+    }
+
+    pub fn at(self, x: i32, y: i32) -> Action {
+        match self {
+            Self::Click => Action::Click { x, y },
+            Self::Double => Action::DoubleClick { x, y },
+            Self::Right => Action::RightClick { x, y },
+        }
+    }
+}
+
 /// Points are pixels of the screenshot the model saw.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Click { x: i32, y: i32 },
     DoubleClick { x: i32, y: i32 },
     RightClick { x: i32, y: i32 },
+    /// Something that is not on the screenshot yet, by the words on it, as soon as they appear.
+    ClickText { way: Way, text: String },
     Move { x: i32, y: i32 },
     /// Press at the first point, carry it to the second one and let go there.
     Drag { x: i32, y: i32, to: (i32, i32) },
@@ -58,7 +89,8 @@ pub enum Action {
     /// Between two steps of one answer: the next one comes this long after the one before.
     Pause { ms: u64 },
     Wait { on: WaitFor },
-    AskConfirm { what: String },
+    /// `then`: what is done as soon as the user has said yes, without asking again.
+    AskConfirm { what: String, then: Vec<Action> },
     /// Look at another display; 1 is the primary one.
     SwitchDisplay { screen: i32 },
     /// See earlier screens again.
@@ -67,8 +99,8 @@ pub enum Action {
     PastDays { from: String, to: String },
     /// The user has said how they want things from now on. What of it is kept is found out from their own words alone, so nothing is said here.
     Remember,
-    /// See the screen sharply once; or only the part between two corners, as large as it can be shown.
-    LookCloser { part: Option<[i32; 4]> },
+    /// See the screen sharply once; or only the parts between two corners each, as large as they can be shown.
+    LookCloser { parts: Vec<[i32; 4]> },
     /// With the next screenshot, see how the part between two corners has looked meanwhile.
     Watch { part: [i32; 4] },
     /// What the user reads at the top of the screen while this task goes on; None: nothing in particular.
@@ -87,16 +119,14 @@ pub enum Action {
     EditText { id: String, line: i32, text: String },
     /// Carry a mark until its top left corner is at a point.
     MoveMark { id: String, x: i32, y: i32 },
-    /// One mark, or "all". `only`: the user asked for nothing else.
-    Erase { id: String, only: bool },
+    /// One mark, or "all".
+    Erase { id: String },
     Restyle { id: String, look: Look },
-    /// Put a text back that is gone, because the user asks what it said.
-    ShowAgain { id: String, only: bool },
     Done,
 }
 
 /// Functions that only draw or write over the screen; the programs below notice nothing.
-const MARKS: [&str; 8] = ["reply", "draw", "label", "edit_text", "move_mark", "erase", "restyle", "show_again"];
+const MARKS: [&str; 7] = ["reply", "draw", "label", "edit_text", "move_mark", "erase", "restyle"];
 
 pub fn draws(name: &str) -> bool {
     MARKS.contains(&name)
@@ -104,7 +134,7 @@ pub fn draws(name: &str) -> bool {
 
 /// Nothing after one of these can count: what to do then depends on the user, on another picture, or there is nothing left to do.
 pub fn ends_the_answer(name: &str) -> bool {
-    ["wait", "ask_confirm", "switch_display", "look_back", "past_days", "look_closer", "done"].contains(&name)
+    ["wait", LOOK_AGAIN, "ask_confirm", "switch_display", "look_back", "past_days", "look_closer", "done"].contains(&name)
 }
 
 /// Neither done to the computer nor drawn on the screen: they may stand anywhere in an answer.
@@ -115,23 +145,40 @@ pub fn aside(name: &str) -> bool {
 /// The function that takes a list of steps. Asked for one function call for each step, the model gives one step an answer, however much it is told
 /// that it could give more; asked for a list, it writes them all down.
 pub const ACT: &str = "act";
-const STEPS: [&str; 16] =
-    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", "task", "take_note", WATCH];
+const STEPS: [&str; 17] =
+    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", LOOK_AGAIN, "task", "take_note", WATCH];
+const LOOK_AGAIN: &str = "look_again";
 /// Only offered if the settings say so.
 pub const WATCH: &str = "watch";
+/// The answer to a second look: there it is.
+pub const POINT: &str = "point";
+
+/// What is to be pressed may be called one of several things: `"关闭续费" | "管理续费"`, the likeliest first.
+pub fn names(s: &str) -> Vec<String> {
+    let bare = |n: &str| n.trim_matches(|c: char| c.is_whitespace() || "\"“”「」'。".contains(c)).to_string();
+    s.split(['|', '｜']).map(bare).filter(|n| n.contains(char::is_alphanumeric)).collect()
+}
 
 /// One of the steps `act` takes.
 pub fn is_step(name: &str) -> bool {
     STEPS.contains(&name)
 }
 
+/// So many parts of the screen are enlarged at once.
+pub const MOST_PARTS: usize = 4;
+
+/// What may be placed on an enlarged part of the screen instead of the whole: `on` says on which one.
+pub fn placed_on_parts(name: &str) -> bool {
+    ["click", "double_click", "right_click", "move", "drag", "draw", "label"].contains(&name)
+}
+
 /// How each step is written, for a model that has written one that cannot be read.
-const WRITTEN: [&str; 16] = [
-    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80}"#,
-    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"x":60,"y":120}"#,
-    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"x":700,"y":80}"#,
-    r#"{"do":"move","x":700,"y":80}"#,
-    r#"{"do":"drag","x":200,"y":300,"to_x":600,"to_y":300}"#,
+const WRITTEN: [&str; 17] = [
+    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"on":0,"x":700,"y":80}"#,
+    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"on":0,"x":60,"y":120}"#,
+    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"on":0,"x":700,"y":80}"#,
+    r#"{"do":"move","on":0,"x":700,"y":80}"#,
+    r#"{"do":"drag","on":0,"x":200,"y":300,"to_x":600,"to_y":300}"#,
     r#"{"do":"hold","keys":"ctrl"}"#,
     r#"{"do":"release"}"#,
     r#"{"do":"scroll","x":700,"y":500,"direction":"down","notches":5}"#,
@@ -140,6 +187,7 @@ const WRITTEN: [&str; 16] = [
     r#"{"do":"open_app","name":"记事本"}"#,
     r#"{"do":"pause","ms":300}"#,
     r#"{"do":"wait"}"#,
+    r#"{"do":"look_again","ms":800}"#,
     r#"{"do":"task","name":"比较价格"}"#,
     r#"{"do":"take_note","text":"第一家 30 元"}"#,
     r#"{"do":"watch","x":600,"y":80,"to_x":900,"to_y":200}"#,
@@ -147,9 +195,13 @@ const WRITTEN: [&str; 16] = [
 
 /// What to tell the model about a step the program could not read: `name` is what it called it. `tools`: the functions it was offered.
 pub fn how_to_write(name: &str, tools: &Value) -> String {
-    let offered = |name: &str| name != WATCH || tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().is_some_and(|s| s.iter().any(|s| s["properties"]["do"]["enum"][0] == WATCH));
+    let offered = |name: &str| name != WATCH || tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().is_some_and(|s| s.iter().any(|s| s["properties"]["do"]["enum"][0] == name));
     if let Some(i) = STEPS.iter().position(|s| *s == name && offered(name)) {
-        return format!("something in it is missing or of the wrong kind; this one is written like {}", WRITTEN[i]);
+        let on = if placed_on_parts(name) { ". \"on\" is 0 for the whole screen, or the number of an enlarged picture that came with this very screenshot, and then x and y have to be on that picture" } else { "" };
+        return format!("something in it is missing or of the wrong kind; this one is written like {}{on}", WRITTEN[i]);
+    }
+    if name == "look_closer" {
+        return r#"something in it is missing or of the wrong kind; it is written like {"parts":[{"x":100,"y":200,"to_x":500,"to_y":400}]}"#.into();
     }
     let function = tools.as_array().into_iter().flatten().find(|f| f["name"] == name && name != ACT);
     if let Some(p) = function.map(|f| &f["parameters"]["properties"]) {
@@ -157,11 +209,13 @@ pub fn how_to_write(name: &str, tools: &Value) -> String {
         return format!("something in it is missing or of the wrong kind; {name} needs {}", fields.join(", "));
     }
     let what = if name.is_empty() || name == ACT { "every step has to begin with \"do\" and its kind" } else { "there is no such step" };
-    format!("{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release", WRITTEN[..WRITTEN.len() - !offered(WATCH) as usize].join(" "))
+    format!("{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release", STEPS.iter().zip(WRITTEN).filter(|(s, _)| offered(s)).map(|(_, w)| w).collect::<Vec<_>>().join(" "))
 }
 
 /// Longer waits are for `wait`, which looks at the screen meanwhile.
 const LONGEST_PAUSE: u64 = 60_000;
+/// Whoever wants to look again so late may as well be told when something has happened.
+const LATEST_LOOK: i64 = 600_000;
 
 pub fn beside(p: (i32, i32), (w, h): (u32, u32)) -> bool {
     p.0 < 0 || p.1 < 0 || p.0 > w as i32 || p.1 > h as i32
@@ -202,15 +256,27 @@ impl Action {
                 "step" => WaitFor::Step,
                 _ => WaitFor::User,
             } },
-            "ask_confirm" => Self::AskConfirm { what: s("what")? },
+            LOOK_AGAIN => Self::Wait { on: WaitFor::Again(f.get("ms")?.as_i64()?.clamp(0, LATEST_LOOK) as u64) },
+            "ask_confirm" => {
+                let lines = f.get("then").and_then(Value::as_str).unwrap_or("").lines().filter(|l| !l.trim().is_empty());
+                // whatever comes after a line that cannot be read relies on it
+                let then = lines.map_while(Self::from_line).filter(|a| !matches!(a, Self::Wait { .. })).collect();
+                Self::AskConfirm { what: s("what")?, then }
+            }
             "switch_display" => Self::SwitchDisplay { screen: n("screen")? },
             "look_back" => Self::LookBack { pages: f.get("pages")?.as_array()?.iter().map(|v| v.as_i64().map(|v| v as i32)).collect::<Option<_>>()? },
             "past_days" => Self::PastDays { from: s("from")?, to: s("to")? },
             "remember" => Self::Remember,
             "look_closer" => {
-                let corners = ["x", "y", "to_x", "to_y"].map(n);
-                let part = corners.iter().all(Option::is_some).then(|| corners.map(|v| v.unwrap_or_default()));
-                Self::LookCloser { part: if corners.iter().any(Option::is_some) { Some(part?) } else { None } }
+                let corners = |f: &Map<String, Value>| ["x", "y", "to_x", "to_y"].map(|k| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32));
+                let part = |c: [Option<i32>; 4]| c.iter().all(Option::is_some).then(|| c.map(Option::unwrap_or_default));
+                let parts = match f.get("parts") {
+                    Some(all) => all.as_array()?.iter().map(|p| part(corners(p.as_object()?))).collect::<Option<Vec<_>>>()?,
+                    // whoever writes only one may leave the list out
+                    None if corners(f).iter().any(Option::is_some) => vec![part(corners(f))?],
+                    None => vec![],
+                };
+                Self::LookCloser { parts: parts.into_iter().take(MOST_PARTS).collect() }
             }
             WATCH => Self::Watch { part: [n("x")?, n("y")?, n("to_x")?, n("to_y")?] },
             "task" => Self::Task { name: maybe("name")?, lasting: f.get("lasting").and_then(Value::as_bool).unwrap_or(false) },
@@ -229,9 +295,51 @@ impl Action {
             "label" => Self::Label { id: s("id")?, x: n("x")?, y: n("y")?, with: maybe("with")?, look: look("plate")?, stay: stay()?, text: s("text")? },
             "edit_text" => Self::EditText { id: s("id")?, line: n("line")?, text: s("text")? },
             "move_mark" => Self::MoveMark { id: s("id")?, x: n("x")?, y: n("y")? },
-            "erase" => Self::Erase { id: s("id")?, only: f.get("only").and_then(Value::as_bool).unwrap_or(false) },
+            "erase" => Self::Erase { id: s("id")? },
             "restyle" => Self::Restyle { id: s("id")?, look: look("plate")? },
-            "show_again" => Self::ShowAgain { id: s("id")?, only: f.get("only").and_then(Value::as_bool).unwrap_or(false) },
+            "done" => Self::Done,
+            _ => return None,
+        })
+    }
+
+    /// A step written as a line of plain text: `click 12 34`. A third of the letters of a function call, and there so much sooner.
+    pub fn from_line(line: &str) -> Option<Self> {
+        let line = line.trim().trim_matches('`').trim_start_matches("- ").trim();
+        let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let n: Vec<i32> = rest.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+        let at = |i: usize| Some((*n.get(i)?, *n.get(i + 1)?));
+        let text = || Some(rest.to_string()).filter(|t| !t.is_empty());
+        let verb = verb.to_lowercase();
+        if let Some(way) = Way::read(&verb) {
+            return Some(match rest.strip_prefix(['"', '“', '「', '\'']) {
+                Some(_) => Self::ClickText { way, text: Some(names(rest).join("|")).filter(|n| !n.is_empty())? },
+                None => at(0).map(|(x, y)| way.at(x, y))?,
+            });
+        }
+        Some(match verb.as_str() {
+            "move" => at(0).map(|(x, y)| Self::Move { x, y })?,
+            "drag" => at(0).zip(at(2)).map(|((x, y), to)| Self::Drag { x, y, to })?,
+            WATCH => Self::from_fields(WATCH, &Map::from_iter(["x", "y", "to_x", "to_y"].iter().zip(&n).map(|(k, v)| (k.to_string(), json!(v)))))?,
+            "scroll" => at(0).map(|(x, y)| Self::Scroll { x, y, down: !rest.contains("up"), notches: n.get(2).copied().unwrap_or(5).clamp(1, 30) })?,
+            "type" => Self::Type { text: text()?.replace("\\n", "\n") },
+            "key" => Self::Hotkey { keys: crate::keys::Combo::parse(rest).ok().map(|_| rest.to_lowercase())? },
+            "open" => Self::OpenApp { name: text()? },
+            "pause" => Self::Pause { ms: (*n.first()? as u64).min(LONGEST_PAUSE) },
+            "hold" => Self::Hold { keys: text()? },
+            "release" => Self::Release,
+            // `wait then "字"`: what is to be pressed as soon as it is there; if it does not come, the picture is looked at as after any wait
+            "wait" => match rest.strip_prefix("then").map(|r| r.trim().trim_start_matches("click").trim()).filter(|r| r.starts_with(['"', '“', '「', '\''])) {
+                Some(on) => Self::ClickText { way: Way::Click, text: Some(names(on).join("|")).filter(|n| !n.is_empty())? },
+                None => Self::Wait { on: WaitFor::Screen },
+            },
+            LOOK_AGAIN => Self::Wait { on: WaitFor::Again((*n.first()? as i64).min(LATEST_LOOK) as u64) },
+            "task" => {
+                let (name, lasting) = rest.strip_suffix(" lasting").map_or((rest, false), |n| (n.trim(), true));
+                Self::Task { name: Some(name.to_string()).filter(|n| !n.is_empty() && n != "-"), lasting }
+            }
+            "note" => Self::TakeNote { text: text()? },
+            "erase" => Self::from_fields("erase", &Map::from_iter([("id".to_string(), json!(text()?))]))?,
             "done" => Self::Done,
             _ => return None,
         })
@@ -269,11 +377,6 @@ impl Action {
         draws(&self.name())
     }
 
-    /// Shows the user something on the screen, other than an answer in words. A wrong one is soon put right.
-    pub fn points_out(&self) -> bool {
-        matches!(self, Self::Draw { .. } | Self::Label { .. } | Self::MoveMark { .. } | Self::Restyle { .. } | Self::ShowAgain { .. })
-    }
-
     /// Presses a mouse button at a point.
     pub fn presses(&self) -> bool {
         matches!(self, Self::Click { .. } | Self::DoubleClick { .. } | Self::RightClick { .. } | Self::Drag { .. })
@@ -293,7 +396,7 @@ impl Action {
     /// Done with mouse or keyboard, or time that has to go by before the next step or the next picture.
     pub fn by_hand(&self) -> bool {
         self.point().is_some()
-            || matches!(self, Self::Type { .. } | Self::Hotkey { .. } | Self::OpenApp { .. } | Self::Pause { .. } | Self::Wait { on: WaitFor::Screen } | Self::Hold { .. } | Self::Release)
+            || matches!(self, Self::ClickText { .. } | Self::Type { .. } | Self::Hotkey { .. } | Self::OpenApp { .. } | Self::Pause { .. } | Self::Wait { on: WaitFor::Screen | WaitFor::Again(_) } | Self::Hold { .. } | Self::Release)
     }
 
     /// Where the pointer has to go first.
@@ -343,6 +446,7 @@ impl Action {
         matches!(
             self,
             Self::Type { .. }
+                | Self::ClickText { .. }
                 | Self::AskConfirm { .. }
                 | Self::Reply { .. }
                 | Self::Draw { .. }
@@ -359,6 +463,7 @@ impl Action {
             Self::Click { x, y } => format!("点击 ({x}, {y})"),
             Self::DoubleClick { x, y } => format!("双击 ({x}, {y})"),
             Self::RightClick { x, y } => format!("右键点击 ({x}, {y})"),
+            Self::ClickText { way, text } => format!("{}“{}”", ["点击", "双击", "右键点击"][*way as usize], text.replace('|', "”或“")),
             Self::Move { x, y } => format!("移到 ({x}, {y})"),
             Self::Drag { x, y, to } => format!("从 ({x}, {y}) 拖到 ({}, {})", to.0, to.1),
             Self::Hold { keys } => match keys.as_str() {
@@ -374,13 +479,14 @@ impl Action {
             Self::OpenApp { name } => format!("打开程序“{name}”"),
             Self::Pause { ms } => format!("暂停 {} 秒", *ms as f64 / 1000.0),
             Self::Wait { on: WaitFor::Screen } => "等画面停稳".into(),
+            Self::Wait { on: WaitFor::Again(_) } => "继续看画面".into(),
             Self::Wait { .. } => "等待".into(),
-            Self::AskConfirm { what } => format!("请求确认：{what}"),
+            Self::AskConfirm { what, .. } => format!("请求确认：{what}"),
             Self::SwitchDisplay { screen } => format!("切换到屏幕 {screen}"),
             Self::LookBack { .. } => "查看之前的画面".into(),
             Self::PastDays { .. } => "查看使用记录".into(),
             Self::Remember => "修改自定义指令".into(),
-            Self::LookCloser { part: None } => "请求清晰截图".into(),
+            Self::LookCloser { parts } if parts.is_empty() => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
             Self::Watch { .. } => "留意一处的变化".into(),
             Self::Task { name, .. } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
@@ -397,7 +503,6 @@ impl Action {
             Self::Erase { id, .. } if id == "all" => "清除全部标注".into(),
             Self::Erase { .. } => "清除标注".into(),
             Self::Restyle { .. } => "修改标注样式".into(),
-            Self::ShowAgain { .. } => "重新显示".into(),
             Self::Done => "完成".into(),
         }
     }
@@ -408,6 +513,7 @@ impl Action {
             Self::Click { x, y } => format!("click({x}, {y})"),
             Self::DoubleClick { x, y } => format!("double_click({x}, {y})"),
             Self::RightClick { x, y } => format!("right_click({x}, {y})"),
+            Self::ClickText { way, text } => format!("{}({text:?})", ["click_text", "double_click_text", "right_click_text"][*way as usize]),
             Self::Move { x, y } => format!("move({x}, {y})"),
             Self::Drag { x, y, to } => format!("drag({x}, {y} -> {}, {})", to.0, to.1),
             Self::Hold { keys } => format!("hold({keys})"),
@@ -417,14 +523,15 @@ impl Action {
             Self::Hotkey { keys } => format!("hotkey({keys})"),
             Self::OpenApp { name } => format!("open_app({name:?})"),
             Self::Pause { ms } => format!("pause({ms})"),
+            Self::Wait { on: WaitFor::Again(ms) } => format!("{LOOK_AGAIN}({ms})"),
             Self::Wait { on } => format!("wait({on:?})"),
-            Self::AskConfirm { what } => format!("ask_confirm({what:?})"),
+            Self::AskConfirm { what, .. } => format!("ask_confirm({what:?})"),
             Self::SwitchDisplay { screen } => format!("switch_display({screen})"),
             Self::LookBack { pages } => format!("look_back({})", pages.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")),
             Self::PastDays { from, to } => format!("past_days({from} to {to})"),
             Self::Remember => "remember".into(),
-            Self::LookCloser { part: None } => "look_closer".into(),
-            Self::LookCloser { part: Some([x, y, a, b]) } => format!("look_closer({x}, {y} to {a}, {b})"),
+            Self::LookCloser { parts } if parts.is_empty() => "look_closer".into(),
+            Self::LookCloser { parts } => format!("look_closer({})", parts.iter().map(|[x, y, a, b]| format!("{x}, {y} to {a}, {b}")).collect::<Vec<_>>().join("; ")),
             Self::Watch { part: [x, y, a, b] } => format!("watch({x}, {y} to {a}, {b})"),
             Self::Task { name, lasting } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?}{})", if *lasting { ", lasting" } else { "" })),
             Self::TakeNote { text } => format!("take_note({text:?})"),
@@ -439,7 +546,6 @@ impl Action {
             Self::MoveMark { id, x, y } => format!("move_mark({id:?}, {x}, {y})"),
             Self::Erase { id, .. } => format!("erase({id:?})"),
             Self::Restyle { id, .. } => format!("restyle({id:?})"),
-            Self::ShowAgain { id, .. } => format!("show_again({id:?})"),
             Self::Done => "done".into(),
         }
     }
@@ -565,15 +671,30 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     let size = json!({"type": "string", "enum": annotate::SIZES});
     let stay = json!({"type": "string", "enum": annotate::STAYS, "description": p.tool("stay")});
     let mark = json!({"type": "string", "description": p.tool("mark_id")});
-    let xy = json!({"x": int, "y": int});
+    // on which picture a place is comes before the place, so that nobody has to wait for it
+    let on = json!({"type": "integer", "description": p.tool("on")});
+    let placed = |props: Value| {
+        let mut all = Map::new();
+        for (k, v) in props.as_object().expect("object") {
+            if case.parts && ["x", "points"].contains(&k.as_str()) {
+                all.insert("on".into(), on.clone());
+            }
+            all.insert(k.clone(), v.clone());
+        }
+        Value::Object(all)
+    };
+    let xy = placed(json!({"x": int, "y": int}));
     // a model that finds small things only at the second look says what it is after, and whether it is small. In words first: that alone
     // makes it hit more often
     let pressed = if case.parts {
-        let mut all = json!({"target": {"type": "string", "description": p.tool("target")}, "small": {"type": "boolean", "description": p.tool("small")}, "x": int, "y": int});
-        if !case.twice {
-            all.as_object_mut().expect("object").shift_remove("small");
-        }
-        all
+        let mut all = Map::from_iter([("target".to_string(), json!({"type": "string", "description": p.tool("target")}))]);
+        let mut more = |k: &str, on: bool, v: Value| drop(on.then(|| all.insert(k.into(), v)));
+        more("text", case.words, json!({"type": "string", "description": p.tool("target_text")}));
+        more("small", case.twice, json!({"type": "boolean", "description": p.tool("small")}));
+        more("on", true, on.clone());
+        more("x", true, int.clone());
+        more("y", true, int.clone());
+        Value::Object(all)
     } else {
         xy.clone()
     };
@@ -586,16 +707,17 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let fields = match name {
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
             // what is looked at before every press has to have a name
-            "drag" if case.precise => json!({"target": {"type": ["string", "null"], "description": p.tool("grabbed")}, "x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" if case.precise => placed(json!({"target": {"type": ["string", "null"], "description": p.tool("grabbed")}, "x": int, "y": int, "to_x": int, "to_y": int})),
             "hold" if case.precise => json!({"keys": string, "target": {"type": ["string", "null"], "description": p.tool("grabbed")}}),
-            "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" => placed(json!({"x": int, "y": int, "to_x": int, "to_y": int})),
+            WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
             "hotkey" | "hold" => json!({"keys": string}),
             "open_app" => json!({"name": string}),
             // only where everything that is said reaches the model as long as the task goes on
             "task" if case.open_task && !case.whole => json!({"name": {"type": ["string", "null"]}, "lasting": {"type": "boolean", "description": p.tool("task_lasting")}}),
             "task" => json!({"name": {"type": ["string", "null"]}}),
-            "pause" => json!({"ms": int}),
+            "pause" | LOOK_AGAIN => json!({"ms": int}),
             "release" | "wait" => json!({}),
             "move" => xy.clone(),
             _ => pressed.clone(),
@@ -616,9 +738,11 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     if case.film {
         act["description"] = json!(format!("{}{}", p.tool(ACT), p.tool("act_film")));
     }
-    let mut all = vec![act];
+    // the steps are written as plain text then, and that everything is done as well
+    let mut all = if case.lines { vec![] } else { vec![act] };
     if case.parts {
-        let mut look = f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int}));
+        let part = json!({"type": "object", "properties": {"x": int, "y": int, "to_x": int, "to_y": int}, "required": ["x", "y", "to_x", "to_y"], "additionalProperties": false});
+        let mut look = f("look_closer", json!({"parts": {"type": "array", "items": part}}));
         if case.twice {
             look["description"] = json!(format!("{}{}", p.tool("look_closer"), p.tool("look_closer_second_look")));
         }
@@ -627,20 +751,25 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         all.push(f("look_closer", json!({})));
     }
     all.extend([
-        f("draw", json!({"id": mark, "shape": {"type": "string", "enum": ["line", "arrow", "circle", "box"]},
+        f("draw", placed(json!({"id": mark, "shape": {"type": "string", "enum": ["line", "arrow", "circle", "box"]},
             "text": {"type": ["string", "null"], "description": p.tool("draw_text")},
             "color": color, "fill": plate, "stay": stay,
-            "points": {"type": "array", "items": {"type": "array", "items": int}, "description": p.tool("draw_points")}})),
-        f("label", json!({"id": mark, "x": int, "y": int,
+            "points": {"type": "array", "items": {"type": "array", "items": int}, "description": p.tool("draw_points")}}))),
+        f("label", placed(json!({"id": mark, "x": int, "y": int,
             "with": {"type": ["string", "null"], "description": p.tool("label_with")},
             "size": size, "color": color, "plate": plate, "stay": stay,
-            "text": {"type": "string", "description": p.tool("label_text")}})),
+            "text": {"type": "string", "description": p.tool("label_text")}}))),
         f("edit_text", json!({"id": mark, "line": int, "text": string})),
         f("move_mark", json!({"id": mark, "x": int, "y": int})),
         f("restyle", json!({"id": mark, "size": size, "color": color, "plate": plate})),
         f("erase", json!({"id": mark})),
         f("wait", json!({"for": {"type": "string", "enum": ["user", "step", "screen"]}})),
     ]);
+    if case.lines && let Some(w) = all.iter_mut().find(|f| f["name"] == "wait") {
+        // for the screen there is a line of text; with the function as well it says everything twice
+        w["description"] = json!(p.tool("wait_lines"));
+        w["parameters"]["properties"]["for"]["enum"] = json!(["user", "step"]);
+    }
     if case.wipe_step {
         all.retain(|f| f["name"] != "erase");
     }
@@ -655,11 +784,13 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         all.push(f("remember", json!({})));
     }
     if case.ask_first {
-        all.push(f("ask_confirm", json!({"what": string})));
+        all.push(f("ask_confirm", if case.lines { json!({"what": string, "then": {"type": "string", "description": p.tool("ask_confirm_then")}}) } else { json!({"what": string}) }));
     }
     all.push(f("reply", json!({"x": maybe, "y": maybe, "size": size, "color": color, "plate": plate, "stay": stay,
         "text": {"type": "string", "description": p.tool("reply_text")}, "finished": {"type": "boolean"}})));
-    all.push(f("done", json!({})));
+    if !case.lines {
+        all.push(f("done", json!({})));
+    }
     json!(all)
 }
 
@@ -670,7 +801,7 @@ pub fn second_look_tools(p: &Prompts) -> Value {
         json!({"type": "function", "name": name, "description": p.tool(&format!("second_{name}")), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    json!([f("point", json!({"x": int, "y": int}), json!(["x", "y"])), f("not_here", json!({}), json!([]))])
+    json!([f(POINT, json!({"x": int, "y": int}), json!(["x", "y"])), f("not_here", json!({}), json!([]))])
 }
 
 /// What the user's lasting wishes are answered with: lines to take away, by their numbers, and lines to add. What is not named stays as it is.
@@ -699,30 +830,31 @@ pub fn steps(args: &str) -> Vec<(&str, bool)> {
     out
 }
 
-/// The functions a request without a screenshot may use. `marks`: something of ours is on the screen and can be wiped.
-/// `past`: something was, and can be shown again.
-pub fn quick_tools(p: &Prompts, marks: bool, past: bool) -> Value {
-    let f = |name: &str, props: Value| {
-        let required: Vec<_> = props.as_object().unwrap().keys().cloned().collect();
-        json!({"type": "function", "name": name, "description": p.tool(&format!("quick_{name}")), "strict": true,
-            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
-    };
-    let mut all = vec![f("open_app", json!({"name": {"type": "string", "description": p.tool("quick_open_app_name")}}))];
-    if marks {
-        all.push(f("erase", json!({"id": {"type": "string", "description": p.tool("quick_erase_id")},
-            "only": {"type": "boolean", "description": p.tool("quick_erase_only")}})));
-    }
-    if past {
-        all.push(f("show_again", json!({"id": {"type": "string", "description": p.tool("quick_show_again_id")},
-            "only": {"type": "boolean", "description": p.tool("quick_show_again_only")}})));
-    }
-    all.push(f("wait", json!({"for": {"type": "string", "enum": ["user"]}})));
-    json!(all)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_comes_with_what_to_do_after_a_yes() {
+        let read = |then: &str| match Action::from_fields("ask_confirm", json!({"what": "发送", "then": then}).as_object().unwrap()) {
+            Some(Action::AskConfirm { then, .. }) => then,
+            a => panic!("{a:?}"),
+        };
+        assert_eq!(read("click 640 410\nwait"), [Action::Click { x: 640, y: 410 }]);
+        assert_eq!(read("click 1 2\n然后看看\nclick 3 4"), [Action::Click { x: 1, y: 2 }], "what comes after a line that nobody can read relies on it");
+        assert!(read("").is_empty() && matches!(Action::from_fields("ask_confirm", json!({"what": "发送"}).as_object().unwrap()), Some(Action::AskConfirm { .. })));
+    }
+
+    #[test]
+    fn steps_in_plain_text() {
+        let told = |s: &str| Action::from_line(s).map_or("?".into(), |a| a.describe());
+        for (line, step) in [("click 12 34", "click(12, 34)"), ("- double 1, 2", "double_click(1, 2)"), ("right “重命名”", "right_click_text(\"重命名\")"), ("click \"demo-app\"", "click_text(\"demo-app\")"), ("click \"关闭续费\" | “管理续费”", "click_text(\"关闭续费|管理续费\")"),
+            ("drag 1 2 3 4", "drag(1, 2 -> 3, 4)"), ("scroll 5 6 up 3", "scroll(5, 6, up, 3)"), ("type a 1\\nb", "type_text(\"a 1\\nb\")"), ("key Ctrl+L", "hotkey(ctrl+l)"), ("open 记事本", "open_app(\"记事本\")"),
+            ("pause 300", "pause(300)"), ("wait", "wait(Screen)"), ("wait then ?", "wait(Screen)"), ("wait then type 5", "wait(Screen)"), ("wait then \"7\" | \"1月7日\"", "click_text(\"7|1月7日\")"), ("wait then click “名称”", "click_text(\"名称\")"), ("look_again 800", "look_again(800)"), ("task -", "task(null)"), ("task 开会翻译 lasting", "task(\"开会翻译\", lasting)"), ("note 第一家 30 元", "take_note(\"第一家 30 元\")"), ("erase all", "erase(\"all\")"), ("done", "done")] {
+            assert_eq!(told(line), step);
+        }
+        assert!(["look_again", "click", "click 5", "click \"\"", "type", "key nonsense+x", "好的，马上", ""].iter().all(|s| told(s) == "?"));
+    }
 
     #[test]
     fn partial_arguments() {
@@ -757,6 +889,9 @@ mod tests {
         assert!(h.by_hand() && h.point().is_none() && h.label() == "按住 shift" && f("release", "{}") == Some(Action::Release));
         assert_eq!(f("hold", r#"{"keys":"mouse_left"}"#).unwrap().label(), "按住鼠标左键");
         assert_eq!(f("wait", r#"{"for":"step"}"#), Some(Action::Wait { on: WaitFor::Step }));
+        let again = |ms: &str| f("look_again", &format!(r#"{{"do":"look_again","ms":{ms}}}"#)).unwrap();
+        assert_eq!([again("800"), again("-5"), again("99999999999")], [800, 0, 600_000].map(|ms| Action::Wait { on: WaitFor::Again(ms) }));
+        assert!(again("800").by_hand() && is_step(&again("800").name()) && ends_the_answer(&again("800").name()), "there is nothing to do until the next picture");
     }
 
     #[test]
@@ -878,10 +1013,8 @@ mod tests {
         let e = f("edit_text", r#"{"id":"r1","line":2,"text":"改好了"}"#);
         assert_eq!(e.describe(), "edit_text(\"r1\", line 2, \"改好了\")");
         assert!(e.is_mark() && e.private() && a.private(), "text on the screen stays out of the log file");
-        assert_eq!(f("erase", r#"{"id":"all"}"#), Action::Erase { id: "all".into(), only: false });
-        assert_eq!(f("erase", r#"{"id":"all","only":true}"#).label(), "清除全部标注");
-        assert_eq!(f("show_again", r#"{"id":"r3","only":true}"#), Action::ShowAgain { id: "r3".into(), only: true });
-        assert_eq!(f("show_again", r#"{"id":"r3"}"#), Action::ShowAgain { id: "r3".into(), only: false }, "whoever does not say so is not believed to have read it all");
+        assert_eq!(f("erase", r#"{"id":"all"}"#), Action::Erase { id: "all".into() });
+        assert_eq!(f("erase", r#"{"id":"all"}"#).label(), "清除全部标注");
         assert!(f("restyle", r#"{"id":"all","size":"large","color":"red","plate":"auto"}"#).is_mark());
         let m = f("move_mark", r#"{"id":"r1","x":5,"y":6}"#);
         assert!(m.is_mark() && m.point().is_none() && m.describe() == "move_mark(\"r1\", 5, 6)", "not a step of the mouse");
@@ -905,9 +1038,6 @@ mod tests {
         assert!(wiping.as_array().unwrap().iter().all(|t| t["name"] != "erase") && wiping.as_array().unwrap().len() == names(false).len() - 1);
         let first = &wiping[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][0];
         assert_eq!((&first["properties"]["do"]["enum"][0], &first["required"]), (&json!("erase"), &json!(["do", "id"])));
-        let quick = |m, r| quick_tools(p, m, r).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(quick(false, false), ["open_app", "wait"], "nothing to wipe and nothing to repeat");
-        assert_eq!(quick(true, true), ["open_app", "erase", "show_again", "wait"]);
         fn described(v: &Value) {
             match v {
                 Value::Object(o) => {
@@ -918,7 +1048,7 @@ mod tests {
                 _ => {}
             }
         }
-        for t in tools(p, case(true)).as_array().unwrap().iter().chain(quick_tools(p, true, true).as_array().unwrap()) {
+        for t in tools(p, case(true)).as_array().unwrap() {
             let p = &t["parameters"];
             assert_eq!(p["required"].as_array().unwrap().len(), p["properties"].as_object().unwrap().len(), "{}", t["name"]);
             assert_eq!(t["strict"], true);
@@ -931,20 +1061,30 @@ mod tests {
         assert_eq!(all[0]["name"], ACT);
         let kinds = all[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap();
         assert_eq!(kinds.iter().map(|k| k["properties"]["do"]["enum"][0].as_str().unwrap()).collect::<Vec<_>>(), STEPS);
+        // with steps in plain text there is no function that says the same
+        let plain = tools(p, Case { lines: true, ..case(true) });
+        let find = |n: &str| plain.as_array().unwrap().iter().find(|t| t["name"] == n).cloned();
+        assert!(find(ACT).is_none() && find("done").is_none() && find("reply").is_some());
+        assert_eq!(find("wait").unwrap()["parameters"]["properties"]["for"]["enum"], json!(["user", "step"]));
         assert_eq!(kinds[0]["required"], json!(["do", "x", "y"]), "nothing that the executor would not need");
         let both: Vec<_> = names(true).into_iter().filter(|n| STEPS.contains(&n.as_str())).collect();
         assert_eq!(both, ["wait"], "one way to say it, but waiting comes after some steps or by itself, and then also for the user");
         // whoever can have parts enlarged says what it presses, before it says where
         let d = &Prompts::of(crate::config::Api::DeepSeek);
         let needs = |twice, i: usize| tools(d, Case { parts: true, twice, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "x", "y"]) && needs(false, i) == json!(["do", "target", "x", "y"])));
-        assert_eq!(needs(true, 3), json!(["do", "x", "y"]));
+        assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "on", "x", "y"]) && needs(false, i) == json!(["do", "target", "on", "x", "y"])));
+        assert_eq!(needs(true, 3), json!(["do", "on", "x", "y"]));
         described(&tools(d, Case { parts: true, twice: true, ..case(true) }));
         // what is looked at before every press needs a name, also where something is dragged from; otherwise nobody is asked for it
         let precise = |on, i: usize| tools(d, Case { parts: true, precise: on, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
-        assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
+        assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "on", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
+        assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "on", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
         described(&tools(d, Case { parts: true, precise: true, ..case(true) }));
+        // the words on it come before the place too, and only a click has them
+        let words = |i: usize| tools(d, Case { parts: true, twice: true, words: true, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
+        assert!((0..3).all(|i| words(i) == json!(["do", "target", "text", "small", "on", "x", "y"])));
+        assert_eq!(words(3), json!(["do", "on", "x", "y"]));
+        described(&tools(d, Case { parts: true, twice: true, words: true, ..case(true) }));
         let p = d;
         assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));
         // the part that takes longest comes last

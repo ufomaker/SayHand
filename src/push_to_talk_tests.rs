@@ -1,12 +1,12 @@
 //! The user holds a key to talk, or types: what is asked, what waits, and what a provider that remembers nothing gets to read.
 use super::*;
 use crate::auth::Auth;
-use crate::config::{Api, Pace, Provider, Transcribe};
+use crate::config::{Api, Provider, Transcribe};
 use crate::transcriber::{Transcriber, tests as service};
 use crate::console_input::Typed;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The same agent without Live. `transcriber`: who writes down what is said.
+/// The same agent, but a key is held. `transcriber`: who writes down what is said.
 fn held(name: &str, transcriber: Option<Transcriber>) -> Rig {
     let mut r = rig(name);
     r.a.hearing = Hearing::Held(transcriber.map(Arc::new));
@@ -27,7 +27,7 @@ impl Rig {
     /// The key goes down, without a microphone. What was said comes with `written`.
     fn press(&mut self) -> u64 {
         self.a.on_talk(false);
-        let id = self.a.talk_begins(false, Some(oneshot::channel().0), None);
+        let id = self.a.talk_begins(false, Some(tokio::sync::oneshot::channel().0), None);
         self.a.on_tick();
         assert_ne!(self.tag().0, "聆听中", "not before the microphone is open");
         self.a.on(Ev::Audio(AudioEv::Level(0.1)));
@@ -48,8 +48,8 @@ impl Rig {
         self.a.on(Ev::SoFar(id, SoFar { words: words.into(), ended: Instant::now(), more: true }));
     }
 
-    fn whys(&self) -> Vec<&'static str> {
-        self.a.flights.values().filter(|f| !f.quick && !f.used).map(|f| f.why).collect()
+    pub(super) fn whys(&self) -> Vec<&'static str> {
+        self.a.flights.values().filter(|f| !f.used).map(|f| f.why.name()).collect()
     }
 }
 
@@ -58,7 +58,6 @@ async fn a_typed_line_is_all_for_us_and_complete() {
     let mut r = held("typed", None);
     r.type_in("打开记事本");
     assert_eq!(r.whys(), ["speech"]);
-    assert!(r.a.flights.values().any(|f| f.quick), "and the quick look at the words");
     let p = r.log();
     assert!(p.contains("打开记事本\nThat was said completely, ") && !p.contains("Silence since"), "{p}");
     // no more looks because of silence: nothing more is to come
@@ -156,7 +155,7 @@ async fn the_mouse_and_the_stop_button_work_while_the_user_talks() {
 }
 
 #[tokio::test]
-async fn he_can_turn_around_and_stop_by_voice() {
+async fn what_turning_around_and_stop_mean_the_model_says() {
     let mut r = held("turn", None);
     r.type_in("打开记事本");
     let id = r.flight();
@@ -164,18 +163,18 @@ async fn he_can_turn_around_and_stop_by_voice() {
     let before = r.a.generation.load(Ordering::Relaxed);
     let talk = r.press();
     r.written_down(talk, Ok("不对，打开计算器"));
-    assert!(r.a.generation.load(Ordering::Relaxed) > before, "the step still running is broken off");
-    let step = r.a.acting.as_ref().and_then(|a| a.running).unwrap();
-    r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, notes: Default::default(), started: None, acted: Instant::now() });
-    assert_eq!(r.whys().len(), 1);
-    // stop ends everything, and nothing is asked
+    assert_eq!(r.a.generation.load(Ordering::Relaxed), before, "the step still running is finished");
+    r.presses();
+    r.hands_done(true);
+    assert_eq!(r.whys().len(), 1, "and then it is asked with the new words");
+    assert!(r.a.task.heard.ends_with("不对，打开计算器"));
     let talk = r.press();
     r.written_down(talk, Ok("停！"));
     r.a.on_tick();
-    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.a.stopped);
-    // the next words count again
-    r.type_in("打开画图");
-    assert_eq!((r.whys(), r.a.stopped), (vec!["speech"], false));
+    assert!(r.a.task.heard.ends_with("停！") && !r.a.stopped && !r.a.flights.is_empty());
+    let id = r.a.flights.keys().copied().max().unwrap();
+    r.reply(id, Action::Done);
+    assert!(r.a.task.finished.is_some() && r.presses().is_empty());
 }
 
 #[tokio::test]
@@ -228,7 +227,7 @@ async fn a_risky_step_waits_for_a_yes() {
     let ask = |r: &mut Rig| {
         r.type_in("把这封信发出去");
         let id = r.flight();
-        r.reply(id, Action::AskConfirm { what: "发送邮件".into() });
+        r.reply(id, Action::AskConfirm { what: "发送邮件".into(), then: vec![] });
         assert!(r.a.confirm.is_some());
     };
     let mut r = held("confirm", None);
@@ -240,23 +239,21 @@ async fn a_risky_step_waits_for_a_yes() {
     assert_eq!(r.whys(), ["confirmed"]);
     assert!(r.log().contains(CONFIRMED), "{}", r.log());
 
-    let mut r = held("refused", None);
-    ask(&mut r);
-    r.type_in("不要");
-    assert!(r.a.confirm.is_none() && r.whys().is_empty() && r.log().contains("the user refused"));
-
-    // more than a no: it has to be read
-    let mut r = held("instead", None);
-    ask(&mut r);
-    r.type_in("不要发给他，发给小王");
-    assert_eq!(r.whys(), ["speech"]);
-    assert!(r.log().contains("did not confirm and said something else"));
+    // whatever is no yes has to be read
+    for (name, words) in [("refused", "不要"), ("instead", "不要发给他，发给小王")] {
+        let mut r = held(name, None);
+        ask(&mut r);
+        r.type_in(words);
+        assert!(r.a.confirm.is_none() && r.presses().is_empty(), "{words}");
+        assert_eq!(r.whys(), ["speech"], "{words}");
+        assert!(r.log().contains(SOMETHING_ELSE));
+    }
 
     // the user was already talking about something else when the question came up: that is no answer to it, whatever they say
     let mut r = held("before", None);
     r.type_in("把这封信发出去");
     let (id, talk) = (r.flight(), r.press());
-    r.reply(id, Action::AskConfirm { what: "发送邮件".into() });
+    r.reply(id, Action::AskConfirm { what: "发送邮件".into(), then: vec![] });
     assert!(r.a.confirm.is_some());
     r.written_down(talk, Ok("好的"));
     assert!(r.a.confirm.is_none() && r.whys() == ["speech"] && !r.log().contains(CONFIRMED), "{}", r.log());
@@ -267,6 +264,55 @@ async fn a_risky_step_waits_for_a_yes() {
     ask(&mut r);
     r.a.on_guard(GuardEv::Confirm);
     assert_eq!(r.whys(), ["confirmed"]);
+}
+
+/// Only its full stop was missing when it was asked.
+#[tokio::test]
+async fn a_full_stop_does_not_take_a_question_away() {
+    for (end, stands) in [("。", true), ("，不，先别发。", false)] {
+        let mut r = held("full-stop", None);
+        let talk = r.press();
+        r.so_far(talk, "把这封信发出去");
+        r.silence(1000);
+        let id = r.flight();
+        r.written_down(talk, Ok(&format!("把这封信发出去{end}")));
+        r.reply(id, Action::AskConfirm { what: "发送邮件".into(), then: vec![] });
+        assert_eq!(r.a.confirm.is_some(), stands, "{end}");
+        assert!(stands || r.whys() == ["speech"], "somebody reads the rest: {:?}", r.whys());
+    }
+}
+
+/// It is on the screen already when the full stop comes.
+#[tokio::test]
+async fn a_question_on_the_screen_outlives_the_full_stop() {
+    for (end, stands) in [("。", true), ("，不，先别发。", false), ("给王明。", false)] {
+        let mut r = held("stop-comes-late", None);
+        let talk = r.press();
+        r.so_far(talk, "把这封信发出去");
+        r.silence(1000);
+        let id = r.flight();
+        r.reply(id, Action::AskConfirm { what: "发送邮件".into(), then: vec![] });
+        assert!(r.a.confirm.is_some());
+        r.written_down(talk, Ok(&format!("把这封信发出去{end}")));
+        assert_eq!(r.a.confirm.is_some(), stands, "{end}");
+        assert_eq!(r.whys().is_empty(), stands, "somebody reads the rest, and nobody asks for nothing: {:?}", r.whys());
+        if stands {
+            let talk = r.press();
+            r.written_down(talk, Ok("确认。"));
+            assert!(r.a.confirm.is_none() && r.whys() == ["confirmed"], "{:?}", r.whys());
+        }
+    }
+
+    // it was asked without knowing the last words
+    let mut r = held("asked-too-early", None);
+    let talk = r.press();
+    r.so_far(talk, "把这封信发出去");
+    r.silence(1000);
+    let id = r.flight();
+    r.so_far(talk, "把这封信发出去之前先给我看看");
+    r.reply(id, Action::AskConfirm { what: "发送邮件".into(), then: vec![] });
+    r.written_down(talk, Ok("把这封信发出去之前先给我看看。"));
+    assert!(r.a.confirm.is_none(), "{:?}", r.whys());
 }
 
 #[tokio::test]
@@ -304,9 +350,8 @@ async fn nothing_is_asked_before_there_is_a_fresh_picture() {
 #[tokio::test]
 async fn a_slow_screen_is_waited_for_without_anybody_watching() {
     let mut r = held("slow", None);
-    r.a.cfg.model.quick = false;
     r.type_in("等它下载完就打开");
-    for _ in 0..=WAIT_LOOKS_BLIND {
+    for _ in 0..=WAIT_LOOKS {
         assert!(r.a.task.waiting.is_none());
         let id = r.flight();
         r.reply(id, Action::Wait { on: WaitFor::Screen });
@@ -337,28 +382,43 @@ async fn it_is_told_when_the_user_is_done_and_how_much_it_took() {
     r.reply(id, Action::Done);
     r.end(id);
     assert!(r.a.task.told && r.a.task.answers == 1 && r.a.task.finished.is_some());
-    // thanks end it without a question
+    // what thanks are to lead to is for the model to say
     r.type_in("谢谢");
-    assert!(r.a.flights.is_empty() && r.a.task.heard.is_empty());
+    assert_eq!(r.whys(), ["speech"]);
 }
 
 /// From the key to the question: a recording stands in for the microphone, and a server on this PC for DeepSeek's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_key_records_until_it_is_let_go() {
-    let (url, mut got) = service::stand_in(|n, _| match n {
-        0..=3 => (503, "busy".into()),
-        _ => (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()),
-    })
-    .await;
-    let mut r = held("record", Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
+    record_and_retry(503, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_key_or_empty_balance_waits_for_a_manual_retry() {
+    record_and_retry(401, 1).await;
+    record_and_retry(402, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_timeout_the_whole_recording_is_sent_only_once() {
+    record_and_retry(0, 3).await;
+}
+
+async fn record_and_retry(status: u16, attempts: usize) {
+    let (url, mut got) = service::stand_in(move |n, _| {
+        // First the piece times out, then the service answers but stays busy.
+        let status = if status == 0 && n > 0 { 503 } else { status };
+        if n < attempts { (status, "refused".into()) } else { (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()) }
+    }).await;
+    let mut r = held(&format!("record-{status}"), Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
     let file = r.dir.join("speech.wav");
     std::fs::write(&file, crate::transcriber::wav(&service::speech(3.0), crate::audio::RATE)).unwrap();
     r.a.opts.source = Source::Wav(file);
     let ms = Duration::from_millis;
-    async fn next(r: &mut Rig) {
+    async fn next(r: &mut Rig, limit: u64) {
         let t0 = Instant::now();
         while r.a.listening() {
-            assert!(t0.elapsed() < Duration::from_secs(8));
+            assert!(t0.elapsed() < Duration::from_secs(limit));
             tokio::time::sleep(Duration::from_millis(10)).await;
             while let Ok(e) = r._ev.try_recv() {
                 r.a.on(e);
@@ -373,7 +433,11 @@ async fn the_key_records_until_it_is_let_go() {
     assert!(r.a.key_is_down() && r.a.listening_line().contains("录音"));
     r.a.on_guard(GuardEv::Talk(false));
     assert!(!r.a.key_is_down() && r.a.listening());
-    next(&mut r).await;
+    next(&mut r, if status == 0 { 30 } else { 8 }).await;
+    assert_eq!(got.len(), attempts, "automatic requests after HTTP {status}");
+    if status == 401 || status == 402 {
+        assert!(r.written().contains(if status == 401 { "Key(DeepSeek)" } else { "Money(DeepSeek)" }));
+    }
     let first = got.recv().await.unwrap().samples;
     let seconds = first.len() as f64 / crate::audio::RATE as f64;
     assert!((0.7..1.3).contains(&seconds), "as long as the key was held, and a little for the last word: {seconds}");
@@ -386,16 +450,16 @@ async fn the_key_records_until_it_is_let_go() {
     });
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
-    next(&mut r).await;
-    for _ in 0..4 {
-        assert_eq!(got.recv().await.unwrap().samples, first);
+    next(&mut r, 8).await;
+    for _ in 0..attempts {
+        assert_eq!(got.try_recv().unwrap().samples, first);
     }
     assert_eq!((r.a.task.heard.as_str(), r.whys()), ("打开记事本。", vec!["speech"]));
     assert!(r.a.unwritten.is_none());
     // nothing was said and nothing is left: that is no sentence
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
-    next(&mut r).await;
+    next(&mut r, 8).await;
     assert_eq!(r.a.task.heard, "打开记事本。");
     // a session that was closed is opened by the key, and what is being said goes with it when it is closed again
     r.a.on_guard(GuardEv::Talk(true));
@@ -406,48 +470,38 @@ async fn the_key_records_until_it_is_let_go() {
 #[tokio::test]
 async fn what_is_clear_begins_while_the_user_still_talks() {
     let mut r = held_in_pieces("ahead");
-    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (Api::DeepSeek, Pace::Fast, true);
-    let so_far = |r: &mut Rig, talk: u64, words: &str, clear: bool| {
-        r.and_goes_on(talk, words);
-        r.a.on(Ev::Clear(talk, words.len(), Ok(clear)));
-    };
+    r.a.cfg.provider.api = Api::DeepSeek;
     let talk = r.press();
     r.and_goes_on(talk, "嗯。那个。");
-    let id = r.flight();
-    r.reply(id, Action::Click { x: 100, y: 100 });
-    assert!(r.presses().is_empty() && r.a.acting.is_none(), "it waits until it is known whether that was enough");
-    r.a.on(Ev::Clear(talk, "嗯。那个。".len(), Ok(false)));
-    assert!(r.whys().is_empty() && r.presses().is_empty(), "nothing is clear yet");
-    so_far(&mut r, talk, "嗯。那个。打开记事本。", true);
-    assert!(r.whys() == ["speech"] && r.a.flights.values().any(|f| f.quick));
+    assert_eq!(r.whys(), ["speech"]);
+    r.wait_answer(WaitFor::User);
+    assert!(r.whys().is_empty() && r.presses().is_empty(), "the model has seen that nothing is clear yet");
+    r.and_goes_on(talk, "嗯。那个。打开记事本。");
+    assert_eq!(r.whys(), ["speech"]);
     assert!(r.log().contains("嗯。那个。打开记事本。\nThe last of these words came "), "{}", r.log());
     // one is at work by now, and hears of the rest with its next question
     r.and_goes_on(talk, "嗯。那个。打开记事本。写你好。");
-    r.a.on(Ev::Clear(talk, "嗯。那个。打开记事本。".len(), Ok(true)));
-    assert!(r.a.flights.values().all(|f| f.ahead.is_none()));
-    let id = *r.a.flights.iter().find(|(_, f)| !f.quick && f.ahead.is_none()).unwrap().0;
+    let id = r.flight();
     r.reply(id, Action::OpenApp { name: "记事本".into() });
-    // the rest is there: the step is finished, and what comes next is decided with all of it, which is told once
+    // the rest is there: the step is finished, and what comes next is decided with all of it; the log says what was known when
     r.written_down(talk, Ok("嗯。那个。打开记事本。写你好。换行。"));
     r.end(id);
     r.hands_done(true);
     r.a.on_tick();
     let p = r.log();
-    assert!(p.contains("嗯。那个。打开记事本。写你好。换行。\nThat was said completely") && p.matches("打开记事本。").count() == 1, "{p}");
-    assert!(p.contains("open_app(\"记事本\") -> done"), "{p}");
+    assert!(p.contains("嗯。那个。打开记事本。写你好。换行。\nThat was said completely"), "{p}");
+    assert!(p.contains("   The user: 嗯。那个。打开记事本。\n1. open_app(\"记事本\") -> done\nSince then the user has said: 写你好。换行。"), "{p}");
     assert_eq!(r.whys(), ["next step"]);
 }
 
 #[tokio::test]
 async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
     let mut r = held_in_pieces("ahead-all");
-    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.ahead) = (Api::DeepSeek, Pace::Fast, true);
     let talk = r.press();
     r.and_goes_on(talk, "打开记事本。");
     let id = r.flight();
     r.written_down(talk, Ok("打开记事本。"));
     assert_eq!((r.flight(), r.whys().len()), (id, 1), "it is not asked again");
-    assert!(r.a.flights[&id].ahead.is_none(), "and nobody has to say whether that was enough");
     // it waited for more, but that was all
     r.reply(id, Action::Wait { on: WaitFor::User });
     r.end(id);
@@ -458,136 +512,11 @@ async fn an_answer_to_the_beginning_stands_if_nothing_followed() {
     r.reply(id, Action::Wait { on: WaitFor::User });
     r.end(id);
     assert!(r.whys().is_empty(), "nothing more to ask");
-    // too little to begin with is enough once it is all there is
+    // it is there before anybody has looked at the beginning
     let talk = r.press();
     r.and_goes_on(talk, "再大一点。");
-    r.a.on(Ev::Clear(talk, "再大一点。".len(), Ok(false)));
-    assert!(r.whys().is_empty());
     r.written_down(talk, Ok("再大一点。"));
-    assert_eq!(r.whys(), ["speech"]);
-    r.a.on(Ev::Clear(talk, "再大一点。".len(), Ok(true)));
-    assert_eq!(r.whys(), ["speech"], "too late to matter");
-    assert_eq!(r.a.task.heard, "打开记事本。\n再大一点。");
-    // what the answer wanted to do before the end was known is done now
-    r.type_in("再来一次");
-    r.end(r.flight());
-    let talk = r.press();
-    r.and_goes_on(talk, "点这个。");
-    let id = r.flight();
-    r.reply(id, Action::Click { x: 300, y: 100 });
-    r.a.on(Ev::Clear(talk, "点这个。".len(), Err("too late".into())));
-    assert!(r.whys().is_empty());
-    r.written_down(talk, Err("转写失败"));
-    let talk = r.press();
-    r.and_goes_on(talk, "点那个");
-    let id = r.flight();
-    r.reply(id, Action::Click { x: 400, y: 100 });
-    assert!(r.presses().is_empty());
-    r.written_down(talk, Ok("点那个。"));
-    assert_eq!(r.presses(), ["click(400, 100)"]);
-}
-
-#[tokio::test]
-async fn asked_twice_the_quicker_answer_counts() {
-    let mut r = held_in_pieces("twice");
-    (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (Api::DeepSeek, Pace::Fast);
-    (r.a.cfg.provider.twice, r.a.cfg.provider.ahead) = (true, true);
-    r.type_in("点这个");
-    assert_eq!(r.whys(), ["speech", "speech"]);
-    let ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(id, _)| *id).collect();
-    r.reply(ids[1], Action::Click { x: 100, y: 100 });
-    r.reply(ids[0], Action::Click { x: 500, y: 500 });
-    r.end(ids[0]);
-    assert_eq!(r.presses(), ["click(100, 100)"]);
-    assert_eq!(r.a.flights.len(), 1);
-    r.end(ids[1]);
-    r.hands_done(true);
-    assert_eq!(r.whys(), ["next step", "next step"]);
-    // one that has nothing to do does not end the turn as long as the other may
-    let ids: Vec<_> = r.a.flights.keys().copied().collect();
-    r.reply(ids[0], Action::Wait { on: WaitFor::Screen });
-    r.end(ids[0]);
-    assert!(r.a.task.screen_waits == 0 && r.a.look.is_none());
-    r.reply(ids[1], Action::Wait { on: WaitFor::Screen });
-    r.end(ids[1]);
-    assert_eq!(r.a.task.screen_waits, 1, "and it is one wait, not two");
-    // while the user still talks, one is enough
-    r.a.task.finished = None;
-    let talk = r.press();
-    r.and_goes_on(talk, "再点那个。");
-    assert_eq!(r.a.flights.values().filter(|f| f.ahead.is_some()).count(), 1);
-}
-
-/// One question that thinks, and after a while the same one without thinking: (the first, the second).
-fn plainly(r: &mut Rig, words: &str) -> (u64, u64) {
-    r.a.cfg.provider.plain_after_ms = 60;
-    r.type_in(words);
-    let first = r.flight();
-    r.a.on_tick();
-    assert_eq!(r.whys().len(), 1, "it has only just begun");
-    std::thread::sleep(Duration::from_millis(80));
-    r.a.on_model(first, (1920, 1080), ModelEv::Thought("让我想想".into()));
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["speech", "speech"], "that it can be heard thinking makes the wait no shorter");
-    let second = r.flight();
-    assert!(second > first && r.a.flights[&second].plain && !r.a.flights[&first].plain);
-    (first, second)
-}
-
-#[tokio::test]
-async fn what_is_thought_about_for_too_long_is_asked_again_without_thinking() {
-    let mut r = held("plain", None);
-    let (first, second) = plainly(&mut r, "点这个");
-    std::thread::sleep(Duration::from_millis(80));
-    r.a.on_tick();
-    assert_eq!(r.whys().len(), 2, "once");
-    // the name waits for the first step, then all of it counts
-    r.reply(second, Action::Task { name: Some("点一点".into()), lasting: false });
-    assert!(r.a.name.is_none() && r.a.flights.contains_key(&first));
-    r.reply(second, Action::Click { x: 100, y: 100 });
-    assert_eq!((r.presses(), r.a.name.as_deref()), (vec!["click(100, 100)".to_string()], Some("点一点")));
-    assert!(!r.a.flights.contains_key(&first), "the one that thinks is given up");
-    r.reply(first, Action::Click { x: 500, y: 500 });
-    r.reply(second, Action::Done);
-    r.end(second);
-    r.hands_done(true);
-    assert!(r.presses().is_empty() && r.a.task.finished.is_none(), "one click, and whether that was all is seen on the next picture");
-    assert_eq!(r.whys(), ["next step"]);
-    let log = r.written();
-    assert!(log.contains("\"plain\"") && log.contains("\"won\"") && log.contains("{\"chars\":4}") && !log.contains("让我想想"), "{log}");
-    // 0: never
-    r.a.cfg.provider.plain_after_ms = 0;
-    std::thread::sleep(Duration::from_millis(80));
-    r.a.on_tick();
-    assert_eq!(r.whys().len(), 1);
-}
-
-#[tokio::test]
-async fn an_answer_without_thinking_may_only_act_and_point_out() {
-    let says = |text: &str| Action::Reply { near: None, look: Look::default(), stay: Stay::Long, text: text.into(), finished: true };
-    for (n, what) in [Action::Done, Action::Wait { on: WaitFor::User }, Action::LookCloser { part: None }, says("大约三十"), Action::TakeNote { text: "三十".into() }].into_iter().enumerate() {
-        let mut r = held(&format!("plain-only-{n}"), None);
-        let (first, second) = plainly(&mut r, "算一下");
-        r.reply(second, what.clone());
-        r.end(second);
-        assert!(r.a.task.finished.is_none() && !r.a.task.resting && r.a.task.steps.is_empty() && r.a.closer.is_none(), "{what:?}");
-        assert!(r.whys() == ["speech"] && r.a.flights.contains_key(&first) && r.written().contains("set_aside"), "{what:?}");
-        std::thread::sleep(Duration::from_millis(80));
-        r.a.on_tick();
-        assert_eq!(r.whys(), ["speech"], "not again and again");
-        // the one that thinks has the say
-        r.reply(first, Action::Click { x: 500, y: 500 });
-        assert_eq!(r.presses(), ["click(500, 500)"]);
-    }
-}
-
-#[tokio::test]
-async fn what_it_points_out_without_thinking_is_shown_at_once() {
-    let mut r = held("plain-marks", None);
-    let (first, second) = plainly(&mut r, "第三行在哪");
-    r.answers(second, (1..4).map(|n| Action::Label { id: format!("l{n}"), x: 300, y: 100 * n, with: None, look: Look::default(), stay: Stay::Long, text: format!("第{n}行") }).collect());
-    assert!(!r.a.flights.contains_key(&first) && !r.written().contains("set_aside"));
-    assert_eq!(r.a.task.steps.iter().filter(|s| s.text.starts_with("label")).count(), 3);
+    assert_eq!((r.whys(), r.a.task.heard.as_str()), (vec!["speech"], "打开记事本。\n再大一点。"));
 }
 
 /// What the window calls the first action is something the user can see.
@@ -603,33 +532,8 @@ async fn a_note_is_not_the_first_action() {
 }
 
 #[tokio::test]
-async fn once_the_one_that_thinks_has_come_to_something_it_has_the_say() {
-    let mut r = held("plain-late", None);
-    let (first, second) = plainly(&mut r, "点这个");
-    r.reply(first, Action::Done);
-    assert!(r.a.task.finished.is_some() && !r.a.flights.contains_key(&second));
-    r.reply(second, Action::Click { x: 100, y: 100 });
-    assert!(r.presses().is_empty(), "nothing is done after the end");
-    // it fails: then the other one counts, whatever it says
-    let mut r = held("plain-alone", None);
-    let (first, second) = plainly(&mut r, "点这个");
-    r.a.on_model(first, (1920, 1080), ModelEv::Failed("away".into()));
-    assert_eq!(r.whys(), ["speech"]);
-    r.reply(second, Action::Done);
-    r.end(second);
-    assert!(r.a.task.finished.is_some());
-    // new words make both of them useless
-    let mut r = held("plain-words", None);
-    let (first, second) = plainly(&mut r, "点这个");
-    let talk = r.press();
-    r.written_down(talk, Ok("算了，点那个"));
-    assert!(!r.a.flights.contains_key(&first) && !r.a.flights.contains_key(&second) && r.whys() == ["speech"]);
-}
-
-#[tokio::test]
 async fn the_bar_is_there_from_the_last_word_until_it_is_done_and_something_in_it_moves() {
     let mut r = held("bar", None);
-    r.a.cfg.model.quick = false;
     let bar = |r: &mut Rig| {
         r.a.show_bar();
         r.a.bar.as_ref().map(|b| (b.text.clone(), b.moves))
@@ -662,8 +566,54 @@ async fn the_bar_is_there_from_the_last_word_until_it_is_done_and_something_in_i
     assert_eq!(bar(&mut r), None);
 }
 
+/// Then the box to type in may open again by itself, but not into the middle of what they do somewhere else.
+#[tokio::test]
+async fn it_is_the_users_turn_when_it_is_done_or_answered() {
+    let turn = |r: &mut Rig| {
+        r.a.show_bar();
+        r.a.face().yours
+    };
+    let mut r = held("your-turn", None);
+    assert!(!turn(&mut r));
+    for end in [Action::Done, Action::Wait { on: WaitFor::User }] {
+        r.type_in("点这个");
+        assert!(!turn(&mut r));
+        let id = r.flight();
+        r.reply(id, Action::Click { x: 100, y: 100 });
+        assert!(!turn(&mut r));
+        r.done(true);
+        assert!(!turn(&mut r), "between two steps");
+        let id = r.flight();
+        r.answers(id, vec![end]);
+        assert!(turn(&mut r));
+    }
+    // a step they are to do themselves needs their hands
+    r.type_in("教我点");
+    let id = r.flight();
+    r.answers(id, vec![Action::Wait { on: WaitFor::Step }]);
+    assert!(!turn(&mut r));
+    for (touch, may) in [(Touch::Wheel, true), (Touch::Button, false), (Touch::Key, false)] {
+        r.type_in("再点那个");
+        assert!(!turn(&mut r));
+        r.a.on_guard(GuardEv::Takeover(touch, None));
+        r.a.paused = None;
+        let id = r.flight();
+        r.answers(id, vec![Action::Done]);
+        assert_eq!(turn(&mut r), may, "{touch:?}");
+        r.a.own_hand = r.a.own_hand.map(|t| t - Duration::from_secs(60));
+        assert_eq!(turn(&mut r), may, "nor does it open later, when nobody expects it");
+    }
+    // it was theirs, and then they turn to something else
+    r.type_in("再点那个");
+    turn(&mut r);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(turn(&mut r));
+    r.a.on_guard(GuardEv::Takeover(Touch::Key, None));
+    assert!(!turn(&mut r));
+}
+
 fn click_by_typing(mut r: Rig) -> Rig {
-    r.a.cfg.model.quick = false;
     r.a.tip = crate::overlay::Tip::new(crate::overlay::NoPointer, Duration::ZERO);
     r.a.tip.at(100, 100);
     assert!(r.a.tip.get().is_none());
@@ -703,79 +653,63 @@ async fn without_continuous_listening_the_pointer_only_rests() {
 }
 
 #[tokio::test]
-async fn while_listening_the_pointer_stands_by_even_after_typing() {
+async fn while_listening_the_task_stands_by_but_the_pointer_goes_home() {
     let mut r = rig("pointer-waits");
     r.a.cfg.mouse.rest_s = 0.0;
     let mut r = click_by_typing(r);
-    assert!(r.a.tip.get().is_some());
-    let over = r.a.standby();
-    r.a.task.finished = r.a.task.finished.map(|t| t - over);
+    assert!(r.a.stands_by() && r.a.tip.get().is_none());
+    // it comes out again for what follows, and does not wait outside for an answer either
+    r.type_in("再点一下");
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 100, y: 100 });
+    r.a.tip.at(100, 100);
     r.a.show_bar();
-    assert!(r.a.tip.get().is_none());
+    assert!(r.a.tip.get().is_some());
+    r.done(true);
+    let id = r.flight();
+    r.answers(id, vec![Action::Wait { on: WaitFor::User }]);
+    r.a.show_bar();
+    assert!(r.a.task.finished.is_none() && r.a.tip.get().is_none());
 }
 
 #[tokio::test]
 async fn a_page_that_has_loaded_is_asked_about_at_once() {
     let mut r = held("afresh", None);
-    (r.a.cfg.provider.api, r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (Api::DeepSeek, Pace::Fast, true);
+    r.a.cfg.provider.api = Api::DeepSeek;
+    let loads = |r: &mut Rig, shade: u8| {
+        r.a.store.push(flat(1920, 1080, shade));
+        r.a.on_tick();
+        std::thread::sleep(Duration::from_millis(r.a.cfg.screen.quiet_ms + 30));
+        r.a.on_tick();
+        r.a.on_tick();
+    };
     r.type_in("打开那个网页");
-    let old: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(id, _)| *id).collect();
-    let rest = Duration::from_millis(r.a.cfg.screen.quiet_ms + 30);
-    std::thread::sleep(rest);
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["speech", "speech"], "nothing has changed");
-    r.a.store.push(flat(1920, 1080, 90));
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["speech", "speech"], "not as long as it moves");
-    std::thread::sleep(rest);
-    r.a.on_tick();
-    r.a.on_tick();
-    let new: Vec<_> = r.a.flights.iter().filter(|(_, f)| f.why == AFRESH).map(|(id, _)| *id).collect();
-    assert_eq!((new.len(), r.whys().len()), (1, 3), "once, and not twice at the same time");
-    // the old ones only see that it is loading; the new one goes on
-    for id in old {
-        r.reply(id, Action::Wait { on: WaitFor::Screen });
-        r.end(id);
-    }
-    assert_eq!((r.a.task.screen_waits, r.whys()), (0, vec![AFRESH]));
-    r.reply(new[0], Action::Click { x: 100, y: 100 });
-    assert_eq!(r.presses(), ["click(100, 100)"]);
-    // if the last step was to wait for it, what was asked before it came does not count any more
-    let id = new[0];
-    r.reply(id, Action::Wait { on: WaitFor::Screen });
-    r.end(id);
+    loads(&mut r, 90);
+    assert_eq!(r.whys(), ["speech"], "nothing was on its way when that was asked");
+    let id = r.flight();
+    r.answers(id, vec![Action::Click { x: 100, y: 100 }, Action::Wait { on: WaitFor::Screen }]);
     r.hands_done(true);
     r.hands_done(false);
-    assert_eq!(r.whys(), ["next step", "next step"]);
-    let old: Vec<_> = r.a.flights.keys().copied().collect();
-    r.a.store.push(flat(1920, 1080, 200));
-    std::thread::sleep(rest);
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["screen", "screen"]);
-    r.reply(old[0], Action::Click { x: 100, y: 100 });
-    assert!(r.a.acting.is_none(), "or it would open the same thing again");
-    // but that happens only once, or something that never stops changing would never get an answer
-    r.a.store.push(flat(1920, 1080, 90));
-    std::thread::sleep(rest);
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["screen", "screen", AFRESH]);
-    // it has nothing to do with how often each question goes out
-    let mut r = held("afresh-once", None);
-    (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (Api::DeepSeek, Pace::Fast);
-    r.type_in("打开那个网页");
-    r.a.store.push(flat(1920, 1080, 90));
-    std::thread::sleep(rest);
-    r.a.on_tick();
-    assert_eq!(r.whys(), ["speech", AFRESH]);
+    assert_eq!(r.whys(), ["next step"]);
+    let old = r.flight();
+    loads(&mut r, 200);
+    loads(&mut r, 40);
+    assert_eq!(r.whys(), ["next step", "afresh"], "once for a step, or something that never stops changing would never get an answer");
+    // the older one only sees that it is loading; the new one goes on
+    r.reply(old, Action::Wait { on: WaitFor::Screen });
+    r.end(old);
+    assert_eq!((r.a.task.screen_waits, r.whys()), (0, vec!["afresh"]));
+    let new = r.flight();
+    r.reply(new, Action::Click { x: 400, y: 300 });
+    assert_eq!(r.presses().last().unwrap(), "click(400, 300)");
 }
 
-/// Whoever wants to spend less has one question at a time, and the one before is not read to its end for nothing.
+/// With a service that remembers nothing the one before can be broken off, and is not read to its end for nothing.
 #[tokio::test]
-async fn at_the_normal_speed_one_question_follows_the_other() {
+async fn what_does_not_count_any_more_is_called_off_where_that_is_possible() {
     let begin = |name: &str, api: Api| {
         let mut r = held(name, None);
-        (r.a.cfg.provider.api, r.a.cfg.provider.pace) = (api, Pace::Normal);
-        (r.a.cfg.model.quick, r.a.cfg.model.max_parallel) = (false, 1);
+        r.a.cfg.provider.api = api;
         r.type_in("打开那个网页");
         assert_eq!(r.whys(), ["speech"]);
         // the program itself keeps the conversation, as with every service that remembers nothing
@@ -791,49 +725,46 @@ async fn at_the_normal_speed_one_question_follows_the_other() {
         r.a.on_tick();
     };
     for api in [Api::DeepSeek, Api::Custom] {
-        // something moves meanwhile: the answer may be right all the same
-        let (mut r, first, task) = begin(&format!("normal-{}", api.name()), api);
-        changes(&mut r, 90);
-        assert_eq!((r.whys(), r.flight()), (vec!["speech"], first));
+        let (mut r, first, task) = begin(&format!("off-{}", api.name()), api);
         r.answers(first, vec![Action::Click { x: 100, y: 100 }, Action::Wait { on: WaitFor::Screen }]);
         assert!(!task.is_finished());
         r.hands_done(true);
         r.hands_done(false);
-        // what the last step was to wait for comes after the question: that one cannot know it
+        // what the last step was to wait for comes after the question: whoever has seen it is the first to know what to do
         assert_eq!(r.whys(), ["next step"]);
         let old = r.flight();
         let task = tokio::spawn(std::future::pending::<()>());
         let f = r.a.flights.get_mut(&old).unwrap();
         (f.abort, f.cancel) = (None, Some(task.abort_handle()));
-        changes(&mut r, 200);
-        assert_eq!(r.whys(), ["screen"]);
+        changes(&mut r, 90);
+        assert_eq!(r.whys(), ["next step", "afresh"]);
+        let new = r.flight();
+        r.reply(new, Action::Click { x: 400, y: 300 });
         assert!(task.await.unwrap_err().is_cancelled());
         let off = overtaken_tests::lines(&r, "called_off");
         assert!(off.len() == 1 && off[0]["id"] == old, "{off:?}");
 
-        // nothing is heard of it: it is given up first, and later than where a second one may simply be sent after it
+        // nothing is heard of it: a second one is sent after it, and the first still counts if it comes after all
         let (mut r, first, task) = begin(&format!("silent-{}", api.name()), api);
         let pass = |r: &mut Rig, ms: u64| {
             let ms = Duration::from_millis(ms);
             r.a.flights.values_mut().for_each(|f| (f.t0, f.heard_of) = (f.t0 - ms, f.heard_of - ms));
             r.a.on_tick();
         };
-        let silent = 3 * r.a.cfg.model.hedge_ms;
+        let silent = r.a.cfg.model.hedge_ms;
         pass(&mut r, silent - 500);
-        assert_eq!(r.flight(), first);
+        assert_eq!(r.whys(), ["speech"]);
         pass(&mut r, 600);
-        assert_eq!(r.whys(), ["hedge"]);
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(overtaken_tests::lines(&r, "called_off")[0]["for"], SILENT);
-        let second = r.flight();
+        assert_eq!(r.whys(), ["speech", "hedge"]);
         pass(&mut r, silent + 100);
-        assert_eq!((r.whys(), r.flight()), (vec!["hedge"], second), "the next time it is twice as long");
-        pass(&mut r, silent);
-        assert!(r.whys() == ["hedge"] && r.flight() != second, "and again only one");
+        assert_eq!(r.whys(), ["speech", "hedge"], "the next time it is twice as long");
+        assert!(!task.is_finished());
+        r.reply(first, Action::Click { x: 100, y: 100 });
+        assert_eq!(r.presses(), ["click(100, 100)"]);
     }
 
     // an answer that has done something is read to its end, for the conversation goes on from it
-    let (mut r, first, task) = begin("normal-won", Api::DeepSeek);
+    let (mut r, first, task) = begin("off-won", Api::DeepSeek);
     r.reply(first, Action::Click { x: 100, y: 100 });
     assert!(r.a.flights[&first].won);
     r.a.drop_flights(|_| true);
@@ -844,17 +775,15 @@ async fn at_the_normal_speed_one_question_follows_the_other() {
 /// One question at a time, but the whole sentence is asked about as soon as it is there.
 #[tokio::test]
 async fn the_whole_sentence_does_not_wait_for_the_answer_to_its_beginning() {
-    let mut r = held("ahead-one", None);
-    (r.a.cfg.provider.ahead, r.a.cfg.model.max_parallel) = (true, 1);
+    let mut r = held_in_pieces("ahead-one");
+    r.a.cfg.model.max_parallel = 1;
     let talk = r.press();
     r.so_far(talk, "打开记事本。");
-    r.a.on(Ev::Clear(talk, "打开记事本。".len(), Ok(true)));
     r.so_far(talk, "打开记事本。写你好。");
-    r.a.on(Ev::Clear(talk, "打开记事本。写你好。".len(), Ok(true)));
     let id = r.flight();
     assert_eq!(r.whys(), ["speech"], "one at a time while the user talks");
     r.written_down(talk, Ok("打开记事本。写你好。换行。"));
-    assert!(r.whys() == ["speech"] && r.flight() > id && r.a.flights[&r.flight()].ahead.is_none(), "asked at once, in place of the one about the beginning");
+    assert!(r.whys() == ["speech"] && r.flight() > id, "asked at once, in place of the one about the beginning");
     assert!(r.log().contains("换行。\nThat was said completely"), "{}", r.log());
 }
 
@@ -862,7 +791,7 @@ async fn the_whole_sentence_does_not_wait_for_the_answer_to_its_beginning() {
 #[tokio::test]
 async fn while_it_is_at_work_new_words_go_along() {
     let mut r = held("along", None);
-    (r.a.cfg.provider.ahead, r.a.cfg.live.ask_every_ms) = (true, 1000);
+    r.a.cfg.live.ask_every_ms = 1000;
     r.type_in("算一加一");
     let id = r.flight();
     let click = |x: i32| Action::Click { x, y: 100 };
@@ -891,19 +820,13 @@ async fn while_it_is_at_work_new_words_go_along() {
     r.written_down(talk, Ok("不用加了。"));
     r.hands_done(true);
     assert_eq!((r.presses().len(), r.whys()), (1, vec!["next step"]));
-    // words that turn it around do not wait for the key either
-    r.reply(r.flight(), click(500));
-    let talk = r.press();
-    r.so_far(talk, "不对。");
-    assert!(r.a.generation.load(Ordering::Relaxed) > before);
-    assert!(r.a.key_is_down());
 }
 
 /// Who writes every word at once has no pauses to go by: it is asked from time to time, and when the user falls silent.
 #[tokio::test]
 async fn while_the_key_is_held_it_is_asked_as_with_an_open_microphone() {
     let mut r = held("held-open", None);
-    (r.a.cfg.provider.ahead, r.a.cfg.live.ask_every_ms) = (false, 1000);
+    r.a.cfg.live.ask_every_ms = 1000;
     let talk = r.press();
     r.so_far(talk, "打开");
     r.so_far(talk, "打开记事本");
@@ -938,38 +861,19 @@ async fn while_the_key_is_held_it_is_asked_as_with_an_open_microphone() {
 }
 
 #[tokio::test]
-async fn stop_counts_before_the_key_is_let_go() {
+async fn stop_is_a_word_like_any_other() {
     let mut r = held("stop-held", None);
     r.type_in("算一加一");
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
     let before = r.a.generation.load(Ordering::Relaxed);
     let talk = r.press();
     r.so_far(talk, "停");
+    r.silence(1000);
     r.a.on_tick();
-    assert_eq!(r.a.generation.load(Ordering::Relaxed), before, "it might become a longer word");
-    let settle = |r: &mut Rig| {
-        r.a.talks[0].stop = Some(Instant::now() - PHRASE_SETTLED);
-        r.a.on_tick();
-    };
-    settle(&mut r);
-    assert!(r.a.generation.load(Ordering::Relaxed) > before && r.a.task.heard.is_empty() && r.a.flights.is_empty());
-    assert!(r.a.key_is_down(), "but the user may go on talking");
-    // what follows is a new task, and does not begin with "stop"
-    r.so_far(talk, "停。打开记事本");
-    assert_eq!(r.a.task.heard, "打开记事本");
-    r.written_down(talk, Ok("停。打开记事本。"));
-    assert_eq!((r.a.task.heard.as_str(), r.whys()), ("打开记事本。", vec!["speech"]));
-    // and nothing more than that is no task
-    let talk = r.press();
-    r.so_far(talk, "停。");
-    settle(&mut r);
-    r.written_down(talk, Ok("停。"));
-    assert!(r.a.task.heard.is_empty() && !r.a.task.engaged && r.a.flights.is_empty());
-    // "停车场" is no stop, nor is one in the middle of a sentence
-    let talk = r.press();
-    r.so_far(talk, "停");
+    assert_eq!(r.a.generation.load(Ordering::Relaxed), before);
+    assert!(r.a.key_is_down() && r.a.task.heard.ends_with("停"));
     r.so_far(talk, "停车场在哪");
-    assert!(r.a.talks[0].stop.is_none() && r.a.task.heard == "停车场在哪");
+    assert!(r.a.task.heard.ends_with("停车场在哪"));
 }
 
 /// With the mouse in the user's hand, holding the key means that it may go on; whoever takes the mouse while talking is let have it.
@@ -1005,7 +909,6 @@ fn the_rest_of_a_sentence_is_found_whatever_becomes_of_its_punctuation() {
 async fn a_pause_is_enough_to_write_down_the_beginning() {
     let (url, mut got) = service::stand_in(|n, _| (200, json!({"text": (["打开记事本。", "写你好。"][n])}).to_string())).await;
     let mut r = held("ahead-record", Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
-    r.a.cfg.provider.ahead = true;
     let file = r.dir.join("speech.wav");
     let quiet = vec![0; 12000];
     std::fs::write(&file, crate::transcriber::wav(&[service::speech(0.8), quiet, service::speech(0.8)].concat(), crate::audio::RATE)).unwrap();
@@ -1035,6 +938,19 @@ async fn a_pause_is_enough_to_write_down_the_beginning() {
     assert_eq!(r.written().matches("\"written_down\"").count(), 2);
     let sent: usize = std::iter::from_fn(|| got.try_recv().ok()).map(|s| s.samples.len()).sum();
     assert!(sent as f64 / crate::audio::RATE as f64 > 2.0, "nothing was left out");
+}
+
+/// The end of an answer has all of it once more, as DeepSeek sends it, and is given back by this. `n`: how much there was before it.
+fn and_all_of_it(events: &mut [(u64, Value)], n: usize) -> Vec<Value> {
+    let calls = events.iter().filter(|e| e.1["type"] == "response.function_call_arguments.done").map(|e| e.1.clone()).collect::<Vec<_>>();
+    let added = events.iter().filter(|e| e.1["type"] == "response.output_item.added").map(|e| e.1["item"].clone());
+    let mut output = vec![json!({"type": "reasoning", "id": format!("rs_{n}"), "content": [{"type": "reasoning_text", "text": "嗯"}]})];
+    output.extend(added.zip(&calls).map(|(mut item, done)| {
+        item["arguments"] = done["arguments"].clone();
+        item
+    }));
+    events.last_mut().unwrap().1["response"]["output"] = json!(output);
+    output
 }
 
 /// Stands in for DeepSeek: it keeps nothing, and turns down whatever leaves out a part of what came before, as DeepSeek does.
@@ -1091,15 +1007,8 @@ async fn pretend_deepseek(script: Vec<Vec<(&'static str, Value)>>) -> (String, m
                         Some(a) if a.is_empty() => None,
                         a => {
                             let mut events = stream(&a.unwrap_or_else(waits), 30);
-                            let n = all.1.len();
-                            let calls = events.iter().filter(|e| e.1["type"] == "response.function_call_arguments.done").map(|e| e.1.clone()).collect::<Vec<_>>();
-                            let added = events.iter().filter(|e| e.1["type"] == "response.output_item.added").map(|e| e.1["item"].clone());
-                            let mut output = vec![json!({"type": "reasoning", "id": format!("rs_{n}"), "content": [{"type": "reasoning_text", "text": "嗯"}]})];
-                            output.extend(added.zip(&calls).map(|(mut item, done)| {
-                                item["arguments"] = done["arguments"].clone();
-                                item
-                            }));
-                            events.last_mut().unwrap().1["response"]["output"] = json!(output);
+                            as_long_as(&mut events, 5000 + 800 * pictures(&body) as u64);
+                            let output = and_all_of_it(&mut events, all.1.len());
                             // a new conversation forgets the old one
                             all.1 = given.into_iter().chain(output).collect();
                             Some(events)
@@ -1132,12 +1041,12 @@ fn complete(q: &Value) {
 
 fn deepseek(r: &mut Rig, url: String) {
     let file = r.dir.join("settings.toml");
-    std::fs::write(&file, "[model]\nprovider = \"deepseek\"\nquick = false\n[provider.deepseek]\ntwice = false").unwrap();
+    std::fs::write(&file, "[model]\nprovider = \"deepseek\"").unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     let provider = Provider { url: url.clone(), ..cfg.provider.clone() };
     let line = crate::conversation::Line::telling_all(provider.clone(), Auth::Key(Key::fake("test")), r.a.log.clone(), crate::vision::client().unwrap());
     let old = r.a.vision.clone();
-    let case = Case { small: false, parts: true, twice: true, whole: true, ..old.case };
+    let case = Case { small: false, parts: true, twice: true, whole: true, short_wait: true, wipe_step: true, ..old.case };
     r.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider: provider.clone(), quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::DeepSeek)), case, line: Some(line) });
     r.a.cfg = cfg;
     r.a.cfg.provider = provider;
@@ -1187,7 +1096,7 @@ async fn a_step_nobody_knows_is_given_back_with_the_right_way_to_write_it() {
     let told = |q: &Value| outputs(q).last().unwrap().to_string();
     let (a, b, c) = (told(&all[1]), told(&all[3]), told(&all[4]));
     assert!(a.starts_with("click -> done; tap -> not carried out: the program cannot read it: {") && a.contains("\"x\":200"), "{a}");
-    assert!(a.contains("there is no such step") && a.contains(r#"{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80}"#) && a.ends_with("the last 1: not carried out: it came after what could not be read"), "{a}");
+    assert!(a.contains("there is no such step") && a.contains(r#"{"do":"click","target":"右上角的关闭小叉","small":true,"on":0,"x":700,"y":80}"#) && a.ends_with("the last 1: not carried out: it came after what could not be read"), "{a}");
     assert!(b.contains("ctrl+click") && b.contains("hold, click, release"), "{b}");
     assert!(c.contains("missing or of the wrong kind") && c.contains(r#""direction":"#) && !c.contains("double_click"), "only the way to write this one: {c}");
     r.until("its last bytes", |r| r.a.flights.is_empty()).await;
@@ -1212,7 +1121,7 @@ async fn a_part_of_the_screen_is_enlarged_when_it_asks_for_it() {
     assert!(at < whole && whole == t.len() - 1, "the picture to press on comes last: {t:?}");
     assert!(t[at].contains("(100, 100) to (500, 400) of the whole screen below"), "{}", t[at]);
     assert!(!news(&all[3]).iter().any(|t| t.contains("you wanted to see")), "only once");
-    assert_eq!(outputs(&all[1]).last().unwrap(), &"done, that part comes enlarged with the next screenshot");
+    assert_eq!(outputs(&all[1]).last().unwrap(), &"done, what you wanted to see comes enlarged with the next screenshot");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1295,21 +1204,6 @@ async fn the_place_it_pressed_is_shown_if_nothing_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn both_halves_go_along_if_wanted() {
-    let mut r = held("halves", None);
-    r.a.store.push(flat(2560, 1440, 90));
-    let (url, mut asked) = pretend_deepseek(vec![vec![("click", json!({"x": 100, "y": 100}))], vec![("done", json!({}))]]).await;
-    deepseek(&mut r, url);
-    assert!(!r.a.cfg.provider.halves);
-    r.a.cfg.provider.halves = true;
-    r.type_in("点一下小格子");
-    r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let seen = all(&mut asked);
-    assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [3, 4], "the old ones are not sent again");
-    assert!(texts(&seen[0]).contains("The left part of the same screen") && texts(&seen[0]).contains("The right part"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_api_that_remembers_nothing_is_told_everything() {
     let mut r = held("deepseek", None);
     let click = |x: i32| ("click", json!({"x": x, "y": 100}));
@@ -1349,17 +1243,18 @@ async fn a_long_conversation_is_shortened() {
     let mut r = held("shorten", None);
     let (url, mut asked) = pretend_deepseek((0..5).map(|i| vec![("click", json!({"x": 100 + i, "y": 100}))]).chain([vec![("done", json!({}))]]).collect()).await;
     deepseek(&mut r, url);
-    r.a.cfg.provider.keep_tokens = 5000;
+    r.a.cfg.provider.keep_tokens = 1000;
     r.type_in("点五下");
     r.until("the end", |r| r.a.task.finished.is_some()).await;
     let mut seen = vec![];
     while let Ok(q) = asked.try_recv() {
         // what it is told in words instead has the places as they are on its picture, not those on the desktop
         let n = seen.len() as i32 - 1;
-        assert!(n < 0 || !texts(&q).contains("Steps so far") || texts(&q).contains(&format!("click({}, 100) -> done", 100 + n)), "{}", texts(&q));
+        assert!(n < 0 || !outputs(&q).is_empty() || texts(&q).contains(&format!("click({}, 100) -> done", 100 + n)), "{}", texts(&q));
         seen.push(pictures(&q));
     }
-    assert!(seen.len() == 6 && seen.iter().all(|n| *n <= 2), "old pictures go: {seen:?}");
+    // not with every question, though: it goes on from what it has for a while
+    assert!(seen.len() == 6 && seen.iter().all(|n| *n <= 2) && seen.contains(&2), "old pictures go: {seen:?}");
 }
 
 /// Before the old pictures go it is told so, with a question that is asked anyway and only once in a conversation.
@@ -1428,3 +1323,5 @@ async fn with_a_key_nothing_changes_when_tasks_decide_who_listens() {
 
 #[path = "own_service_tests.rs"]
 mod own_service_tests;
+#[path = "opens_once_tests.rs"]
+mod opens_once_tests;

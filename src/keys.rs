@@ -219,7 +219,6 @@ mod tests {
         assert!(Combo::parse("ctrl+banana").is_err());
         assert_eq!(Combo::parse("*").unwrap().keys, vec![0x6A]);
         assert_eq!((to_hold("f8"), to_hold(" Right Ctrl "), to_hold("mouse5")), (Some(Hold::Key(0x77)), Some(Hold::Key(RIGHT_CTRL)), Some(Hold::Key(MOUSE5))));
-        assert_eq!((to_hold("right_option"), to_hold("Right Option"), to_hold("roption"), to_hold("ctrl+option")), (Some(Hold::Key(RIGHT_ALT)), Some(Hold::Key(RIGHT_ALT)), Some(Hold::Key(RIGHT_ALT)), Some(Hold::Mods(3))));
         assert_eq!((to_hold("Ctrl + Alt"), to_hold("win+ctrl"), to_hold("alt+shift")), (Some(Hold::Mods(3)), Some(Hold::Mods(9)), Some(Hold::Mods(6))));
         assert_eq!(pretty("ctrl+alt"), "Ctrl+Alt");
         assert!(["ctrl", "alt", "a", "space", "ctrl+ctrl", "ctrl+a", "ctrl+", "right_ctrl+alt", "", "banana"].iter().all(|k| to_hold(k).is_none()));

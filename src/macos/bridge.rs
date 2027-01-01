@@ -99,6 +99,8 @@ unsafe extern "C" {
         ready_ctx: *mut c_void,
     );
     pub fn sh_tap_stop(run_loop_ptr: usize);
+    pub fn sh_vision_ocr_bgra(bgra: *const u8, w: u32, h: u32) -> *mut c_char;
+    pub fn sh_free_cstr(ptr: *mut c_char);
 }
 
 pub fn cbuf_to_string(buf: &[c_char]) -> String {
@@ -145,4 +147,18 @@ pub fn cursor_pos() -> (i32, i32) {
     let (mut x, mut y) = (0, 0);
     unsafe { sh_cursor_pos(&mut x, &mut y) };
     (x, y)
+}
+
+/// Run local Apple Vision OCR over a tightly-packed BGRA image buffer.
+pub fn vision_ocr_bgra(bgra: &[u8], w: u32, h: u32) -> Option<String> {
+    if bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let ptr = unsafe { sh_vision_ocr_bgra(bgra.as_ptr(), w, h) };
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+    unsafe { sh_free_cstr(ptr) };
+    Some(s)
 }

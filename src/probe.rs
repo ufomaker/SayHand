@@ -5,10 +5,14 @@
 //! All of that is seen from a few real questions with a picture made for it, like those it will get later. Nothing of the user's screen is in
 //! them. What came of it is kept beside the address, so this is done once and again only when the address or the model changes.
 use crate::auth::Auth;
-use crate::crops::TRIED;
+use crate::action::POINT;
+use crate::config::Api;
+use crate::crops::{CLOSE, TRIED};
 use crate::key::Safe;
+use crate::prompts::Prompts;
 use crate::ui::t;
-use crate::wire::{self, Answering, BadAddress, Depth, Extra, Format, Manner, Service as Working};
+use crate::vision::second_look;
+use crate::wire::{self, Answering, BadAddress, Depth, Extra, Format, Manner, Service as Working, Talk};
 pub use crate::offers::for_work as offers;
 use crate::offers::{alike, models};
 pub use crate::wire::Places;
@@ -36,7 +40,8 @@ const SIZE: (u32, u32) = (1067, 600);
 const HALF: i32 = 26;
 /// The blocks on it: what color they have, how it looks in blue, green and red, and where the middle is. Somebody who cannot see them would
 /// guess at red, green and blue. In pixels and in thousandths the places lie far apart.
-const BLOCKS: [(&str, [u8; 3], (i32, i32)); 3] = [("yellow", [0, 205, 250], (212, 118)), ("purple", [190, 40, 140], (871, 243)), ("black", [20, 20, 20], (498, 507))];
+const BLOCKS: [(&str, [u8; 3], (i32, i32)); 3] = [("yellow", [0, 205, 250], (212, 118)), ("purple", [190, 40, 140], (871, 243)), (BLACK, [20, 20, 20], (498, 507))];
+const BLACK: &str = "black";
 const COLORS: [&str; 7] = ["red", "green", "blue", "yellow", "purple", "orange", "black"];
 
 /// How to work with it.
@@ -46,10 +51,11 @@ pub struct Found {
     pub address: String,
     pub manner: Manner,
     pub places: Places,
+    /// The same on an enlarged part of the screen. What was found out before this was asked is found out anew.
+    pub near: Places,
     /// It has hit all of the blocks.
     pub aims: bool,
     /// On the large picture as well: nobody has made that one smaller.
-    #[serde(default)]
     pub large: bool,
     /// It thinks before it answers, whatever it is told.
     pub thinks: bool,
@@ -61,7 +67,7 @@ pub struct Found {
 
 impl Found {
     pub fn service(&self) -> Working {
-        Working::new(&self.address, self.manner.clone(), (self.places, self.large), self.thinks, self.ms)
+        Working::new(&self.address, self.manner.clone(), (self.places, self.large), self.thinks, self.ms).nearby(self.near)
     }
 
     /// What came of it, for whoever has asked for it.
@@ -127,7 +133,8 @@ pub fn kept(url: &str, model: &str) -> Option<Found> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
     Address(BadAddress),
-    Key,
+    /// With what the service says about it, for it may mean the subscription or the country.
+    Key(String),
     Money,
     Busy,
     /// There is no model of that name; these are called something like it.
@@ -145,8 +152,9 @@ pub enum Refusal {
     Other(String),
 }
 
-/// So much of what the service says fits on the two lines there are for it.
-const SHOWN: usize = 40;
+/// So much of what a service says is read, and so much of that is shown: all of it, unless it is no sentence any more.
+const READ: usize = 4000;
+const SHOWN: usize = 500;
 
 impl Refusal {
     pub fn text(&self) -> String {
@@ -155,7 +163,7 @@ impl Refusal {
             Self::Address(BadAddress::Unreadable) => s(t("地址无法识别", "The address can’t be read")),
             Self::Address(BadAddress::Open) => s(t("地址不是 https:// 开头，Key 和截图会被别人看到", "The address doesn’t start with https://, so others could read your key and screen")),
             Self::Address(BadAddress::Secret) => s(t("地址里带了 Key", "The address contains a key")),
-            Self::Key => s(t("Key 无效，或没有权限使用这个模型", "The key is invalid, or it may not use this model")),
+            Self::Key(e) => said(t("Key 无效，或没有权限使用这个模型", "The key is invalid, or it may not use this model"), e),
             Self::Money => s(t("账户余额不足", "The account balance is empty")),
             Self::Busy => s(t("服务正忙，或请求太频繁", "The service is busy")),
             Self::NoModel(like) if like.is_empty() => s(t("没有这个模型", "There is no such model")),
@@ -165,11 +173,7 @@ impl Refusal {
             Self::Unreachable => s(t("连不上", "Can’t connect")),
             Self::NotAnApi => s(t("这个地址上没有找到能用的接口", "No usable API was found at this address")),
             Self::Deaf => s(t("能连上，但没听出字来", "It answers, but didn’t understand the test recording")),
-            Self::Other(e) => {
-                let e = words(e);
-                let cut: String = e.chars().take(SHOWN).collect();
-                format!("{}{cut}{}", t("服务拒绝了请求：", "The service refused: "), if cut.len() < e.len() { "…" } else { "" })
-            }
+            Self::Other(e) => said(t("服务拒绝了请求", "The service refused"), &words(e)),
         }
     }
 
@@ -177,7 +181,7 @@ impl Refusal {
     pub fn field(&self) -> &'static str {
         match self {
             Self::Address(BadAddress::Secret | BadAddress::Open | BadAddress::Unreadable) | Self::Unreachable | Self::NotAnApi => "url",
-            Self::Key => "key",
+            Self::Key(_) => "key",
             Self::NoModel(_) | Self::Blind | Self::NoHands | Self::Deaf => "model",
             Self::Money | Self::Busy | Self::Other(_) => "",
         }
@@ -190,7 +194,7 @@ impl Refusal {
             Self::Unreachable => 1,
             Self::Other(_) => 2,
             Self::Busy => 3,
-            Self::Key => 4,
+            Self::Key(_) => 4,
             Self::NoHands | Self::Deaf => 5,
             Self::Blind => 6,
             Self::Money | Self::Address(_) => 7,
@@ -204,11 +208,22 @@ impl Refusal {
     }
 }
 
-/// What an error says, without what is written around it.
+/// What an error says, without what is written around it. Of a page for people only its title.
 fn words(e: &str) -> String {
     let v: Value = serde_json::from_str(e).unwrap_or_default();
-    let inner = [&v["error"]["message"], &v["message"], &v["error"], &v["detail"]].into_iter().find_map(Value::as_str);
-    inner.unwrap_or(e).split_whitespace().collect::<Vec<_>>().join(" ")
+    let inner = [&v["error"]["message"], &v["message"], &v["error"], &v["detail"]].into_iter().find_map(Value::as_str).unwrap_or(e).trim();
+    let title = || inner.split_once("<title>")?.1.split_once("</title>").map(|t| t.0);
+    let inner = if inner.starts_with('<') { title().unwrap_or("") } else { inner };
+    inner.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A sentence of ours, and behind it the words of the service, if there are any.
+fn said(ours: &str, theirs: &str) -> String {
+    let cut: String = theirs.chars().take(SHOWN).collect();
+    match theirs {
+        "" => ours.into(),
+        _ => format!("{ours}{}{cut}{}", t("：", ": "), if cut.len() < theirs.len() { "…" } else { "" }),
+    }
 }
 
 /// What is being done, for whoever waits.
@@ -366,6 +381,8 @@ struct Service<'a> {
     model: &'a str,
     /// The smaller and the larger one.
     pictures: [String; 2],
+    /// All that it is asked while it is tried is one conversation.
+    talk: Talk,
     asked: AtomicU32,
 }
 
@@ -373,7 +390,7 @@ struct Service<'a> {
 pub async fn probe(http: &reqwest::Client, written: &str, model: &str, auth: Option<&Auth>, on: impl Fn(Stage)) -> Result<Found, Refusal> {
     let addresses = wire::addresses(written).map_err(Refusal::Address)?;
     let picture = |size| picture(size).map_err(|e| Refusal::Other(format!("{e:#}")));
-    let s = Service { http, auth, model: model.trim(), pictures: [picture(SIZE)?, picture(TRIED)?], asked: AtomicU32::new(0) };
+    let s = Service { http, auth, model: model.trim(), pictures: [picture(SIZE)?, picture(TRIED)?], talk: Talk::begin(), asked: AtomicU32::new(0) };
     on(Stage::Reaching);
     let mut worst = Refusal::NotAnApi;
     for (format, address) in addresses {
@@ -388,7 +405,7 @@ pub async fn probe(http: &reqwest::Client, written: &str, model: &str, auth: Opt
             Err(Refusal::NoModel(_)) => {
                 let all = models(http, written, auth).await;
                 // it is there, only not for everybody
-                if all.iter().any(|m| m == model.trim()) { Refusal::Key } else { Refusal::NoModel(alike(model, &all)) }
+                if all.iter().any(|m| m == model.trim()) { Refusal::Key(String::new()) } else { Refusal::NoModel(alike(model, &all)) }
             }
             Err(r) => r,
         };
@@ -417,7 +434,7 @@ pub fn meaning(status: u16, text: &str) -> Option<Refusal> {
         _ if no_money => Refusal::Money,
         402 => Refusal::Money,
         400 | 403 | 404 | 422 | 500 | 503 if no_model => Refusal::NoModel(vec![]),
-        401 | 403 => Refusal::Key,
+        401 | 403 => Refusal::Key(words(text)),
         404 | 405 | 410 | 501 => Refusal::NotAnApi,
         429 => Refusal::Busy,
         300..400 => Refusal::NotAnApi,
@@ -450,7 +467,7 @@ impl Service<'_> {
     }
 
     fn redact(&self, s: &str) -> String {
-        let s: String = s.chars().take(300).collect();
+        let s: String = s.chars().take(READ).collect();
         self.auth.map_or(s.clone(), |a| a.redact(&s))
     }
 
@@ -460,7 +477,7 @@ impl Service<'_> {
         }
         let (t0, header) = (Instant::now(), header(self.auth).await);
         let went = async {
-            let r = m.post(self.http, address, header.as_ref(), body.to_string().into()).await.map_err(|e| if e.is_connect() { Fail::Away } else { Fail::Broken(self.redact(&format!("{e:#}"))) })?;
+            let r = m.post(self.http, address, header.as_ref(), &self.talk, body.to_string().into()).await.map_err(|e| if e.is_connect() { Fail::Away } else { Fail::Broken(self.redact(&format!("{e:#}"))) })?;
             let status = r.status();
             if !status.is_success() {
                 return Err(Fail::Status(status.as_u16(), self.redact(&r.text().await.unwrap_or_default())));
@@ -498,6 +515,9 @@ impl Service<'_> {
         let mut steps = vec![];
         for c in &calls {
             let args: Value = c["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+            if c["name"] == POINT && let (Some(x), Some(y)) = (n(&args["x"]), n(&args["y"])) {
+                steps.push((BLACK.into(), (x, y)));
+            }
             // some write the list down as a text inside of the arguments
             let list = args["steps"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(args["steps"].clone());
             for s in list.as_array().into_iter().flatten() {
@@ -527,7 +547,7 @@ impl Service<'_> {
             };
             let low = text.to_lowercase();
             match meaning(status, &text) {
-                Some(Refusal::Key) if m.format == Format::Messages && m.without.insert(Extra::OwnHeader) => {}
+                Some(Refusal::Key(_)) if m.format == Format::Messages && m.without.insert(Extra::OwnHeader) => {}
                 Some(Refusal::Busy) if std::mem::take(&mut again) => tokio::time::sleep(Duration::from_secs(3)).await,
                 Some(r) => return Err(r),
                 None if status >= 500 => {
@@ -584,9 +604,25 @@ impl Service<'_> {
         // the better one of two shows what it can do; if they are the same, the first, whose picture nobody has made smaller
         let aims = [&next, &seen].into_iter().filter_map(Seen::aim).max_by_key(|a| a.1);
         let (places, aims) = aims.unwrap_or_default();
+        // whoever counts in thousandths is told so, and does it everywhere
+        let near = if places == Places::Pixels { self.near(address, &m).await.unwrap_or(places) } else { places };
         let large = next.size == TRIED && next.aim().is_some_and(|a| a.1);
         let thinks = next.thought.is_some();
-        Ok(Found { address: address.into(), manner: m, places, aims, large, thinks, line: false, ms: pace(&seen, &next) })
+        Ok(Found { address: address.into(), manner: m, places, near, aims, large, thinks, line: false, ms: pace(&seen, &next) })
+    }
+
+    /// In which numbers it says where the black block is when it is asked as in a second look. None: there is nothing to go by.
+    async fn near(&self, address: &str, m: &Manner) -> Option<Places> {
+        let mut body = second_look(&Prompts::of(Api::Custom), self.model, &picture(CLOSE).ok()?, CLOSE, "黑色的方块");
+        body["stream"] = json!(true);
+        // once can be chance
+        for _ in 0..2 {
+            let seen = self.ask(address, m, &m.whole(&body)).await.ok().map(|s| Seen { size: CLOSE, ..s });
+            if let Some((places, true)) = seen.and_then(|s| s.aim()) {
+                return Some(places);
+            }
+        }
+        None
     }
 
     /// It has not thought about so easy a question. About a harder one it might, so it is told not to, if it listens to any of the words.
@@ -674,6 +710,7 @@ impl Service<'_> {
             if let Some(h) = header(self.auth).await {
                 req.headers_mut().insert(AUTHORIZATION, h);
             }
+            req.headers_mut().extend(self.talk.papers(&f.address));
             let (mut ws, _) = crate::proxy::connect(req).await.ok()?;
             let mut from = Value::Null;
             for what in ["Say: one", "Say: two"] {

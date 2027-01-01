@@ -4,6 +4,7 @@
 [app]
 language = "auto"                  # auto: as Windows | zh | en. The interface, and what it writes to you unless you ask for another language
 proxy = ""                         # "": follow the Windows system proxy | "none": connect directly | HTTP proxy address, e.g. 127.0.0.1:7890
+check_updates = true               # ask GitHub once a day for the number of the newest version. Nothing about you is sent and nothing is downloaded
 
 [memory]                           # both are kept on this PC only, in %USERPROFILE%\.sayhand
 keep_days = 7                      # delete what you did with it after this many days; it is looked up when you ask about it. 0: record nothing. Your custom instructions stay
@@ -11,45 +12,42 @@ keep_days = 7                      # delete what you did with it after this many
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
-# Lines starting with "# " depend on who works: openai has the second value, and so has everybody else with speed = "normal". Without the "# " a line counts for all
-# quick = true                     # openai: false. Open apps through a text-only request, about 0.5 s faster
-film = true                        # the model may ask what came and went on the screen, after a step or during the last 20 s; kept in memory only, up to 96 MB
-# max_parallel = 3                 # openai: 1. Concurrent requests while the user is speaking
+look_back_s = 0                    # how many seconds back the model may see what was on the screen, 10-60, for example 20. Kept in memory only. 0: nothing is kept, and the model does not know of it
+look_back_per_s = 10               # so many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.8 MB at 2560x1440, all of them never more than 512 MB
+look_back_screens = 8              # if things have changed in many places, the model gets whole screens: so many at most
+max_parallel = 1                   # how many requests may run at once while the user is speaking
+stay_large = 2                     # after the model has asked for a screenshot in full size, the next ones are sent like that as well, this many. 0: only the one
+# afresh = true                    # when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts. Never with a ChatGPT plan. Without this line: yes, but not with speed = "normal"
 hedge_ms = 2500                    # send a second request when one shows no activity for this long, and further ones later and later
 
 [provider.openai]
 auth = "api_key"                   # api_key | chatgpt: use a ChatGPT plan, after `sayhand login`
 model = "gpt-6.1-terra"
 effort = "none"                    # reasoning effort: none | low | medium | high, as far as the model supports it
-think = "medium"                   # effort for the first step of a task that needs a plan; "none" disables it
 tier = "fast"                      # fast | default: requests without the fast mode, half the price per token, may be slower. "Speed" in the settings window
 small_height = 600                 # screenshot size: as many pixels as a 16:9 picture of this height; the model can request 1080. 0: always 1080
-keep_tokens = 32000                # drop old screenshots when the conversation exceeds this
+keep_tokens = 20000                # drop old screenshots when the conversation exceeds this
 url = "https://api.openai.com/v1"
 key_env = "OPENAI_API_KEY"
 
 [provider.deepseek]
 model = "deepseek-flash"           # needs image input
 effort = "none"                    # none | low | high | max. Text-only requests always use none
-think = "high"                     # effort for the first step of a task that needs a plan; "none" disables it
+speed = "fast"                     # "Response speed" in the settings window. normal: ask once for every step and do not check a reply that is only words; costs less, some steps are a little slower
 small_height = 0                   # 0: the largest size DeepSeek does not scale down (1722x966 for 16:9)
-speed = "fast"                     # fast: every request with a screenshot goes out twice, the quicker answer counts, and a new picture is asked about at once. normal: one after the other, about half the cost, each step somewhat slower. Lines starting with "# " depend on it
 show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
-# ahead = true                     # normal: false. Think about the first step while it is still being decided whether you have said enough, or whether you meant the assistant
 second_look = true                 # before clicking something narrow, such as an icon, look at an enlarged crop of that spot; about 1 s more
 second_look_times = 1              # ask that so many times at once (1-5); with more than one the first answer counts that agrees with the first look or with another one, and it costs that many times as much
-precise = false                    # "Precise clicking" in the settings window. true: check the spot on an enlarged crop before every press of a mouse button, whatever the model says about it; about 1 s more each time
+by_words = true                    # put a click right by the words on what it is after, as they stand on the screen; read on this PC, about 10 ms, no request. If they are not found nearby the click goes where the model said
+precise = false                    # "Precise clicking" under Advanced in the settings window. true: check the spot on an enlarged crop before every press of a mouse button, whatever the model says about it; about 1 s more each time
 red_cross = true                   # a click that changed nothing or aimed at something small: mark its place on the next screenshot for the model, not on your screen
-# twice = true                     # normal: false. Send every request twice at the same time and take the quicker answer; costs twice as much
-# plain_after_ms = 4000            # normal: 0. No action after this long because it is still thinking: ask again without thinking; that answer may only use mouse and keyboard and draw on the screen, the first one to move counts; 0: off
-halves = false                     # attach enlarged left and right halves to every request
 keep_tokens = 48000                # the whole conversation is sent every time: more makes every step a little slower, less makes it forget what it has read and read it again
 url = "https://api.deepseek.com"
 key_env = "DEEPSEEK_API_KEY"
 
 [hear]                             # who writes down what you say. It has nothing to do with who does the work
 # by = "openai"                    # openai | deepseek | custom, see [transcribe.custom] | none: typing only. Without this line: the maker of the model, or whoever there is a key for
-always = false                     # false: the microphone is open only while you hold a key ([hotkeys] talk). true: just talk. With openai a speech model listens all the time, USD 0.05 per minute; with the others the microphone stays open and nothing is sent while nobody speaks
+always = false                     # false: the microphone is open only while you hold a key ([hotkeys] talk). true: just talk
 
 # Your own services, as entered in the settings window: as many as you like. Each key is kept there, or in the variable named by key_env, and goes to its own address only.
 # [service.example]                # letters, digits and _
@@ -60,8 +58,8 @@ always = false                     # false: the microphone is open only while yo
 # speech_model = "name"            # the one that writes down what you say
 # [provider.custom]                # with [model] provider = "custom"
 # service = "example"              # which of them does the work
+# speed = "fast"                   # see [provider.deepseek]. Without this line: normal
 # precise = true                   # see [provider.deepseek]
-# speed = "normal"                 # normal | fast, see [provider.deepseek]; fast costs about twice as much and needs a service that answers several requests at a time
 # [transcribe.custom]              # with [hear] by = "custom"
 # service = "example"              # which of them hears you
 
@@ -72,19 +70,13 @@ always = false                     # false: the microphone is open only while yo
 # price = { input = 0.1, cached = 0.01, written = 0.125, output = 0.5 }   # USD per 1M tokens, for unknown models
 
 [live]                             # used with [hear] always = true
-model = "gpt-live-1.2"             # what listens all the time when OpenAI does it
-watch = false                      # true: stream the screen to Live as well, USD 0.02 per minute more
-decide = "gpt-6-luna"              # only with watch = true: decides whether to plan before the first step. Otherwise gpt-6-luna is asked with an API key of OpenAI, and the model at work in every other case
+model = "gpt-live-1.2"             # with openai: writes down what the open microphone hears; it gets all of the sound, USD 0.05 per minute. "": [transcribe.openai] does it, and nothing is sent while nobody speaks
 # how early it acts, see [live] in SETTINGS.md
-gate = 0.6                         # with GPT Live: speech counts as addressed to the assistant from this probability (0-1) on; lower: also reacts to other talk
-deepseek_gate = 0.5                # the same with everybody else: lower reacts to more, higher misses more of what you say to it
-# act_gate = 0.3                   # openai: 0.6. With GPT Live: send the words with a screenshot at once when "a step can be done now" is at least this probable (0-1)
-open_apps = false                  # Live itself says which app to open, instead of [model] quick; sends the names of the apps in the start menu to OpenAI
-open_gate = 0.8                    # and has to be this sure of it (0-1)
-# ask_every_ms = 1000              # openai: 2000. And whatever that probability is, at least this often while new words come in; 0: never, otherwise 500-60000
-pause_ms = 700                     # and after this long without a new word, 200-10000; once more 800 ms later
-open_task = true                   # while a task is going on, everything that is said goes to the model, and Live decides only when there is none; false: Live always decides
-task_talk_s = 120                  # Live decides again once people have talked for this long without the model doing anything about it; 0: never
+respond_ms = 300                   # this long after the last sound of your voice it is looked what to do, if your words are there by then, 200-10000
+ask_every_ms = 2000                # at least this often it is looked whether something can be done while new words come in; 0: never, otherwise 500-60000
+pause_ms = 700                     # without a new word for this long it is looked once more, and again 800 ms later, 200-10000
+open_task = true                   # while a task is going on, everything that is said goes to the model at work; false: each time it has to be meant for the assistant
+task_talk_s = 120                  # that ends once people have talked for this long without the model doing anything about it; 0: never
 task_quiet_s = 600                 # and after this long without a word, for a task with a name; one without a name ends after task_clear_s; 0: never
 
 [transcribe.openai]
@@ -98,11 +90,11 @@ keywords = []                      # names to spell correctly, e.g. ["DaVinci Re
 usd_per_hour = 0.058               # for cost tracking only
 
 [mouse]
-size = 20                          # pointer overlay size in px at 100% scaling
-rest_s = 4.0                       # the pointer stays during a task, then returns to the ball after this many seconds unless listening continuously (see stand_by_s)
+size = 18                          # height of the pointer in px at 100% scaling
+rest_s = 0.5                       # the pointer stays during a task, then returns to the ball after this many seconds
 speed = "fast"                     # how the pointer moves: fast | slow, easy to follow with the eye
-fast_ms = [180, 260, 520]          # how long it takes on its way with speed = "fast", in ms: for any way, more for each 1000 px, and at most. It never presses before it is there
-in_a_row_ms = [110, 170, 320]      # the same from one step of an answer to the next
+fast_ms = [55, 75, 140]            # how long it takes on its way with speed = "fast", in ms: for any way, more for each 1000 px, and at most. It never presses before it is there
+in_a_row_ms = [40, 60, 110]        # the same from one step of an answer to the next
 slow_ms = [380, 800, 1300]         # the same with speed = "slow"
 still_ms = 50                      # borrow the system pointer once the user has kept it still this long
 patience_ms = 2000                 # give up on a click after waiting this long for the pointer
@@ -115,14 +107,14 @@ letter_ms = 15                     # time between two typed letters (1-200). Rai
 stop_button = true                 # task name and stop button at the top of the screen
 jpeg_quality = 85                  # 1-100
 fps = 30                           # local capture rate, 1-60
-quiet_ms = 150                     # the screen counts as settled after this long without change
+quiet_ms = 100                     # the screen counts as settled after this long without change
 first_change_ms = 350              # wait this long for the first change after an action
 max_settle_ms = 1500               # take the screenshot after this long even if the screen keeps changing
 
 [session]
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
-go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
-stand_by_s = 60                    # with continuous listening, stay ready for this many seconds after a task: speech goes straight to the model and the pointer stays put (0-3600)
+go_on_s = 2.0                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
+stand_by_s = 60                    # with continuous listening, what is said within this many seconds after a task is taken as going on with it (0-3600)
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
 wait_screen_s = 600                # look again after waiting this long for the screen to change
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never. Only with GPT Live, silence costs nothing with the others
@@ -138,9 +130,6 @@ microphone = ""                    # part of the device name; "": Windows defaul
 [budget]
 daily_usd = 0.0                    # stop at this estimated cost per day; 0: no limit
 total_usd = 0.0                    # stop at this estimated total cost; 0: no limit
-refresh_s = 300                    # auto-refresh quota every N seconds (30-3600); 0: manual only
-since = ""                         # optional YYYY-MM-DD start date for budget & OpenAI Costs API; "": whole ledger / current month
-show_on_ball = true                # show compact remaining quota / budget estimate on the floating ball
 
 [log]
 dir = "logs"                       # run logs and costs.jsonl, relative to this file

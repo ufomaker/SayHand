@@ -291,7 +291,6 @@ fn mic_loop<S>(
                         Ok(Raw::Data(d)) => {
                             (last, pause) = (Instant::now(), Duration::from_millis(100));
                             chunker.feed(d.into_iter(), |v| {
-                                crate::voice_onset::feed_pcm(&v);
                                 on(AudioEv::Level(peak(&v)));
                                 let _ = tx.send(v);
                             });

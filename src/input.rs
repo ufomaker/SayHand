@@ -64,11 +64,16 @@ pub trait InputSink: Send {
     fn start_menu_open(&self) -> bool {
         false
     }
-    /// Platform-direct app launch. Returns `None` to fall back to the Start Menu key sequence.
+    /// No window of any program has the keyboard, only the desktop or the taskbar, or nothing at all.
+    fn nothing_in_front(&self) -> bool {
+        false
+    }
+    /// macOS optional fast path: launch/activate an app directly.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn open_app(&mut self, _name: &str) -> Option<bool> {
         None
     }
-    /// Whether the named app is already the frontmost application.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn is_front_app(&self, _name: &str) -> bool {
         false
     }
@@ -105,13 +110,38 @@ pub fn real_start_menu_open() -> bool {
     false
 }
 
+/// Between two windows Windows gives the keyboard to one of these for a moment.
+#[cfg(windows)]
+fn real_nothing_in_front() -> bool {
+    let mut name = [0u16; 64];
+    let w = unsafe { GetForegroundWindow() };
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(w, &mut name) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..n]);
+    w == HWND::default() || class == "ForegroundStaging" || crate::displays::spans_all(&class)
+}
+
+#[cfg(target_os = "macos")]
+fn real_nothing_in_front() -> bool {
+    crate::macos::input::real_foreground() == 0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn real_nothing_in_front() -> bool {
+    false
+}
+
 /// The window in front runs as administrator and we do not.
 #[cfg(windows)]
 pub fn real_admin_in_front() -> bool {
     !we_are_elevated() && window_elevated(unsafe { GetForegroundWindow() })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn real_admin_in_front() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn real_admin_in_front() -> bool {
     false
 }
@@ -394,6 +424,10 @@ impl InputSink for RealInput {
         real_start_menu_open()
     }
 
+    fn nothing_in_front(&self) -> bool {
+        real_nothing_in_front()
+    }
+
     fn buttons_held(&self) -> bool {
         real_buttons_held(&self.buttons)
     }
@@ -443,6 +477,9 @@ impl InputSink for RealInput {
     fn start_menu_open(&self) -> bool {
         self.mac.start_menu_open()
     }
+    fn nothing_in_front(&self) -> bool {
+        real_nothing_in_front()
+    }
     fn release_but(&mut self, keys: &[u16], button: Option<Button>) {
         self.mac.release_but(keys, button);
     }
@@ -456,27 +493,13 @@ impl InputSink for RealInput {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 impl InputSink for RealInput {
-    fn cursor(&self) -> (i32, i32) {
-        (0, 0)
-    }
-    fn move_to(&mut self, _x: i32, _y: i32) -> bool {
-        false
-    }
-    fn button(&mut self, _b: Button, _down: bool) -> bool {
-        false
-    }
-    fn key(&mut self, _vk: u16, _down: bool) -> bool {
-        false
-    }
-    fn unicode(&mut self, _unit: u16) -> bool {
-        false
-    }
-    fn wheel(&mut self, _delta: i32) -> bool {
-        false
-    }
-    fn foreground(&self) -> u64 {
-        0
-    }
+    fn cursor(&self) -> (i32, i32) { (0, 0) }
+    fn move_to(&mut self, _x: i32, _y: i32) -> bool { false }
+    fn button(&mut self, _b: Button, _down: bool) -> bool { false }
+    fn key(&mut self, _vk: u16, _down: bool) -> bool { false }
+    fn unicode(&mut self, _unit: u16) -> bool { false }
+    fn wheel(&mut self, _delta: i32) -> bool { false }
+    fn foreground(&self) -> u64 { 0 }
     fn release_but(&mut self, _keys: &[u16], _button: Option<Button>) {}
 }
 

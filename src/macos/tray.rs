@@ -11,6 +11,7 @@ const SETTINGS: i32 = 1;
 const PAUSE: i32 = 2;
 const QUIT: i32 = 3;
 const HIDE: i32 = 4;
+const UPDATE: i32 = 5;
 
 const ICON_ON: &[u8] = include_bytes!("../../assets/ball.png");
 const ICON_OFF: &[u8] = include_bytes!("../../assets/ball-off.png");
@@ -22,18 +23,21 @@ struct TrayCtx {
 static TRAY_PTR: Mutex<usize> = Mutex::new(0);
 static TRAY_APP: Mutex<Option<Weak<App>>> = Mutex::new(None);
 
-fn entries(app: &App, ball: bool) -> Vec<(i32, &'static str, bool, bool)> {
+fn entries(app: &App, ball: bool) -> Vec<(i32, String, bool, bool)> {
     let hidden = app.hidden();
-    let hide = if hidden { t("显示", "Show") } else { t("隐藏", "Hide") };
-    let mut all = vec![(SETTINGS, t("设置", "Settings"), true, false)];
+    let hide = if hidden { t("显示", "Show") } else { t("隐藏", "Hide") }.to_string();
+    let mut all = vec![(SETTINGS, t("设置", "Settings").to_string(), true, false)];
     if ball {
         all.push((HIDE, hide, !app.busy(), false));
         return all;
     }
+    if let Some(v) = crate::newest::newer() {
+        all.insert(0, (UPDATE, t(format!("更新到 {v}"), format!("Update to {v}")), true, false));
+    }
     let running = app.running();
-    all.push((PAUSE, if running && app.paused() { t("继续", "Resume") } else { t("暂停", "Pause") }, running, false));
+    all.push((PAUSE, if running && app.paused() { t("继续", "Resume") } else { t("暂停", "Pause") }.to_string(), running, false));
     all.push((HIDE, hide, hidden || !app.busy(), false));
-    all.push((QUIT, t("退出", "Quit"), true, true));
+    all.push((QUIT, t("退出", "Quit").to_string(), true, true));
     all
 }
 
@@ -46,7 +50,7 @@ extern "C" fn on_query(ctx: *mut c_void, is_ball: bool, out: *mut ShMenuItem, ca
     let n = items.len().min(cap);
     for (i, (id, title, enabled, sep)) in items.into_iter().take(n).enumerate() {
         let mut mi = ShMenuItem { item_id: id, title: [0; 128], enabled, separator_before: sep };
-        ui_bridge::write_menu_title(&mut mi.title, title);
+        ui_bridge::write_menu_title(&mut mi.title, &title);
         unsafe { *out.add(i) = mi };
     }
     n
@@ -60,6 +64,7 @@ extern "C" fn on_action(ctx: *mut c_void, action_id: i32) {
     let app = &tctx.app;
     match action_id {
         SETTINGS => app.settings(""),
+        UPDATE => crate::settings_window::show("release"),
         PAUSE => app.pause(!app.paused()),
         HIDE if app.hidden() => app.hide(false),
         HIDE => app.dismiss(),
@@ -135,6 +140,6 @@ pub fn serve(app: Arc<App>) -> Result<()> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub fn menu_labels_for_test(app: &App, is_ball: bool) -> Vec<&'static str> {
+pub fn menu_labels_for_test(app: &App, is_ball: bool) -> Vec<String> {
     entries(app, is_ball).into_iter().map(|(_, label, _, _)| label).collect()
 }

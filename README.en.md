@@ -7,7 +7,7 @@ Operate a Windows PC by voice. You say what you want; a model looks at screensho
 <p align="center">
   <img src="docs/images/ball-listening.png" width="170" alt="The ball: listening">
   <img src="docs/images/ball-working.png" width="170" alt="The ball: working">
-  <img src="docs/images/ball-confirm.png" width="283" alt="The ball: Empty the recycle bin? Cancel, confirm">
+  <img src="docs/images/ball-confirm.png" width="271" alt="The ball: Empty the recycle bin? Cancel, confirm">
 </p>
 
 - **It starts before you have finished.** As soon as it has heard enough, it opens the program or begins the search, and corrects itself if the rest of the sentence does not fit.
@@ -24,7 +24,7 @@ SayHand is meant to stay light, so it will not gain many extra features; if you 
 
 ## Installation
 
-Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/releases/latest), unpack it into a folder of its own and run `sayhand.exe`. The program is not code-signed; if SmartScreen stops it, choose "More info", then "Run anyway". To upgrade, quit it and unpack the new version over the old folder. Settings and sign-ins are kept.
+Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/releases/latest), unpack it into a folder of its own and run `sayhand.exe`. The program is not code-signed; if SmartScreen stops it, choose "More info", then "Run anyway". To upgrade, quit the old version, then unpack the new one into any folder and run it. Settings and sign-ins are kept. When upgrading from v0.3.0 or earlier, start the new version once to migrate the settings before deleting the old folder.
 
 - **System:** Windows 10 version 2004 or later, or Windows 11, x64. Developed and tested on Windows 11 only. There is no macOS, Linux or ARM64 build.
 - **The settings window** needs [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which is part of Windows 11.
@@ -35,7 +35,7 @@ Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/rel
 | `settings.toml`, beside the exe | All settings, applied when you save. Each entry is explained in the [settings guide](defaults/SETTINGS.md) |
 | `prompts\`, beside the exe | The prompts. You can edit them; changes apply after a restart |
 | `logs\`, beside the exe | Logs, by default without what you said or what was typed |
-| `%USERPROFILE%\.sayhand` | Encrypted keys and sign-ins, custom instructions, history |
+| `%USERPROFILE%\.sayhand` | Encrypted keys and sign-ins, custom instructions, history, and a copy of the settings for the next version |
 
 ## Models
 
@@ -58,7 +58,11 @@ Custom API:
 
 | Action model | Adding a custom API | Several providers | Settings |
 |:---:|:---:|:---:|:---:|
-| <img src="docs/images/account-en.png" width="200" alt="Action model: OpenAI API and DeepSeek API are recommended, below them ChatGPT plan and Custom API"> | <img src="docs/images/own-en.png" width="200" alt="Add a provider: address, API key, model, name, and Test below"> | <img src="docs/images/services-en.png" width="200" alt="Custom: two example providers, each with Edit, and below them Add, Response speed and Precise clicking"> | <img src="docs/images/settings-en.png" width="200" alt="The settings window: action model, speech model, how to talk, shortcut, microphone, pointer speed, custom instructions, language"> |
+| <img src="docs/images/account-en.png" width="200" alt="Action model: OpenAI API and DeepSeek API are recommended, below them ChatGPT plan and Custom API"> | <img src="docs/images/own-en.png" width="200" alt="Add a provider: address, API key, model, name, and Test below"> | <img src="docs/images/services-en.png" width="200" alt="Custom: two example providers, each with Edit, and below them Add and Response speed"> | <img src="docs/images/settings-en.png" width="200" alt="The settings window: action model, speech model, how to talk, shortcut, microphone, custom instructions, pointer speed, language, and at the bottom Reset, Advanced and the version number"> |
+
+<p align="center">
+  <img src="docs/images/advanced-en.png" width="640" alt="Advanced: reasoning, precise clicking, latency test, look back, response timing, typing interval, pointer size and confirmation">
+</p>
 
 ## Use
 
@@ -66,27 +70,27 @@ The pictures of the ball show the Chinese interface; yours uses the language you
 
 | The ball | State |
 |:---:|---|
-| <img src="docs/images/ball-idle.png" width="50" alt="Only the ball"> | Idle. Click to type, right-click for the settings |
+| <img src="docs/images/ball-idle.png" width="50" alt="Only the ball"> | Idle. Click to type, right-click for the menu, drag it to the left, middle or right of the top edge |
 | <img src="docs/images/ball-listening.png" width="170" alt="Listening"> | Listening |
 | <img src="docs/images/ball-working.png" width="170" alt="Working"> | Working, with the name of the task if it has one. The square stops it |
-| <img src="docs/images/ball-confirm.png" width="283" alt="Empty the recycle bin? Cancel, confirm"> | Waiting for your decision before sending, deleting or paying, here about the recycle bin. Click a button, or say "confirm" or "no" |
+| <img src="docs/images/ball-confirm.png" width="271" alt="Empty the recycle bin? Cancel, confirm"> | Waiting for your decision before sending, deleting or paying, here about the recycle bin. The button, `Tab` or "confirm" accepts; no response within 10 seconds counts as a refusal |
 
 | To | Do this |
 |---|---|
 | Talk | Hold `F8`, or another key such as the right `Ctrl`, a side button of the mouse or `Ctrl+Alt`. "Just talk" needs no key |
-| Stop | Press `Esc` twice, click the stop button, or say "stop" (while holding the key, if you talk that way) |
+| Stop | Press `Esc` twice or click the stop button; both take effect immediately. "Stop" by voice is handled by the model and takes effect with its next response |
 | Pause, resume | `Ctrl+Alt+Shift+F9` |
 | Take over | Click or type, and it stops for the moment. Once you keep still, it looks at the screen again and decides whether to go on or to wait |
 | Custom instructions | Write them in the settings, or say "talk less from now on" or "remember that ..." |
 
-The settings window has only what is needed most; everything else is in `settings.toml`. If you would rather not edit it yourself, press "Let your AI change it" and give the copied text to an AI that can edit files on your PC.
+"Advanced" contains reasoning effort, precise clicking, response timing, look back (off by default), pointer size and more, and measures the current latency of both models. All other options are in `settings.toml`. If you would rather not edit it yourself, press "Let your AI change it" and give the copied text to an AI that can edit files on your PC.
 
 ## Troubleshooting
 
 | What you see | Cause and what to do |
 |---|---|
 | "Couldn’t start" | Usually a mistake in `settings.toml`; the message names the entry. Correct it and save, or restore the defaults in the settings |
-| "Can’t reach OpenAI", "No connection, check the network or the proxy" | The Windows system proxy is used by default. Only HTTP proxies work, no SOCKS or PAC. To set one yourself: `[app] proxy = "127.0.0.1:7890"`; `"none"` connects directly. With GPT and "Just talk", the sound goes over WebRTC and not through this proxy |
+| "Can’t reach OpenAI", "No connection, check the network or the proxy" | The Windows system proxy is used by default. Only HTTP proxies work, no SOCKS or PAC. To set one yourself: `[app] proxy = "127.0.0.1:7890"`; `"none"` connects directly |
 | "OpenAI isn’t available here" | OpenAI restricts regions by the IP address you connect from. DeepSeek or a custom API can be used instead |
 | At sign-in: "The plan of this account or workspace can’t be used in other apps" | The workspace does not allow it. Ask its admin, or use another account |
 | The browser says this account cannot access the app | Click "Use another account" on the SayHand sign-in page and sign in again |
@@ -96,8 +100,8 @@ The settings window has only what is needed most; everything else is in `setting
 | Test says "This model can’t see pictures" or "doesn’t call tools" | Choose a model that accepts images and supports tool calls |
 | "isn’t responding", "is busy" | The provider is slow or limits requests. The program tries again at growing intervals |
 | "No sound from the microphone" | Choose another microphone in the settings and check the microphone permission of Windows. `.\sayhand mic` measures the level of each one |
-| Clicks often miss | With DeepSeek or a custom API, turn on "Precise clicking" under "Action model": the spot is enlarged and checked before every click, usually about 1 second more each time, 3.5 at most |
-| Letters are missing or wrong | Raise `[keyboard] letter_ms`; the default is 15 |
+| Clicks often miss | With DeepSeek or a custom API, turn on "Precise clicking" under "Advanced": the spot is enlarged and checked before every click, usually about 1 second more each time, 3.5 at most |
+| Letters are missing or wrong | Raise "Typing interval" under "Advanced"; the default is 15 ms |
 | A window does not react to clicks | It may run as administrator. SayHand can operate it only when it runs as administrator, too |
 
 If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues) with the version, both models and the exact message; after a crash, add `logs\crashes.jsonl`. Do not post API keys.
@@ -109,14 +113,15 @@ If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues)
 - Noticing that an account has no fast mode has been tested only with stand-ins, too.
 - DeepSeek still sometimes clicks beside small targets and is clearly weaker than GPT at long tasks. "Precise clicking" makes misses rarer but cannot rule them out.
 - The look before a click covers only the area around the target. It cannot rule out wrong clicks.
-- With "Just talk", what other people say can be taken for a command. When GPT does the listening or DeepSeek the actions, it is first decided whether the assistant was meant, which goes wrong only now and then; in any other combination everything heard counts. If people talk near you, use "Hold to talk".
+- With "Just talk", every sentence heard goes to the action model, which sees for itself whether there is anything to do, so what other people say can be taken for a command. If people talk near you, use "Hold to talk".
 - If a program is already open in the background, it sometimes opens another one instead of switching to it.
-- The ball stays at the top centre of the screen and cannot be moved.
-- Looking back suits small messages on a still screen. If the background keeps moving, such as a live wallpaper, a window that has just closed may be found only in part or not at all, and the model may be told wrongly that nothing appeared. In very large windows, small text may be unreadable.
+- The ball docks only at the left, centre or right of the top edge.
+- With look back enabled and large parts of the background changing, such as a live wallpaper, it returns at most 8 full screenshots. Brief content may be missed, and small text may be unreadable.
 - It sees one display at a time; it can switch.
 - On a 4K display at 100% scaling, small text is hard to read for GPT.
 - Protected content (DRM video, some password managers) is black in the screenshots.
-- Stopping and confirming by voice works in Chinese and English; in other languages, use the buttons or shortcuts. A change of mind ("no, wait") is recognised at once only in Chinese; in other languages it takes effect with the model's next answer.
+- Confirming by voice works in Chinese and English only; in other languages, use the button or `Tab`.
+- "Stop" and "no, wait" are handled by the model and take effect with its next response; the current step may be complete by then. To stop immediately, use `Esc` or the stop button.
 - The interface is in Chinese and English, but the help of the command line and most of the prompts are in Chinese. You can speak any language.
 - Some laptops with two graphics cards do not allow the usual way of capturing the screen. A slower one is then used instead, with at most 10 pictures a second. This has not yet been tried on a PC with that problem.
 - Screen capture may not work in remote desktop sessions and virtual machines.
@@ -137,10 +142,9 @@ This project has no server and collects no data. Data goes from your PC directly
 - **Custom API:** all of this goes to the address you entered. A key entered in the window is sent only to the address it was entered with.
 - **After a task:** some more text is sent in the background to write the history and custom instructions described below, but no screenshots. Custom instructions are looked for only in what you said. For the history, it sends what you said, the steps that were taken, and what the assistant answered and noted, which may contain text from the screen; of what it typed for you, only the length.
 - **Holding a key to talk:** only the sound while you hold it.
-- **Just talk, with GPT listening:** the sound of the microphone for as long as the session is open; with `watch = true`, the screen as well.
-- **Just talk, with any other speech model:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription. What happens next depends on the action model:
-  - **DeepSeek:** the last seven lines are used as text to decide whether the assistant was meant. At the response speed "Fast", the first sentence after a quiet minute is sent together with a screenshot before that is decided; "Normal" or `ahead = false` prevents this.
-  - **GPT or a custom API:** nothing is decided first. Every sentence heard is sent to the action model together with a screenshot.
+- **Just talk, with GPT-Live:** the sound of the microphone for as long as the session is open, but not the screen.
+- **Just talk, with Transcribe or any other speech model:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription, and the words go to the action model together with a screenshot.
+- **Checking for updates:** after the start and then once a day, it asks GitHub for the number of the newest version. Nothing about you is included and nothing is downloaded. `[app] check_updates = false` turns it off.
 
 What stays on your PC:
 
@@ -150,21 +154,17 @@ What stays on your PC:
 
 ## Speed and cost
 
-December 2026, one Windows 11 PC, 2560x1440 display, home connection. Small samples, measured on development versions and not systematically repeated with this one.
+December 2026, one Windows 11 PC, 2560x1440 display, home connection. Small samples, all measured on development versions before v0.3.0 and not systematically repeated with this one.
 
 | | |
 |---|---|
 | Screenshot sent to first action, GPT (`gpt-6.1-terra`, Fast) | 0.75–0.85 s |
 | From one step to the next during steady work, GPT | about 1.6 s |
 | Cost of steady work, GPT | about 0.2 USD per minute |
-| Microphone always open (GPT Live) | another 0.05 USD per minute |
+| "Just talk" with GPT-Live | another 0.05 USD per minute of connection time |
 | DeepSeek compared with GPT, six simulated everyday tasks | 228 s against 171 s, at about 1/12 of the cost (measured with light reasoning, which is now off by default; not repeated) |
 
-"Response speed" under "Action model" has two levels. "Normal" is somewhat slower; how much has not been measured systematically:
-
-- **GPT:** at published prices, "Normal" costs about half as much as "Fast". "Fast" is the default; if the account does not support it, "Normal" is used and the settings say so.
-- **DeepSeek:** "Fast" asks every question about the screen twice at the same time and takes the quicker answer. "Normal" asks once and, worked out from logs, costs about half. "Fast" is the default.
-- **Custom API:** the same as DeepSeek, but "Normal" is the default.
+With GPT, "Response speed" under "Action model" has two levels. At published prices, "Normal" costs about half as much as "Fast"; it is somewhat slower, and how much has not been measured systematically. "Fast" is the default; if the account does not support it, "Normal" is used and the settings say so.
 
 All costs are estimates, not bills. You can set a limit under `[budget]` in `settings.toml`; by default there is none.
 
@@ -175,11 +175,11 @@ One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. Mo
 - **Several steps per answer, carried out while it arrives.** A step runs as soon as it is complete, without waiting for the ones after it. [action.rs](src/action.rs), [vision.rs](src/vision.rs)
 - **One more look before each click.** If the window in front or the small area around the target is no longer as in the screenshot, it does not click but asks again with a new screenshot. [executor.rs](src/executor.rs)
 - **The system pointer is borrowed briefly.** It waits until your mouse is still, clicks, and puts the pointer back, including any movement you made meanwhile. [pointer_lease.rs](src/pointer_lease.rs)
-- **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. When you change your mind, steps not yet carried out are dropped at once. [write_along.rs](src/write_along.rs), [phrases.rs](src/phrases.rs)
-- **During a task, everything you say goes to the model doing it.** When idle, GPT Live or DeepSeek first decides whether you are talking to the assistant. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
-- **It can look back at what was there only for a moment.** The squares of the screen that changed are kept in memory for up to 20 seconds and are used only when the model asks. [replay.rs](src/replay.rs)
+- **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. New speech during execution triggers another request immediately; the current steps continue, and the model decides whether to carry out the rest. [write_along.rs](src/write_along.rs), [answers.rs](src/answers.rs)
+- **Every sentence heard goes to the action model.** It sees whether there is anything to do; if there was nothing several times in a row, people are taken to be talking to each other, and it is asked less often. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
+- **Look back at brief content.** Off by default; enabled by setting its duration (10–60 seconds) under "Advanced". While the screen changes, full-screen frames are buffered in memory, by default at 10 fps. They are read only when the model asks: changes within a single region are cropped and stitched into one image, otherwise full screenshots are returned. [film_store.rs](src/film_store.rs), [film_pick.rs](src/film_pick.rs)
 - **Drawings follow the content.** When the page scrolls, the lines and boxes move with it. [track.rs](src/track.rs)
-- **DeepSeek and custom APIs look twice at narrow targets.** The area is enlarged and checked again before the click. With "Precise clicking" on, this happens before every click. [crops.rs](src/crops.rs)
+- **Click correction for DeepSeek and custom APIs.** Windows OCR locates the target text on the PC and the click is moved to its centre; narrow targets are enlarged and checked first. With "Precise clicking" on, every click is checked. [by_words.rs](src/by_words.rs), [crops.rs](src/crops.rs)
 
 ## More
 
@@ -232,8 +232,6 @@ Requests count against your own plan. The same screenshot request took 0.36 s lo
 
 - Rust stable, MSVC toolchain, edition 2024 (built with 1.100.1)
 - Visual Studio 2022 Build Tools with "Desktop development with C++"
-- CMake in `PATH`, for libopus
-- Optional: NASM in `PATH`, for faster H.264 encoding
 
 ```powershell
 cargo build --release
@@ -260,7 +258,7 @@ Paste this into an agent that can run commands on your PC:
 Install and set up SayHand (https://github.com/Lenfaa/SayHand) on my Windows PC.
 1. Read README.en.md and defaults/SETTINGS.md.
 2. Download the latest release, unpack it into a folder of its own and run .\sayhand check there.
-   If there is no release, check for Rust (MSVC), VS 2022 Build Tools (C++) and CMake, tell me what is missing, then build with cargo build --release.
+   If there is no release, check for Rust (MSVC) and VS 2022 Build Tools (C++), tell me what is missing, then build with cargo build --release.
 3. Do not ask me to paste a key into the chat. Let me double-click sayhand.exe and enter it myself under "Action model" and "Speech model".
 4. If the microphone is wrong, run .\sayhand mic, then set [audio] microphone.
 5. To see what it would do first, use .\sayhand run, which is a dry run. Add --execute only when I clearly ask for it.

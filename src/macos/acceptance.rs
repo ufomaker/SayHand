@@ -152,15 +152,16 @@ fn m1_live_acceptance() {
         drifted: false,
         notes: Default::default(),
         letter: 0,
+        elsewhere: Box::new(|| false),
+        half: false,
+        behind: 0,
         next: next.clone(),
         follows: false,
         grip: Grip::default(),
         search: false,
-        eager: None,
         short: false,
         closer: None,
         look: None,
-        caret_license: None,
     };
     let (jtx, jrx) = channel();
     let (otx, orx) = channel::<Outcome>();
@@ -176,6 +177,7 @@ fn m1_live_acceptance() {
             foreground: mac_input::real_foreground(),
             marks: ink.watch.rev(),
             insist: false,
+            under: 0,
         };
         let id = *step;
         *step += 1;
@@ -235,7 +237,7 @@ fn m1_live_acceptance() {
         gen_: gen_pre_takeover,
         step: step_id,
         action: Action::Pause { ms: 3000 },
-        basis: Basis { frame: pause_frame, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
+        basis: Basis { frame: pause_frame, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false, under: 0 },
         follows: false,
         look: None,
     })
@@ -274,7 +276,7 @@ fn m1_live_acceptance() {
         gen_: gen_pre_stop,
         step: step_id,
         action: Action::Pause { ms: 3000 },
-        basis: Basis { frame: pause_frame2, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false },
+        basis: Basis { frame: pause_frame2, foreground: mac_input::real_foreground(), marks: ink.watch.rev(), insist: false, under: 0 },
         follows: false,
         look: None,
     })
@@ -321,6 +323,7 @@ fn m1_live_acceptance() {
     println!("[M1] ALL LIVE ACCEPTANCE CHECKS PASSED");
 }
 
+#[cfg(any())] // v0.4.0 dropped live_rtc/webrtc
 #[test]
 #[ignore = "real-machine M2 acceptance: cpal mic, opus/webrtc Live, F8/Right-Option CGEventTap, and full voice-to-M1 closed loop"]
 fn m2_live_voice_acceptance() {
@@ -568,7 +571,6 @@ fn m2_live_voice_acceptance() {
         cfg.provider.model = "m2-mock".into();
         cfg.provider.live = String::new();
         cfg.model.session = false;
-        cfg.model.quick = false;
         cfg.hotkeys.talk = "right_option".into();
         cfg.log.dir = tmp_dir.join("logs").to_string_lossy().into_owned();
         cfg.screen.first_change_ms = 250;
@@ -615,15 +617,16 @@ fn m2_live_voice_acceptance() {
             drifted: false,
             notes: Default::default(),
             letter: 0,
+            elsewhere: Box::new(|| false),
+            half: false,
+            behind: 0,
             next: next.clone(),
             follows: false,
             grip: Grip::default(),
             search: false,
-            eager: None,
             short: false,
             closer: None,
             look: None,
-            caret_license: None,
         };
         let (jtx, jrx) = channel();
         let htx = tx.clone();
@@ -658,6 +661,8 @@ fn m2_live_voice_acceptance() {
             english: false,
             short_wait: false,
             wipe_step: false,
+            lines: false,
+            words: false,
         };
         let vision = Arc::new(Vision {
             http: crate::vision::client().expect("http client"),
@@ -945,13 +950,15 @@ fn m4_live_accounts_acceptance() {
                 screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
                 memory: false, records: false, english: false, short_wait: false, wipe_step: false,
+                lines: false, words: false,
             },
             line: None,
         };
         let ds_ledger = Ledger::open(&tmp_dir.join("ds-costs.jsonl"), Budget::default(), Price::default()).unwrap();
         let hold = ds_ledger.hold(&cfg.provider.model, "", 0).unwrap();
         let mut ds_ok = false;
-        vision.ask(Ask::quick("M4 DeepSeek test".into(), (false, false)), hold, |_, ev| {
+        let ds_frame = Arc::new(crate::frame::Frame::new(1, 1, vec![0; 4]));
+        vision.ask(Ask::about(ds_frame, (1, 1), "M4 DeepSeek test".into()), hold, |_, ev| {
             if matches!(ev, ModelEv::End { .. }) {
                 ds_ok = true;
             }

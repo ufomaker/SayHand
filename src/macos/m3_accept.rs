@@ -6,7 +6,7 @@
 use crate::annotate::{Draw, Painter, Rgb};
 use crate::annotate_window::Canvas;
 use crate::app::App;
-use crate::ball::{Ball, Engine, Wish};
+use crate::ball::{Ball, Engine, Slot, Wish};
 use crate::displays::View;
 use crate::frame::{Frame, FrameStore};
 use crate::macos::{bridge, keys as mac_keys, permissions, ui_bridge};
@@ -76,14 +76,14 @@ pub fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let buttons = StopButton::default();
     let (wtx, wrx) = channel::<Wish>();
-    let ball = Ball::start(buttons.clone(), move |w| {
+    let ball = Ball::start(buttons.clone(), Slot::Middle, move |w| {
         let _ = wtx.send(w);
     })?;
     let app = App::new_for_test(
         tmp_dir.clone(),
         rt.handle().clone(),
         buttons.clone(),
-        Ball::start(StopButton::default(), |_| ())?,
+        Ball::start(StopButton::default(), Slot::Middle, |_| ())?,
     );
 
     // ---- Check 1: Menu bar NSStatusItem + Ball + StopButton below menu bar ----

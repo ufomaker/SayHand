@@ -1,10 +1,10 @@
 //! What DeepSeek gets to see. Its servers make every picture smaller until it fits in, so a bigger one shows no more: to show small things
 //! clearly, a part of the screen has to be sent as a picture of its own. Where to press is always said in pixels of the whole screen.
-use crate::frame::{Frame, FrameStore, encode, resized};
-use crate::replay;
+use crate::action::{Fields, placed_on_parts};
+use crate::frame::{Frame, encode};
 use crate::wire::GRID;
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use serde_json::{Value, json};
 
 /// From the calculator in DeepSeek's documentation (docs "Token Usage"): a picture is laid out in cells of 42x42 pixels and is made
 /// smaller until `rows * (columns + 1) + 2` is at most 1024. Sides that are no multiple of 14 are stretched to one.
@@ -20,10 +20,8 @@ const LEAST: (f64, f64) = (240.0, 180.0);
 /// so many times larger. Tried on 36 targets: larger still, or less of the screen, did not hit more often.
 const NEAR: (f64, f64) = (480.0, 270.0);
 const NEARER: f64 = 2.0;
-/// So much of the screen is on both halves, so that nothing in the middle is cut in two.
-const OVERLAP: f64 = 0.06;
-/// The halves have to show things so much larger than the whole picture does, or they are not worth sending.
-const WORTH: f64 = 1.25;
+/// That is how large the picture of it is, unless the screen is scaled to more than 200 %.
+pub const CLOSE: (u32, u32) = ((NEAR.0 * NEARER) as u32, (NEAR.1 * NEARER) as u32);
 
 /// The largest size in which a picture of this shape arrives as it was sent, at most `zoom` times as large as it is.
 pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {
@@ -88,26 +86,12 @@ pub struct View {
     /// Where to draw the ring, in pixels of the screen.
     pub ring: Option<(i32, i32)>,
     pub text: String,
+    /// The model names it by this number. 0: it has none, and stands for the whole screen.
+    pub number: i64,
+    /// What the model counts in on it.
+    pub counts: (u32, u32),
     /// Nobody asked for it: it goes along with this question only, and is left out when the conversation is told again.
     pub once: bool,
-}
-
-/// Several looks of one place in one picture, for this one question.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Strip {
-    /// Empty: there are only words.
-    pub px: Vec<u8>,
-    pub from: (u32, u32),
-    /// The size it is sent in.
-    pub size: (u32, u32),
-    pub text: String,
-    pub looks: usize,
-}
-
-impl Strip {
-    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>> {
-        encode(&resized(&self.px, self.from, self.size)?, self.size, quality)
-    }
 }
 
 /// The screen and the picture that shows all of it.
@@ -130,16 +114,11 @@ impl Whole {
         let (w, h) = (area[2] - area[0], area[3] - area[1]);
         let (size, k) = (self.limit.size(w, h, ZOOM), self.k());
         let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
-        let (x, y) = (on(area[0], k.0), on(area[1], k.1));
         // whoever counts in thousandths does so on every picture
-        let sides = if self.sent == GRID { GRID } else { size };
-        // for one pixel of this picture, so many of the whole one
-        let (a, b) = (w as f64 * k.0 / sides.0 as f64, h as f64 * k.1 / sides.1 as f64);
-        let text = format!(
-            "{what} It shows ({x}, {y}) to ({}, {}) of the whole screen below: the point (u, v) on it is ({x} + {a:.3} u, {y} + {b:.3} v) there. x and y in your answer always count on the whole screen. {}x{} pixels:",
-            on(area[2], k.0), on(area[3], k.1), sides.0, sides.1
-        );
-        View { area, size, ring, text, once: true }
+        let counts = if self.sent == GRID { GRID } else { size };
+        // how to work out a place on the whole screen is not said: told so, the model did it, slowly, and was further off than without
+        let text = format!("{what} It shows ({}, {}) to ({}, {}) of the whole screen below.", on(area[0], k.0), on(area[1], k.1), on(area[2], k.0), on(area[3], k.1));
+        View { area, size, ring, text, number: 0, counts, once: true }
     }
 
     /// This much around a point, or as much as there is; at the edge it is moved so that it stays on the screen.
@@ -159,9 +138,18 @@ impl Whole {
         let on = |v: i32, k: f64, all: u32| (v as f64 / k).clamp(0.0, all as f64);
         let (x0, x1) = (on(c[0].min(c[2]), k.0, self.screen.0), on(c[0].max(c[2]), k.0, self.screen.0));
         let (y0, y1) = (on(c[1].min(c[3]), k.1, self.screen.1), on(c[1].max(c[3]), k.1, self.screen.1));
+        View { once: false, ..self.view(self.roomy([x0, y0, x1, y1]), None, "The part of the screen you wanted to see, enlarged.") }
+    }
+
+    /// This part of the screen, or more of what is around it if one could not tell what it is.
+    pub fn roomy(&self, [x0, y0, x1, y1]: [f64; 4]) -> [u32; 4] {
         let size = ((x1 - x0).max(LEAST.0 * self.scale), (y1 - y0).max(LEAST.1 * self.scale));
-        let view = self.view(self.around(((x0 + x1) / 2.0, (y0 + y1) / 2.0), size), None, "The part of the screen you wanted to see, enlarged.");
-        View { once: false, ..view }
+        self.around(((x0 + x1) / 2.0, (y0 + y1) / 2.0), size)
+    }
+
+    /// The size a picture of all of it is made in. Whoever counts in thousandths does not care how large it is.
+    pub fn encoded_in(&self) -> (u32, u32) {
+        if self.sent == GRID { kept(self.screen.0, self.screen.1, 1.0) } else { self.sent }
     }
 
     /// What is around a point of the whole picture, for a second look at it.
@@ -171,7 +159,20 @@ impl Whole {
         // far below what DeepSeek makes smaller, so it need not fit its cells
         let k = (NEARER / self.scale).max(1.0);
         let side = |i: usize| ((area[i + 2] - area[i]) as f64 * k).round() as u32;
-        View { area, size: (side(0), side(1)), ring: None, text: String::new(), once: true }
+        let size = (side(0), side(1));
+        View { area, size, ring: None, text: String::new(), number: 0, counts: size, once: true }
+    }
+
+    /// The middle of this pixel of the picture, in pixels of the screen.
+    pub fn on_screen(&self, at: (i32, i32)) -> (f64, f64) {
+        let k = self.k();
+        ((at.0 as f64 + 0.5) / k.0, (at.1 as f64 + 0.5) / k.1)
+    }
+
+    /// The pixel of the picture that shows this point of the screen.
+    pub fn on_picture(&self, at: (f64, f64)) -> (i32, i32) {
+        let k = self.k();
+        ((at.0 * k.0).floor() as i32, (at.1 * k.1).floor() as i32)
     }
 
     /// The point of the whole picture that a point on this part of it is.
@@ -181,69 +182,45 @@ impl Whole {
         (side(0, at.0, v.size.0, k.0), side(1, at.1, v.size.1, k.1))
     }
 
-    /// How a place has looked since then, in one picture that shows it as large as the screen does. Of a large part of the screen only that
-    /// place is shown where something came and went. `all`: the model does not know how it looked at the beginning. None: nobody films.
-    pub fn film(&self, store: &FrameStore, c: [i32; 4], since: Instant, all: bool) -> Option<Strip> {
-        let asked = self.closer(c).area;
-        let size = |a: [u32; 4]| ((a[2] - a[0]) as u64, (a[3] - a[1]) as u64);
-        let nothing = |since: Duration| Strip { px: vec![], from: (0, 0), size: (0, 0), text: format!("In the part you wanted to watch nothing came and went during the last {:.1} s; how it looks now is on the screenshot.", since.as_secs_f64()), looks: 1 };
-        let k = self.k();
-        let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
-        let place = |a: [u32; 4]| format!("({}, {}) to ({}, {})", on(a[0], k.0), on(a[1], k.1), on(a[2], k.0), on(a[3], k.1));
-        let mut others = String::new();
-        let area = if size(asked).0 * size(asked).1 * 6 > self.screen.0 as u64 * self.screen.1 as u64 {
-            let (found, since) = store.passing(asked, since, all)?;
-            let Some((&a, more)) = found.split_first() else { return Some(nothing(since.elapsed())) };
-            if !more.is_empty() {
-                others = format!(" Something came and went here too, not shown: {}.", more.iter().map(|a| place(*a)).collect::<Vec<_>>().join("; "));
-            }
-            let (w, h) = size(a);
-            self.around(((a[0] + a[2]) as f64 / 2.0, (a[1] + a[3]) as f64 / 2.0), ((w as f64).max(LEAST.0 * self.scale), (h as f64).max(LEAST.1 * self.scale)))
-        } else {
-            asked
+    /// Places the model has written on one of these enlarged parts, as places on the whole picture. One that is on no such part, or beside
+    /// it, is taken away: nobody can know where it is meant to be. `complete`: nothing more is to come of this call.
+    pub fn read(&self, views: &[View], name: &str, f: &mut Fields, complete: bool) {
+        if views.is_empty() && f.closed.get("on").is_none() || !placed_on_parts(name) {
+            return;
+        }
+        let number = f.closed.get("on").and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        // whoever leaves it out means the whole screen, but it may still be on its way
+        if number == Some(0) || number.is_none() && complete {
+            return;
+        }
+        let view = views.iter().find(|v| number == Some(v.number));
+        let place = |x: f64, y: f64| {
+            let v = view.filter(|v| (0.0..=v.counts.0 as f64).contains(&x) && (0.0..=v.counts.1 as f64).contains(&y))?;
+            Some(self.on_whole(v, (x * v.size.0 as f64 / v.counts.0 as f64, y * v.size.1 as f64 / v.counts.1 as f64)))
         };
-        let looks = store.looks(|_| area, since)?;
-        if let [one] = &looks[..] {
-            return Some(nothing(one.seen[0].0));
+        for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+            let (Some(a), Some(b)) = (f.closed.get(x).and_then(Value::as_f64), f.closed.get(y).and_then(Value::as_f64)) else {
+                // one of them alone cannot be worked out
+                f.closed.remove(x);
+                f.closed.remove(y);
+                continue;
+            };
+            match place(a, b) {
+                Some(at) => {
+                    f.closed.insert(x.into(), at.0.into());
+                    f.closed.insert(y.into(), at.1.into());
+                }
+                None => {
+                    f.closed.remove(x);
+                    f.closed.remove(y);
+                }
+            }
         }
-        let (w, h) = (area[2] - area[0], area[3] - area[1]);
-        let (px, (tw, th), size, across) = replay::strip(&looks, (w, h), |w, h| kept(w, h, 1.0));
-        let (n, place) = (looks.len(), place(area));
-        let text = format!("{}, {place}: the {n} looks it has had, {}: {}.{others} Only to look at; x and y always count on the whole screen:",
-            if area == asked { "The place you wanted to watch" } else { "Where something came and went in the part you wanted to watch" },
-            if across { "from left to right" } else { "from top to bottom" }, replay::times(&looks));
-        Some(Strip { px, from: (tw, th), size, text, looks: n })
-    }
-
-    /// Automatic keyframe strip anchored to local acoustic voice onset.
-    /// Returns `None` on static screens (zero extra frames / zero token overhead).
-    pub fn onset_film(&self, store: &FrameStore, onset: Instant) -> Option<Strip> {
-        let since = onset.checked_sub(Duration::from_millis(1200)).unwrap_or(onset);
-        let full = [0, 0, self.screen.0, self.screen.1];
-        let (found, _) = store.passing(full, since, true)?;
-        let &a = found.first()?;
-        let (w, h) = ((a[2] - a[0]) as f64, (a[3] - a[1]) as f64);
-        let area = self.around(
-            ((a[0] + a[2]) as f64 / 2.0, (a[1] + a[3]) as f64 / 2.0),
-            (w.max(LEAST.0 * self.scale), h.max(LEAST.1 * self.scale)),
-        );
-        let looks = store.looks_around_onset(|_| area, onset)?;
-        if looks.len() <= 1 {
-            return None;
+        if let Some(Value::Array(all)) = f.closed.get_mut("points").or(f.open.as_mut().filter(|o| o.0 == "points").map(|o| &mut o.1)) {
+            for p in all {
+                *p = p.get(0).and_then(Value::as_f64).zip(p.get(1).and_then(Value::as_f64)).and_then(|(x, y)| place(x, y)).map_or(Value::Null, |(x, y)| json!([x, y]));
+            }
         }
-        let now = Instant::now();
-        let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
-        let (px, (tw, th), size, across) = replay::strip(&looks, (aw, ah), |w, h| kept(w, h, 1.0));
-        let k = self.k();
-        let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
-        let place = format!("({}, {}) to ({}, {})", on(area[0], k.0), on(area[1], k.1), on(area[2], k.0), on(area[3], k.1));
-        let text = format!(
-            "Dynamic change around voice onset, {place}: {} deduplicated keyframes, {}: {}. Only for temporal context; x and y always count on the whole screen:",
-            looks.len(),
-            if across { "from left to right" } else { "from top to bottom" },
-            replay::onset_times(&looks, onset, now)
-        );
-        Some(Strip { px, from: (tw, th), size, text, looks: looks.len() })
     }
 
     /// Where the last press was. Whether it did anything is not for us to say.
@@ -253,26 +230,15 @@ impl Whole {
         let what = format!("The place of your last press, enlarged, as it looks now. The middle of the red ring is the very point you pressed, ({}, {}). Whether it did what you wanted is for you to see.", there.0, there.1);
         self.view(self.around((at.0 as f64, at.1 as f64), size), Some(at), &what)
     }
-
-    /// The screen in two halves that overlap: side by side, or one above the other if it stands upright. None if they would show hardly
-    /// more, as on a small screen, which arrives with all its pixels anyway.
-    pub fn halves(&self) -> Vec<View> {
-        let (w, h) = self.screen;
-        let cut = |n: u32| ((n as f64 * (0.5 - OVERLAP / 2.0)) as u32, (n as f64 * (0.5 + OVERLAP / 2.0)).ceil() as u32);
-        let parts = if w >= h {
-            let (a, b) = cut(w);
-            [([0, 0, b, h], "left"), ([a, 0, w, h], "right")]
-        } else {
-            let (a, b) = cut(h);
-            [([0, 0, w, b], "upper"), ([0, a, w, h], "lower")]
-        };
-        let views = parts.map(|(area, name)| self.view(area, None, &format!("The {name} part of the same screen, larger, for reading.")));
-        let gain = (views[0].size.0 as f64 / (views[0].area[2] - views[0].area[0]) as f64).min(1.0) / self.k().0;
-        if gain < WORTH { vec![] } else { views.into() }
-    }
 }
 
 impl View {
+    /// From now on the model can say that a place is on this one.
+    pub fn numbered(&mut self, number: i64) {
+        self.number = number;
+        self.text = format!("Enlarged picture {number}. {} To point at something you see on it, write \"on\":{number} and count x and y on this picture, {}x{} pixels:", self.text, self.counts.0, self.counts.1);
+    }
+
     pub fn jpeg(&self, f: &Frame, quality: u8) -> Result<Vec<u8>> {
         let mut px = f.part(self.area, self.size)?;
         if let Some(at) = self.ring {
@@ -389,12 +355,14 @@ mod tests {
     /// Whoever says in thousandths where something is does so on a part of the screen as well.
     #[test]
     fn thousandths_on_a_part_of_the_screen() {
-        let v = Whole { sent: GRID, ..DESK }.closer([500, 500, 700, 700]);
+        let mut v = Whole { sent: GRID, ..DESK }.closer([500, 500, 700, 700]);
+        v.numbered(1);
         let on = |at: u32, all: u32| (at as f64 * 1000.0 / all as f64).round();
         assert!(v.text.contains(&format!("It shows ({}, {}) to ({}, {})", on(v.area[0], 2560), on(v.area[1], 1440), on(v.area[2], 2560), on(v.area[3], 1440))), "{}", v.text);
         assert!(v.text.ends_with("1000x1000 pixels:") && v.size != GRID, "{}", v.text);
         // its far corner is the far corner of the part
-        assert!(v.text.contains(&format!("+ {:.3} u", (v.area[2] - v.area[0]) as f64 / 2560.0)), "{}", v.text);
+        let there = placed(Whole { sent: GRID, ..DESK }, &v, (1000.0, 1000.0));
+        assert_eq!((there.0 as f64, there.1 as f64), (on(v.area[2], 2560), on(v.area[3], 1440)));
     }
 
     #[test]
@@ -418,30 +386,25 @@ mod tests {
 
     const DESK: Whole = Whole { screen: (2560, 1440), sent: (1722, 966), scale: 1.0, limit: Limit::Known };
 
-    /// Work out the point on the whole picture the way the text tells the model to.
-    fn told(v: &View, (u, n): (f64, f64)) -> (f64, f64) {
-        let sum = v.text.split(" on it is (").nth(1).unwrap().split(") there").next().unwrap();
-        let axis = |s: &str| {
-            let (from, k) = s.split_once(" + ").unwrap();
-            (from.parse::<f64>().unwrap(), k.split(' ').next().unwrap().parse::<f64>().unwrap())
-        };
-        let (x, y) = sum.split_once(", ").unwrap();
-        (axis(x).0 + axis(x).1 * u, axis(y).0 + axis(y).1 * n)
+    /// A press the model has placed on this part, as a place on the whole picture.
+    fn placed(whole: Whole, v: &View, (x, y): (f64, f64)) -> (i64, i64) {
+        let mut f = crate::action::fields(&json!({"on": v.number, "x": x, "y": y}).to_string());
+        whole.read(std::slice::from_ref(v), "click", &mut f, true);
+        (f.closed["x"].as_i64().unwrap(), f.closed["y"].as_i64().unwrap())
     }
 
     #[test]
     fn a_point_on_a_part_is_found_on_the_whole_screen() {
-        let mut views = DESK.halves();
-        assert_eq!(views.len(), 2);
-        views.extend([DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))]);
-        for v in &views {
+        let mut views = [DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))];
+        for (n, v) in (1..).zip(&mut views) {
+            v.numbered(n);
             let [x0, y0, x1, y1] = v.area;
             assert!(x0 < x1 && y0 < y1 && x1 <= 2560 && y1 <= 1440, "{v:?}");
-            // corners and middle: from the part by the words of the text to the whole picture, and from there to the screen as a click goes
+            // corners and middle: from the part to the whole picture, and from there to the screen as a click goes
             for (a, b) in [(0.02, 0.02), (0.5, 0.5), (0.98, 0.97)] {
                 let real = (x0 as f64 + (x1 - x0) as f64 * a, y0 as f64 + (y1 - y0) as f64 * b);
-                let on = told(v, (v.size.0 as f64 * a, v.size.1 as f64 * b));
-                let click = crate::frame::to_native(on.0.round() as i32, on.1.round() as i32, DESK.sent, DESK.screen);
+                let on = placed(DESK, v, (v.size.0 as f64 * a, v.size.1 as f64 * b));
+                let click = crate::frame::to_native(on.0 as i32, on.1 as i32, DESK.sent, DESK.screen);
                 assert!((click.0 as f64 - real.0).abs() <= 2.5 && (click.1 as f64 - real.1).abs() <= 2.5, "{real:?} became {click:?}: {}", v.text);
             }
         }
@@ -462,20 +425,6 @@ mod tests {
                 assert_eq!(w.on_whole(&v, there), at);
             }
         }
-    }
-
-    #[test]
-    fn nothing_in_the_middle_is_cut_in_two() {
-        let v = DESK.halves();
-        assert!(v[0].area[2] - v[1].area[0] >= 150, "{:?} {:?}", v[0].area, v[1].area);
-        assert_eq!((v[0].area[0], v[1].area[2], v[0].area[1], v[1].area[3]), (0, 2560, 0, 1440));
-        assert!(v[0].text.contains("left part") && v[1].text.contains("right part") && v[0].text.contains("(0, 0) to"), "{}", v[0].text);
-        // they show things much larger than the whole picture does, or they are not sent
-        assert!(v[0].size.0 as f64 / v[0].area[2] as f64 > 0.9);
-        let small = Whole { screen: (1366, 768), sent: kept(1366, 768, 1.0), scale: 1.0, limit: Limit::Known };
-        assert!(small.halves().is_empty());
-        let upright = Whole { screen: (1440, 2560), sent: kept(1440, 2560, 1.0), scale: 1.0, limit: Limit::Known };
-        assert!(upright.halves()[0].text.contains("upper part"));
     }
 
     #[test]

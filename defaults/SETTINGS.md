@@ -14,36 +14,33 @@ After a mistake SayHand stops, and the top of the screen says "Couldn’t start"
 
 What not to do:
 
-- Never write an API key into `settings.toml`, and do not ask the user to send you one. They enter it themselves in the settings window under Account.
+- Never write an API key into `settings.toml`, and do not ask the user to send you one. They enter it themselves in the settings window under Action model and Speech model.
 - Do not edit the files in `defaults\`. They only serve to compare with what the user has changed.
 - `ask_first` and `[budget]` are about safety and cost. Change them only when the user clearly asks for it.
 
-If something is broken: "Restore defaults" in the settings window. The files as they were go to `backup-<time>\`; the connected accounts and the chosen model stay.
+If something is broken: "Reset" in the settings window. The files as they were go to `backup-<time>\`; the connected accounts and the chosen model stay.
 
 ## What to change for what
 
 | Wanted | Change |
 |---|---|
-| Start earlier | lower `[live] act_gate` and `ask_every_ms` |
-| Wait until I have finished | `act_gate` up to 0.8, `ask_every_ms = 0`, `pause_ms = 1200` |
+| Start earlier | lower `[live] respond_ms` and `ask_every_ms` |
+| Wait until I have finished | `[live] ask_every_ms = 0`, `respond_ms = 1200` |
 | Cheaper (GPT) | `[provider.openai] tier = "default"`, which is "Normal" in the settings window: half the price per token, may be slower |
-| Cheaper (DeepSeek) | `[provider.deepseek] speed = "normal"`: one request at a time, about half the cost, each step a little slower |
-| More careful, even if slower | `effort` of the model in use to `low` or higher |
+| More careful, even if slower | `effort` of the model in use to `low` or higher, which is "Reasoning" under Advanced |
 | A limit per day | `[budget] daily_usd` |
-| Ignore what others say | raise `[live] gate` (just talk, GPT) or `deepseek_gate` (just talk, DeepSeek) |
-| It does not react to me | lower the same one |
 | Certain names are misheard | put them into `[transcribe.openai] keywords` |
 | Do not go on by itself after I touched the mouse | `[session] go_on_s = 0` |
 | Do not record what I did with it | `[memory] keep_days = 0` |
 | Lines are broken when it draws | raise `[mouse] stroke_ms` |
 | The pointer should move a little faster or slower | `[mouse] fast_ms` or `slow_ms` |
 | Letters are lost or mixed up when it types | raise `[keyboard] letter_ms` |
-| It often clicks beside things | Turn on "Precise clicking" in the settings window; each click takes about 1 s longer |
+| It often clicks beside things | Turn on "Precise clicking" under Advanced; each click takes about 1 s longer |
 | It only misses small icons | `[provider.deepseek] second_look_times = 3`, which costs a little more |
 | Stay ready longer after a task with "Just talk" on | raise `[session] stand_by_s` |
 | It cannot connect without a proxy | `[app] proxy` |
 
-Wishes such as "talk less", "ask me more often" or which browser to use do not belong here. They go under Custom instructions in the settings window, or the user simply tells SayHand.
+What is changed most often is also under Advanced, at the bottom of the settings window; it is the same file. Wishes such as "talk less", "ask me more often" or which browser to use do not belong here. They go under Custom instructions in the settings window, or the user simply tells SayHand.
 
 ## All settings
 
@@ -52,7 +49,8 @@ Defaults are in brackets.
 ### [app]
 
 - `language` (`"auto"`): the language of the interface and of what it writes to the user. `auto` follows Windows, `zh`, `en`.
-- `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Loopback, the external browser and WebRTC media are excluded.
+- `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Addresses on this PC and the external browser do not use it.
+- `check_updates` (`true`): after the start and then once a day, ask GitHub for the number of the newest version. Nothing about the user is sent and the new version is not downloaded. `false` turns it off.
 
 ### [memory]
 
@@ -66,46 +64,42 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
-- `quick` (GPT and "normal" false, "fast" true): open apps with a separate request without a screenshot, about 0.5 s faster.
-- `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
-- `max_parallel` (GPT and "normal" 1, "fast" 3): how many requests may run at once while the user is speaking.
-- `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. If that one stays silent as well, the next ones come later and later, until you say something new. With `speed = "normal"` it waits three times as long, and gives the old one up first.
+- `look_back_s` (0): how many seconds back the model can see what was on the screen, 10 to 60. Kept in memory only. 0 keeps nothing, and the model does not know of it. Also under "Advanced" in the settings window.
+- `look_back_per_s` (10): how many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.8 MB at 2560x1440, all of them never more than 512 MB.
+- `look_back_screens` (8): what changed in one place is shown on one sheet. If things have changed in many places, the model gets whole screens instead, this many at most. More show more and cost more.
+- `stay_large` (2): once the model has asked for a screenshot in full size, this many of the next ones are sent in full size as well. 0: only the one.
+- `max_parallel` (1): how many requests may run at once while the user is speaking.
+- `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. If that one stays silent as well, the next ones come later and later, until you say something new.
 
 ### [provider.openai] and [provider.deepseek]
 
 - `auth` (`"api_key"`): GPT only. `chatgpt` uses a ChatGPT plan; the user signs in in the settings window first.
 - `model` (`"gpt-6.1-terra"`, `"deepseek-flash"`): the model. It must be able to see images.
 - `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Higher is slower.
-- `think` (`"medium"`, `"high"` for DeepSeek): how long it thinks before the first step when that needs a plan. `none` turns it off.
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode. If OpenAI refuses it for this account or project, the work goes on without it.
 - `small_height` (600, 0 for DeepSeek and your own API): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes; otherwise 300 to 1080. Smaller is cheaper, and small print is misread more often.
-- `keep_tokens` (32000 for GPT, 48000 for DeepSeek, 24000 for your own API): drop old screenshots when the conversation gets longer than this. DeepSeek and your own API are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
+- `keep_tokens` (20000 for GPT, 48000 for DeepSeek, 24000 for your own API): drop old screenshots when the conversation gets longer than this. DeepSeek and your own API are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
 
 DeepSeek and your own services:
 
-- `speed` (`"fast"` for DeepSeek, `"normal"` for your own services): how it works. `fast`: every question about the screen goes out twice and the quicker answer counts, and when the screen has changed it asks again without waiting for the old answer. `normal`: one question at a time, about half the cost, each step a little slower, and much slower when the service has trouble. The values given for "fast" and "normal" here and under `[model]` and `[live]` follow it; what you write down yourself wins.
-- `twice` (fast true, normal false): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
+- `speed` (`"fast"` for DeepSeek, `"normal"` for your own services): "Response speed" in the settings window. `fast`: when a new picture comes up while the model is still thinking, it is asked about as well, the older question stays, and whichever acts first counts. `normal`: one question for every step, and a reply that is only words is not checked with another screenshot. It costs less, and some steps are a little slower. If `[model] afresh` is written down, that counts.
+- `by_words` (true): when it clicks something that has words on it, the model also writes these words down, the program looks for them near the place it named, and the click goes to the middle of them. Only the screenshot is read, on this PC, with the text reader that is part of Windows: no request, about 10 ms, and nothing is asked of windows or controls. If the words are not found, if they stand there several times, or if a digit or a Latin letter differs, the click goes where the model said. Icons without words are not affected. Without effect if Windows has no text reader for Chinese or your language.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
 - `second_look_times` (1): ask that question so many times at once, 1 to 5. With more than one, the first answer counts that agrees with the first look or with another one, so one that is off does no harm; this look costs that many times as much. Without effect if `second_look = false`.
-- `precise` (false): "Precise clicking" in the settings window. With true, the spot is checked on an enlarged picture of the screen as it is at that moment, before every press of a mouse button: click, double click, right click and the start of a drag. If it is a little off, the pointer moves there first; if the thing is not there, nothing is pressed and the model looks again. Each press usually takes about 1 s longer and costs a little more. If the request fails, gives no clear answer or takes longer than 3.5 s, the original spot is pressed. While it is on, `second_look` has no effect; `second_look_times` still counts. Turn it on if clicks often miss.
+- `precise` (false): "Precise clicking" under Advanced. With true, the spot is checked on an enlarged picture of the screen as it is at that moment, before every press of a mouse button: click, double click, right click and the start of a drag. If it is a little off, the pointer moves there first; if the thing is not there, nothing is pressed and the model looks again. Each press usually takes about 1 s longer and costs a little more. If the request fails, gives no clear answer or takes longer than 3.5 s, the original spot is pressed. While it is on, `second_look` has no effect; `second_look_times` still counts. Turn it on if clicks often miss.
 - `red_cross` (true): when a click changed nothing, or aimed at something small, the next screenshot for the model has a small red cross where the click went, so that it can correct itself. Only that picture has it; nothing is drawn on the screen, and it costs nothing. false: no cross, and it is harder for the model to know how far off it was.
 
 DeepSeek only:
 
 - `show_press` (true): after a click that changed nothing, attach an enlarged picture of that spot.
-- `ahead` (fast true, normal false): think about the first step while it is still being decided whether the user has said enough.
-- `plain_after_ms` (fast 4000, normal 0): if nothing has happened after so long, ask again without thinking. 0 turns it off.
-- `halves` (false): attach enlarged left and right halves of the screen every time.
-
-`preset` from earlier versions means nothing any more and can be deleted.
 
 ### [hear]
 
 Who writes down what the user says. It has nothing to do with who does the work: a ChatGPT plan can work while DeepSeek listens.
 
 - `by`: `"openai"`, `"deepseek"`, `"custom"`, or `"none"` for typing only. Each needs a key; a ChatGPT plan does not include speech. Without this line it is the maker of the model, or whoever there is a key for.
-- `always` (false): false: the microphone is open only while a key is held. true: just talk. With `openai` a speech model listens all the time, USD 0.05 per minute; with the others nothing is sent while nobody speaks.
+- `always` (false): false: the microphone is open only while a key is held. true: just talk.
 
 ### Your own services
 
@@ -126,17 +120,12 @@ Choose any name and write `[provider.<name>]` with `api = "openai"` or `"deepsee
 
 When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
-- `model` (`"gpt-live-1.2"`): the speech model that listens all the time with GPT.
-- `watch` (false): just talk, GPT: stream the screen to the speech model as well, USD 0.02 per minute more.
-- `decide` (`"gpt-6-luna"`): only used with `watch = true`, the model that decides whether to plan before the first step. Otherwise gpt-6-luna is asked with an API key of OpenAI, and the model at work in every other case.
-- `gate` (0.6): just talk, GPT: how sure it has to be that the user means it, 0 to 1.
-- `deepseek_gate` (0.5): the same when somebody else than GPT listens.
-- `act_gate` (GPT and "normal" 0.6, "fast" 0.3): just talk, GPT: how sure it has to be that something can be done now, 0 to 1.
-- `ask_every_ms` (GPT and "normal" 2000, "fast" 1000): while the user is speaking, check at least this often whether something can be done. 0: not by the clock; otherwise 500 to 60000.
-- `pause_ms` (700): check after a pause of this length, 200 to 10000.
-- `open_apps` (false), `open_gate` (0.8): let the speech model say which app to open, and how sure it has to be, 0 to 1. This sends the names of the apps in the start menu to OpenAI.
-- `open_task` (true): while a task is going on, everything that is said goes to the model. false: `gate` always decides.
-- `task_talk_s` (120): after so many seconds of talk that has nothing to do with the task, `gate` decides again. 0: never.
+- `model` (`"gpt-live-1.2"`): what writes down your words with "Just talk" and GPT, the choice between GPT-Live and Transcribe on the speech model page of the settings window. Both only write down what they hear; everything after that is the same. GPT-Live gets all of the sound, also while nobody speaks, and is charged by the time it is connected, USD 0.05 per minute. `""` is Transcribe, see `[transcribe.openai]`: sound is sent and charged only while somebody speaks, and the words are there sooner.
+- `respond_ms` (300): so long after the user has stopped speaking, it asks the model what to do, 200 to 10000. The words have to be there by then: that takes about 0.3 s with Transcribe, 1 s with GPT-Live, and 1 s with services that only write at the pauses.
+- `ask_every_ms` (2000): while the user is speaking, check at least this often whether something can be done. 0: not by the clock; otherwise 500 to 60000.
+- `pause_ms` (700): check once more after so long without a new word, 200 to 10000. While a key is held and OpenAI writes down the words, this is the first check.
+- `open_task` (true): while a task is going on, whatever is said counts as part of it. false: every sentence counts by itself.
+- `task_talk_s` (120): that ends after so many seconds of talk that has nothing to do with the task. 0: never.
 - `task_quiet_s` (600): after so many seconds of silence a task with a name is over. 0: never.
 
 ### [transcribe.openai], [transcribe.deepseek] and [transcribe.custom]
@@ -151,11 +140,11 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 ### [mouse]
 
 - `speed` (`"fast"`): how fast the pointer moves, `fast` or `slow`.
-- `fast_ms` (`[180, 260, 520]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
-- `in_a_row_ms` (`[110, 170, 320]`): the same, from the second step of an answer on.
+- `fast_ms` (`[55, 75, 140]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
+- `in_a_row_ms` (`[40, 60, 110]`): the same, from the second step of an answer on.
 - `slow_ms` (`[380, 800, 1300]`): the same with `slow`.
-- `size` (20): size of the pointer, 12 to 64.
-- `rest_s` (4.0): the pointer stays where it is during a task. It returns to the ball this many seconds after the task ends, 0 to 3600. With "Just talk" on, it uses `[session] stand_by_s` instead.
+- `size` (18): height of the pointer in pixels at 100% display scaling, 12 to 64.
+- `rest_s` (0.5): the pointer stays where it is during a task. It returns to the ball this many seconds after the task ends, 0 to 3600.
 - `still_ms` (50): the user's mouse has to be still for so long before it is borrowed.
 - `patience_ms` (2000): give up on a click if the mouse is not free for so long.
 - `stroke_ms` (60): the least time for each short piece of a line when it draws, 20 to 120.
@@ -169,13 +158,13 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 - `stop_button` (true): show the task and a stop button at the top of the screen. SayHand always shows them when it was opened with a double-click.
 - `jpeg_quality` (85): quality of the screenshots, 1 to 100.
 - `fps` (30): how often the screen is captured on this PC, 1 to 60 times a second.
-- `quiet_ms` (150), `first_change_ms` (350), `max_settle_ms` (1500): waiting for the screen after a step: how long it has to be still, how long to wait for the first change, and at most, all in ms. Too low: it looks before anything is there. Too high: every step is slow. With DeepSeek and your own API and `speed = "normal"` it waits at least 800 for the first change.
+- `quiet_ms` (100), `first_change_ms` (350), `max_settle_ms` (1500): waiting for the screen after a step: how long it has to be still, how long to wait for the first change, and at most, all in ms. Too low: it looks before anything is there. Too high: every step is slow. With DeepSeek and your own API and `speed = "normal"` it waits at least 800 for the first change.
 
 ### [session]
 
 - `ask_first` (true): ask the user before sending, deleting or paying.
-- `go_on_s` (0.8): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
-- `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then goes to the model at once, without judging first whether it was meant for it, and the pointer stays where it is. If it is long, talk that was not meant for it is taken for a request more easily. 0: over at once.
+- `go_on_s` (2): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
+- `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then is taken as going on with that task. If it is long, talk that was not meant for it is taken for that more easily. 0: over at once.
 - `task_clear_s` (45): a task without a name is over after so many idle seconds.
 - `wait_screen_s` (600): while waiting for the screen to change, look again after so many seconds at the latest.
 - `away_s` (1800): disconnect after so many seconds without speech or input. 0: never.
@@ -210,4 +199,4 @@ These go by the estimated cost, not by the bill.
 
 ## Prompts
 
-`prompts\openai\`, `prompts\deepseek\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the custom instructions are enough, so there is rarely a reason to edit the prompts.
+`prompts\openai\` and `prompts\deepseek\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the custom instructions are enough, so there is rarely a reason to edit the prompts.

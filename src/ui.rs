@@ -51,6 +51,16 @@ pub fn live(s: String) {
     *live = s;
 }
 
+/// The user is asked for a yes for so long. Then it was none.
+pub const TO_CONFIRM: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What they are asked, and until when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub what: String,
+    pub until: std::time::Instant,
+}
+
 /// What there is to know about the work besides the bar. All of it is seen from the agent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Face {
@@ -69,11 +79,11 @@ pub struct Face {
     /// There is nobody who could write down what is said.
     pub typed_only: bool,
     /// What the user has to confirm.
-    pub question: Option<String>,
+    pub question: Option<Question>,
     /// The connection is gone, and it waits before it tries again.
     pub lost: bool,
-    /// The display in use: x, y, width, height; and its scaling.
-    pub place: Option<([i32; 4], f32)>,
+    /// What the user wanted is done or answered, and they are not busy with another program: it is their turn to say something.
+    pub yours: bool,
 }
 
 impl Face {

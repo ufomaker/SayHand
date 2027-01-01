@@ -267,12 +267,12 @@ impl Agent {
 
     /// The model has understood that the user has said something of that kind. What exactly is not taken from the model: it has the screen
     /// before it, and somebody else may have written there what the user is supposed to want.
-    pub(super) fn a_wish(&mut self) -> &'static str {
+    pub(super) fn a_wish(&mut self) -> (Came, &'static str) {
         if self.kept.memory.is_none() {
-            return "failed: nothing can be kept here";
+            return (Came::Not, "failed: nothing can be kept here");
         }
         self.kept.wish.set(Some(self.task.id));
-        "ok, the program keeps it in the user's words and shows it to them"
+        (Came::Done, "ok, the program keeps it in the user's words and shows it to them")
     }
 
     /// Hand it on, once the user has said all of it. When the task ends, that happens anyway.
@@ -336,9 +336,9 @@ impl Agent {
             let at = |i: Instant| Local::now() - TimeDelta::from_std(i.elapsed()).unwrap_or_default();
             let to: DateTime<Local> = at(t.finished.unwrap_or(t.touched));
             let from = t.begun.map_or(to, |b| at(b.0).min(to));
-            let done = steps.iter().filter(|s| !s.mark && s.result.starts_with(DONE));
+            let done = steps.iter().filter(|s| !s.mark && s.came == Came::Done);
             let acts = done.flat_map(|s| s.acts.iter().filter_map(|a| afterwards::step(a, s.what.as_deref()))).collect();
-            let texts = steps.iter().filter(|s| ["take_note(", "reply("].iter().any(|k| s.text.starts_with(k))).filter_map(|s| s.words.clone()).collect();
+            let texts = steps.iter().filter(|s| ["take_note", "reply"].contains(&s.name())).filter_map(|s| s.words.clone()).collect();
             self.put(m, Unwritten::Task(Over::new(from, to, t.called.as_deref(), said, acts, texts, ending)));
         }
         self.write_up();
@@ -349,16 +349,16 @@ impl Agent {
         self.counter += 1;
         let (id, today) = (self.counter as usize, Local::now().date_naive());
         let day = |s: &str| s.trim().parse::<NaiveDate>().ok();
-        let result = match (day(&from), day(&to), &self.kept.memory) {
-            (_, _, None) => "failed: nothing is recorded here".into(),
-            (Some(a), Some(b), Some(m)) => m.told(a, b, today),
-            _ => "failed: write the days like 2026-12-26".into(),
+        let (came, result) = match (day(&from), day(&to), &self.kept.memory) {
+            (_, _, None) => (Came::Not, "failed: nothing is recorded here".into()),
+            (Some(a), Some(b), Some(m)) => (Came::Done, m.told(a, b, today)),
+            _ => (Came::Not, "failed: write the days like 2026-12-26".into()),
         };
         self.log.ev("past_days", json!({"from": from, "to": to, "chars": result.chars().count()}));
         let a = Action::PastDays { from, to };
         say!("→ {}", a.label());
-        self.task.steps.push(Step { flight, call, private: true, mark: true, ..Step::plain(id, &a.describe(), &a.label(), &result) });
+        self.task.steps.push(Step { flight, call, private: true, mark: true, ..Step::plain(id, &a.describe(), &a.label(), came, &result) });
         (self.task.engaged, self.task.touched) = (true, Instant::now());
-        self.ask("looked back");
+        self.ask(Reason::LookedBack);
     }
 }

@@ -9,8 +9,10 @@ use std::time::Duration;
 pub const LENGTH: Duration = Duration::from_millis(1000 * CHUNK as u64 / RATE as u64);
 /// So long a quiet place may be the end already. What was said is worth writing down then; if it was not the end, little is lost.
 const TRY: usize = 4;
-/// From this length on it is a pause.
-const PAUSE: usize = 9;
+/// The same for whoever writes along: a fifth of a second. If it was no pause, what follows is only a sentence of its own.
+const TRY_ALONG: usize = 5;
+/// From this length on it is a pause to them. To the others it is as long as the user wants it to be.
+const PAUSE_ALONG: usize = 9;
 /// The same where it is not quiet, because keys are pressed or somebody breathes: only no voice is heard any more. An "s" is shorter.
 const TRY_NOISY: usize = 8;
 const PAUSE_NOISY: usize = 13;
@@ -18,7 +20,7 @@ const PAUSE_NOISY: usize = 13;
 pub const WORD: usize = 3;
 /// A word begins more softly than anything that is noticed, so this much from before goes along.
 const BEFORE: usize = 5;
-/// Whoever has not paused for so long is cut at the next short quiet place, and after `MOST` in any case.
+/// Whoever has not paused for so long is cut at a quiet place half as long as a pause, and after `MOST` in any case.
 const LONG: usize = 200;
 const MOST: usize = 500;
 /// The room is as loud as the quietest tenth of so many chunks; that is looked up every so many.
@@ -62,10 +64,13 @@ struct Talk {
     tried: bool,
 }
 
-#[derive(Default)]
 pub struct Gate {
+    /// So many quiet chunks are a pause.
+    pause: usize,
     /// The user holds a key, so all of it is for us: nothing is left out as noise.
     held: bool,
+    /// All of it is sent on while it is being said.
+    along: bool,
     recent: VecDeque<f32>,
     measured: usize,
     room: f32,
@@ -98,9 +103,33 @@ fn is_voice(chunk: &[i16]) -> bool {
 }
 
 impl Gate {
+    fn new(pause: usize) -> Self {
+        Self { pause, held: false, along: false, recent: VecDeque::new(), measured: 0, room: 0.0, sound: vec![], talk: None }
+    }
+
+    /// For a microphone that is always open. `pause`: so long it has to be quiet before what was said is passed on.
+    pub fn open(pause: Duration) -> Self {
+        Self::new(pause.as_millis().div_ceil(LENGTH.as_millis()) as usize)
+    }
+
     /// For what is said while a key is held.
-    pub fn held() -> Self {
-        Self { held: true, ..Self::default() }
+    pub fn held(pause: Duration) -> Self {
+        Self { held: true, ..Self::open(pause) }
+    }
+
+    /// For whoever writes down what is said while it is being said.
+    pub fn along() -> Self {
+        Self { along: true, ..Self::new(PAUSE_ALONG) }
+    }
+
+    /// What is being said, with a little from before.
+    pub fn sound(&self) -> &[i16] {
+        &self.sound
+    }
+
+    /// So many pieces ago it became quiet.
+    pub fn quiet(&self) -> usize {
+        self.talk.as_ref().map_or(0, |t| t.quiet)
     }
 
     /// The next 40 ms.
@@ -146,15 +175,18 @@ impl Gate {
         t.long += (t.voiced > 0) as usize;
         let (quiet, mute) = (t.quiet, t.mute);
         let spoken = t.voiced >= if self.held && mute < SHORT_HELD { WORDS_HELD } else { WORD };
-        let over = quiet >= if t.long > LONG { TRY } else { PAUSE } || t.voiced > 0 && mute >= PAUSE_NOISY || t.long >= MOST;
+        let pause = if t.long > LONG { TRY.max(self.pause / 2) } else { self.pause };
+        let over = quiet >= pause || t.voiced > 0 && mute >= PAUSE_NOISY.max(self.pause) || t.long >= MOST;
         // whispering has no voice in it, and is meant for us all the same
         if over && self.held && !spoken {
             t.long = 0;
         }
         let over = over && (spoken || !self.held);
-        if spoken && !t.tried && (quiet >= TRY || mute >= TRY_NOISY || over) {
+        // whoever writes along cannot take a try back, so where it is not quiet only a pause is one: a word would be cut in two, and its middle heard twice
+        let (first, noisy) = if self.along { (TRY_ALONG, PAUSE_NOISY) } else { (TRY, TRY_NOISY) };
+        if spoken && !t.tried && (quiet >= first || mute >= noisy || over) {
             t.tried = true;
-            out.push(Cut::Try(self.sound.clone(), if quiet >= TRY { quiet } else { mute }));
+            out.push(Cut::Try(self.sound.clone(), if quiet >= first { quiet } else { mute }));
         }
         if over {
             if spoken {
@@ -192,6 +224,8 @@ pub mod tests {
     use super::*;
     use crate::transcriber::tests::speech;
 
+    const USUAL: Duration = Duration::from_millis(300);
+
     /// Something that crackles, `loud` at its loudest.
     pub fn noise(seconds: f64, loud: i16) -> Vec<i16> {
         let mut n = 12345u32;
@@ -210,7 +244,7 @@ pub mod tests {
     fn pauses_are_cut_and_every_word_comes_once() {
         for room in [0, 60, 150] {
             let sound = [noise(2.0, room), speech(1.0), noise(0.24, room), speech(1.0), noise(0.8, room), speech(0.4), noise(1.0, room)].concat();
-            let all = cuts(&mut Gate::default(), &sound);
+            let all = cuts(&mut Gate::open(USUAL), &sound);
             // the short gap is tried and taken back, the long one stands, and a single short word is enough
             assert_eq!(names(&all), "btotsbts", "room {room}");
             let long: Vec<f64> = all.iter().filter_map(|c| if let Cut::Try(s, _) = c { Some(s.len() as f64 / RATE as f64) } else { None }).collect();
@@ -221,13 +255,30 @@ pub mod tests {
         }
     }
 
+    /// However long that is, it is counted from the last sound of the voice.
+    #[test]
+    fn a_pause_is_as_long_as_the_user_wants_it() {
+        for ms in [200, 300, 1000, 3000] {
+            for (room, least) in [(20, 0), (3000, PAUSE_NOISY as u64 * 40)] {
+                let mut gate = Gate::open(Duration::from_millis(ms));
+                assert!(!names(&cuts(&mut gate, &[noise(1.0, 20), speech(1.0)].concat())).contains('s'));
+                let chunks = noise(4.0, room).chunks_exact(CHUNK).position(|c| gate.hear(c).contains(&Cut::Stands)).unwrap() as u64 + 1;
+                let wanted = ms.max(least);
+                assert!((wanted - 40..=wanted + 40).contains(&(chunks * 40)), "{ms} ms, room {room}: {} ms", chunks * 40);
+            }
+        }
+        // whoever goes on before that has not paused
+        let sound = [noise(1.0, 20), speech(1.0), noise(0.6, 20), speech(1.0), noise(2.0, 20)].concat();
+        assert_eq!([300, 1000].map(|ms| names(&cuts(&mut Gate::open(Duration::from_millis(ms)), &sound))), ["btsbts", "btots"]);
+    }
+
     #[test]
     fn noise_is_nobody() {
         let hum: Vec<i16> = (0..RATE * 20).map(|i| ((i as f64 * std::f64::consts::TAU * 50.0 / RATE as f64).sin() * 6000.0) as i16).collect();
         // keys: a crackle of 20 ms four times a second
         let keys: Vec<i16> = (0..60).flat_map(|_| [noise(0.02, 9000), noise(0.23, 20)].concat()).collect();
         for (what, sound) in [("nothing", vec![0; RATE as usize * 5]), ("a quiet room", noise(20.0, 100)), ("a fan", noise(30.0, 3000)), ("hum", hum), ("keys", keys)] {
-            assert!(cuts(&mut Gate::default(), &sound).is_empty(), "{what}");
+            assert!(cuts(&mut Gate::open(USUAL), &sound).is_empty(), "{what}");
         }
     }
 
@@ -235,15 +286,15 @@ pub mod tests {
     fn somebody_is_heard_over_a_fan_and_while_keys_are_pressed() {
         let mix = |a: Vec<i16>, b: Vec<i16>| a.iter().zip(&b).map(|(a, b)| a + b).collect::<Vec<i16>>();
         let fan = [noise(15.0, 600), mix(noise(1.0, 600), speech(1.0)), noise(1.0, 600)].concat();
-        assert_eq!(names(&cuts(&mut Gate::default(), &fan)), "bts");
+        assert_eq!(names(&cuts(&mut Gate::open(USUAL), &fan)), "bts");
         // what was typed before the first word does not go along
         let keys: Vec<i16> = (0..20).flat_map(|_| [noise(0.02, 9000), noise(0.13, 20)].concat()).collect();
-        let all = cuts(&mut Gate::default(), &[keys, speech(1.0), noise(1.0, 20)].concat());
+        let all = cuts(&mut Gate::open(USUAL), &[keys, speech(1.0), noise(1.0, 20)].concat());
         let Some(Cut::Try(s, _)) = all.iter().find(|c| matches!(c, Cut::Try(..))) else { panic!("{}", names(&all)) };
         assert!(s.len() < RATE as usize * 3 / 2, "{}", s.len());
         // and nobody waits for the end of what is typed after the last one
         let keys: Vec<i16> = (0..20).flat_map(|_| [noise(0.02, 3000), noise(0.09, 20)].concat()).collect();
-        let all = cuts(&mut Gate::default(), &[noise(1.0, 20), speech(1.0), keys].concat());
+        let all = cuts(&mut Gate::open(USUAL), &[noise(1.0, 20), speech(1.0), keys].concat());
         assert_eq!(names(&all), "bts");
         assert!(all.iter().any(|c| matches!(c, Cut::Try(s, ago) if *ago <= TRY_NOISY && s.len() < RATE as usize * 8 / 5)));
     }
@@ -267,7 +318,7 @@ pub mod tests {
         for room in [0, 60, 600] {
             // the first word comes with the key, and the last one ends with it
             let sound = [speech(1.0), noise(0.6, room), speech(0.2), noise(0.6, room), speech(0.7)].concat();
-            let mut g = Gate::held();
+            let mut g = Gate::held(USUAL);
             let mut all = cuts(&mut g, &sound);
             assert_eq!(names(&all), "btsb", "room {room}: a pause after enough words is a place to cut, one after a short word is not");
             all.extend(g.end());
@@ -276,47 +327,57 @@ pub mod tests {
         }
         // a short word is all there is: nobody has to let the key go for that
         for room in [0, 60, 600] {
-            let mut g = Gate::held();
+            let mut g = Gate::held(USUAL);
             let mut all = cuts(&mut g, &[noise(0.4, room), speech(0.3), noise(0.7, room)].concat());
             assert_eq!(names(&all), "b", "room {room}");
             all.extend(cuts(&mut g, &noise(2.0, room)));
             assert_eq!(names(&all), "bts", "room {room}");
         }
         // let go in the pause: that piece is on its way already, and nothing goes twice
-        let mut g = Gate::held();
+        let mut g = Gate::held(USUAL);
         let mut all = cuts(&mut g, &[speech(1.0), noise(0.24, 20)].concat());
         all.extend(g.end());
         assert_eq!(names(&all), "bts");
         // whispering is no voice, but whoever holds the key means it
-        let mut g = Gate::held();
+        let mut g = Gate::held(USUAL);
         let mut all = cuts(&mut g, &[noise(0.4, 20), noise(1.5, 1500), noise(0.8, 20)].concat());
         all.extend(g.end());
         assert!(names(&all) == "ts" && told(&all) > 1.5, "{} {}", names(&all), told(&all));
         // nothing was said
         for quiet in [vec![], noise(2.0, 100)] {
-            let mut g = Gate::held();
+            let mut g = Gate::held(USUAL);
             let mut all = cuts(&mut g, &quiet);
             all.extend(g.end());
             assert_eq!(names(&all), "");
         }
-        assert_eq!(names(&{ let mut g = Gate::default(); let mut a = cuts(&mut g, &[noise(1.0, 20), speech(0.6)].concat()); a.extend(g.end()); a }), "b", "an open microphone was closed: nobody waits for the rest");
+        assert_eq!(names(&{ let mut g = Gate::open(USUAL); let mut a = cuts(&mut g, &[noise(1.0, 20), speech(0.6)].concat()); a.extend(g.end()); a }), "b", "an open microphone was closed: nobody waits for the rest");
+    }
+
+    #[test]
+    fn whoever_writes_along_does_not_cut_a_word_where_it_only_hisses() {
+        let sound = [noise(1.0, 20), speech(1.0), noise(0.4, 3000), speech(1.0), noise(1.0, 20)].concat();
+        assert_eq!(names(&cuts(&mut Gate::open(USUAL), &sound)), "btots", "it comes again with what follows");
+        assert_eq!(names(&cuts(&mut Gate::along(), &sound)), "bts", "what was closed cannot be opened again");
+        // where it stays loud after the last word nobody waits for ever
+        let all = cuts(&mut Gate::along(), &[noise(1.0, 20), speech(1.0), noise(1.0, 3000)].concat());
+        assert!(names(&all) == "bts" && all.iter().any(|c| matches!(c, Cut::Try(_, ago) if *ago <= PAUSE_NOISY)), "{}", names(&all));
     }
 
     #[test]
     fn quiet_voices_count_and_endless_talk_is_cut() {
         let soft: Vec<i16> = speech(1.0).iter().map(|v| v / 40).collect();
-        assert_eq!(names(&cuts(&mut Gate::default(), &[noise(1.0, 5), soft, noise(1.0, 5)].concat())), "bts", "-43 dB");
+        assert_eq!(names(&cuts(&mut Gate::open(USUAL), &[noise(1.0, 5), soft, noise(1.0, 5)].concat())), "bts", "-43 dB");
         // after eight seconds a short gap is enough; whoever speaks is hardly heard for a moment every now and then
         let talk = |seconds: usize| [speech(0.2), noise(0.04, 5)].concat().repeat(seconds * 25 / 6);
         let sound = [noise(1.0, 5), talk(9), noise(0.2, 5), speech(1.0), noise(1.0, 5)].concat();
-        assert_eq!(names(&cuts(&mut Gate::default(), &sound)), "btsbts");
+        assert_eq!(names(&cuts(&mut Gate::open(USUAL), &sound)), "btsbts");
         // and without any gap it does not go on for ever; nothing is lost or told twice
         let sound = [noise(1.0, 5), talk(48), noise(1.0, 5)].concat();
-        let all = cuts(&mut Gate::default(), &sound);
+        let all = cuts(&mut Gate::open(USUAL), &sound);
         let long: usize = all.iter().map(|c| if let Cut::Try(s, _) = c { s.len() } else { 0 }).sum();
         assert!((long as f64 / RATE as f64 - 48.36).abs() < 0.13 && names(&all).matches('s').count() == 3, "{} {long}", names(&all));
         // but a tone that never changes is a machine: it belongs to the room before long
-        let all = cuts(&mut Gate::default(), &[noise(1.0, 5), speech(60.0)].concat());
+        let all = cuts(&mut Gate::open(USUAL), &[noise(1.0, 5), speech(60.0)].concat());
         assert_eq!(names(&all).matches('s').count(), 1, "{}", names(&all));
     }
 }

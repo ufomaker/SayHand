@@ -9,6 +9,7 @@
 //! out before the service is used for the first time.
 //!
 //! The ways from one language into the other began as `endpoint.rs` by INKT-love (https://github.com/Lenfaa/SayHand/pull/7).
+use crate::ui;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
@@ -25,8 +26,10 @@ use std::time::Duration;
 mod chat;
 mod messages;
 mod responses;
+mod talk;
 #[cfg(test)]
 pub mod tests;
+pub use talk::Talk;
 
 /// The beginning of the id of a call the model never made as one: it has written it down as text. What became of it is told as text, too.
 pub const WRITTEN: &str = "written_";
@@ -101,6 +104,9 @@ pub struct Manner {
     pub least: String,
     /// What it does not take.
     pub without: BTreeSet<Extra>,
+    /// It has turned down what the user wants it to think, so it thinks as little as it can. Only until the program is started again.
+    #[serde(skip)]
+    pub turned_down: bool,
 }
 
 impl Format {
@@ -216,6 +222,11 @@ pub fn addresses(written: &str) -> Result<Vec<(Format, String)>, BadAddress> {
 
 // ---- questions ----
 
+/// It is to think as little as it can, as the Responses API has it.
+pub fn little(effort: &str) -> bool {
+    matches!(effort, "none" | "minimal")
+}
+
 impl Manner {
     pub fn new(format: Format) -> Self {
         Self { format, ..Self::default() }
@@ -264,9 +275,17 @@ impl Manner {
         Some(next)
     }
 
+    /// The same for the next question. Before nothing at all is said of how long to think, it is told to think as little as it can: whoever is
+    /// left to themselves may think for a long time.
+    fn after(&self, error: &str) -> Option<Self> {
+        let next = self.minding(error)?;
+        let too_much = next.depth != self.depth && !self.turned_down;
+        Some(if too_much { Self { turned_down: true, ..self.clone() } } else { next })
+    }
+
     /// Say how long it is to think. `effort`: as the Responses API has it; empty: as long as it likes.
     fn deepen(&self, out: &mut Value, effort: &str) {
-        let little = matches!(effort, "none" | "minimal");
+        let little = self.turned_down || little(effort);
         let word = if little { self.least.as_str() } else { effort };
         if effort.is_empty() {
             return;
@@ -346,8 +365,8 @@ impl Manner {
         r.header("x-api-key", key)
     }
 
-    pub async fn post(&self, http: &reqwest::Client, address: &str, auth: Option<&HeaderValue>, body: Bytes) -> reqwest::Result<reqwest::Response> {
-        self.signed(http.post(address), auth).header(CONTENT_TYPE, "application/json").body(body).send().await
+    pub async fn post(&self, http: &reqwest::Client, address: &str, auth: Option<&HeaderValue>, talk: &Talk, body: Bytes) -> reqwest::Result<reqwest::Response> {
+        self.signed(http.post(address), auth).headers(talk.papers(address)).header(CONTENT_TYPE, "application/json").body(body).send().await
     }
 }
 
@@ -366,6 +385,11 @@ pub enum Places {
 pub const GRID: (u32, u32) = (1000, 1000);
 
 impl Places {
+    /// How far the numbers go on a picture of this size.
+    pub fn reach(self, size: (u32, u32)) -> (u32, u32) {
+        if self == Self::Thousandths { GRID } else { size }
+    }
+
     /// The pixel of a picture of this size.
     pub fn pixel(self, (x, y): (f64, f64), size: (u32, u32)) -> (f64, f64) {
         match self {
@@ -380,6 +404,8 @@ impl Places {
 pub struct Service {
     pub address: String,
     pub places: Places,
+    /// The same on an enlarged part of the screen, where a second look is taken: some count in another way there.
+    pub near: Places,
     /// A picture of the size `crops::TRIED` arrives as it was sent.
     pub large: bool,
     /// It thinks before every answer, whatever it is told.
@@ -391,7 +417,11 @@ pub struct Service {
 
 impl Service {
     pub fn new(address: &str, manner: Manner, (places, large): (Places, bool), thinks: bool, ms: u64) -> Self {
-        Self { address: address.into(), places, large, thinks, ms: ms.into(), manner: Mutex::new(manner) }
+        Self { address: address.into(), places, near: places, large, thinks, ms: ms.into(), manner: Mutex::new(manner) }
+    }
+
+    pub fn nearby(self, near: Places) -> Self {
+        Self { near, ..self }
     }
 
     pub fn pace(&self) -> Duration {
@@ -408,17 +438,22 @@ impl Service {
     }
 
     /// Ask. `question`: as it is written in this manner. Services change: what one turns down by name today is left out from then on.
-    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, question: impl Fn(&Manner) -> Bytes) -> Result<Answering> {
+    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, talk: &Talk, question: impl Fn(&Manner) -> Bytes) -> Result<Answering> {
         let mut m = self.manner();
         loop {
-            let r = m.post(http, &self.address, auth, question(&m)).await?;
+            let r = m.post(http, &self.address, auth, talk, question(&m)).await?;
             let status = r.status();
             if status.is_success() {
-                *self.manner.lock().unwrap() = m.clone();
+                let before = std::mem::replace(&mut *self.manner.lock().unwrap(), m.clone());
+                if m.depth != before.depth {
+                    ui::note(ui::t("当前模型不能设置推理强度", "Reasoning effort can’t be set for this model"));
+                } else if m.turned_down && !before.turned_down {
+                    ui::note(ui::t("当前模型不支持所选推理强度，已改用“关”", "This model doesn’t support the chosen reasoning effort. Using Off instead"));
+                }
                 return Ok(Answering::new(r, m.format));
             }
             let text = r.text().await.unwrap_or_default();
-            match m.minding(&text) {
+            match m.after(&text) {
                 Some(next) if matches!(status.as_u16(), 400 | 422) => m = next,
                 _ => bail!("HTTP {status}: {}", text.chars().take(300).collect::<String>()),
             }
@@ -429,7 +464,7 @@ impl Service {
     pub async fn warm(&self, http: &reqwest::Client) {
         if let Ok(mut url) = Url::parse(&self.address) {
             url.set_path("/");
-            let _ = http.get(url).send().await;
+            let _ = http.get(url).headers(Talk::begin().papers(&self.address)).send().await;
         }
     }
 }

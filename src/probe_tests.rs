@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::tests::{Asked, Reply, service, stream};
+use crate::wire::tests::{Asked, Reply, as_opencode, service, stream};
 use std::sync::{Arc, Mutex};
 
 /// A model that sees the blocks and says where they are. `places`: in its own numbers.
@@ -25,11 +25,15 @@ fn ok(events: &[Value]) -> Reply {
 
 /// `thought`: so many tokens.
 fn chat(args: &Value, thought: u64) -> Reply {
+    chat_calls("act", args, thought)
+}
+
+fn chat_calls(name: &str, args: &Value, thought: u64) -> Reply {
     let mut events = vec![];
     if thought > 0 {
         events.push(json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}));
     }
-    events.push(json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "type": "function", "function": {"name": "act", "arguments": args.to_string()}}]}}]}));
+    events.push(json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]}));
     events.push(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 1000, "completion_tokens": 50 + thought, "completion_tokens_details": {"reasoning_tokens": thought}}}));
     ok(&events)
 }
@@ -61,6 +65,11 @@ fn nothing() -> Reply {
 /// Most services speak only this language.
 fn only_chat(reply: impl Fn(&Asked) -> Reply + Send + Sync + 'static) -> impl Fn(&Asked) -> Reply + Send + Sync + 'static {
     move |a| if a.path.ends_with("/v1/chat/completions") { reply(a) } else { nothing() }
+}
+
+/// How many of the questions were about all the blocks, and not about one of them on an enlarged part.
+fn about_all(asked: &[Asked]) -> usize {
+    asked.iter().filter(|a| a.body.to_string().contains(TASK)).count()
 }
 
 struct Went {
@@ -95,7 +104,7 @@ async fn the_language_is_found() {
     assert_eq!((&f.manner, f.places), (&Manner { depth: Depth::Effort, least: "none".into(), ..Manner::new(Format::Chat) }, Places::Pixels));
     assert_eq!(w.stages, [Stage::Reaching, Stage::Trying, Stage::GoingOn]);
     // both ways to the other language, then the question, the same without thinking, and one that brings along what was said
-    assert_eq!(w.asked.len(), 5);
+    assert_eq!(about_all(&w.asked), 5);
     let m = w.asked[4].body["messages"].as_array().unwrap();
     assert!(m[4]["content"][1]["text"] == "Screen now, 1722x966 pixels:", "{}", m[4]);
     assert_eq!(m[1]["content"][1]["text"], "Screen now, 1067x600 pixels:");
@@ -137,14 +146,34 @@ async fn how_large_a_picture_may_be_is_found() {
     // it does not take one so large, or sees nothing on it
     let w = tried("/v1", only_chat(move |a| if is_large(a) { no(400, "image exceeds the maximum size") } else { chat(&hits(Places::Pixels, 0), 0) })).await;
     let f = w.found.unwrap();
-    assert_eq!((f.aims, f.large, w.asked.len(), f.manner.without.len()), (true, false, 5, 0), "nothing else is given up for it");
+    assert_eq!((f.aims, f.large, about_all(&w.asked), f.manner.without.len()), (true, false, 5, 0), "nothing else is given up for it");
     let w = tried("/v1", only_chat(move |a| if is_large(a) { says("我看不到图") } else { chat(&hits(Places::Pixels, 0), 0) })).await;
     let f = w.found.unwrap();
     assert_eq!((f.aims, f.large), (true, false));
-    // found before there was such a question
-    let mut old = serde_json::to_value(&f).unwrap();
-    old.as_object_mut().unwrap().remove("large");
-    assert_eq!(serde_json::from_value::<Found>(old).unwrap(), f);
+}
+
+/// Some say where things are in pixels on the whole screen, and in thousandths on an enlarged part of it.
+#[tokio::test]
+async fn how_it_counts_on_an_enlarged_part_is_found() {
+    let (k, (x, y)) = (larger(CLOSE), BLOCKS[2].2);
+    let pixels = (x as f64 * k.0, y as f64 * k.1);
+    let thousandths = (pixels.0 * 1000.0 / CLOSE.0 as f64, pixels.1 * 1000.0 / CLOSE.1 as f64);
+    for (at, near) in [(pixels, Places::Pixels), (thousandths, Places::Thousandths), ((900.0, 100.0), Places::Pixels)] {
+        let w = tried("/v1", only_chat(move |a| match a.body.to_string().contains("960x540 pixels:") {
+            true => chat_calls("point", &json!({"x": at.0.round(), "y": at.1.round()}), 0),
+            false => chat(&hits(Places::Pixels, 0), 0),
+        }))
+        .await;
+        let f = w.found.unwrap();
+        assert_eq!((f.places, f.near, f.service().near), (Places::Pixels, near, near), "{at:?}");
+    }
+    // whoever counts in thousandths everywhere is not asked
+    let w = tried("/v1", only_chat(|_| chat(&hits(Places::Thousandths, 0), 0))).await;
+    assert_eq!((w.asked.len(), w.found.as_ref().unwrap().near), (about_all(&w.asked), Places::Thousandths));
+    // found before there was such a question: it is tried again
+    let mut old = serde_json::to_value(w.found.unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("near");
+    assert!(serde_json::from_value::<Found>(old).is_err());
 }
 
 #[tokio::test]
@@ -204,7 +233,7 @@ async fn it_is_told_not_to_think_even_if_it_has_not() {
     .await;
     let f = w.found.unwrap();
     assert_eq!((f.manner.depth, f.manner.least.as_str(), f.manner.without.len()), (Depth::Effort, "none", 0));
-    assert_eq!(w.asked.iter().filter(|a| a.path.ends_with("/chat/completions")).count(), 3);
+    assert_eq!(w.asked.iter().filter(|a| a.path.ends_with("/chat/completions") && a.body.to_string().contains(TASK)).count(), 3);
     // it knows none of the words
     let w = tried("/v1", only_chat(move |q| match ["reasoning_effort", "thinking", "enable_thinking", "reasoning"].iter().find(|k| q.body.get(**k).is_some()) {
         Some(k) => no(400, &format!("Unknown parameter: {k}")),
@@ -222,7 +251,7 @@ async fn why_it_cannot_be_used() {
     let wrong = json!({"steps": [{"do": "click", "color": "red", "x": 100, "y": 100}, {"do": "click", "color": "green", "x": 500, "y": 300}, {"do": "click", "color": "blue", "x": 900, "y": 500}]});
     let has_picture = |a: &Asked| a.body.to_string().contains("image_url");
     let why = async |reply: Box<dyn Fn(&Asked) -> Reply + Send + Sync>| tried("/v1", only_chat(reply)).await.found.unwrap_err();
-    assert_eq!(why(Box::new(|_| no(401, "Incorrect API key provided"))).await, Refusal::Key);
+    assert_eq!(why(Box::new(|_| no(401, "Incorrect API key provided"))).await, Refusal::Key("Incorrect API key provided".into()));
     assert_eq!(why(Box::new(|_| no(402, "Insufficient Balance"))).await, Refusal::Money);
     assert_eq!(why(Box::new(|_| no(429, "You exceeded your current quota: insufficient_quota"))).await, Refusal::Money);
     // it says that it sees none, turns pictures down, or guesses
@@ -273,8 +302,8 @@ async fn a_line_that_remembers() {
         })
         .await;
         let (http, auth) = (crate::vision::client().unwrap(), Auth::Key(crate::key::Key::fake("sk-test")));
-        let s = Service { http: &http, auth: Some(&auth), model: "m", pictures: Default::default(), asked: AtomicU32::new(0) };
-        let f = Found { address: url, manner: Manner::new(Format::Responses), places: Places::Pixels, aims: true, large: false, thinks: false, line: false, ms: 1 };
+        let s = Service { http: &http, auth: Some(&auth), model: "m", pictures: Default::default(), talk: Talk::begin(), asked: AtomicU32::new(0) };
+        let f = Found { address: url, manner: Manner::new(Format::Responses), places: Places::Pixels, near: Places::Pixels, aims: true, large: false, thinks: false, line: false, ms: 1 };
         assert_eq!(s.line(&f).await, line);
         let (first, second) = (got.recv().await.unwrap(), got.recv().await.unwrap());
         assert_eq!((&first["type"], &first["store"], &second["previous_response_id"]), (&json!("response.create"), &json!(false), &json!("r1")));
@@ -285,7 +314,7 @@ async fn a_line_that_remembers() {
 fn what_was_found_is_kept_beside_the_keys() {
     let dir = std::env::temp_dir().join(format!("sayhand-found-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let f = |ms| Found { address: "https://x.com/v1/responses".into(), manner: Manner { depth: Depth::Effort, least: "low".into(), without: [Extra::Sealed].into(), ..Manner::new(Format::Chat) }, places: Places::Thousandths, aims: true, large: false, thinks: false, line: true, ms };
+    let f = |ms| Found { address: "https://x.com/v1/responses".into(), manner: Manner { depth: Depth::Effort, least: "low".into(), without: [Extra::Sealed].into(), ..Manner::new(Format::Chat) }, places: Places::Thousandths, near: Places::Thousandths, aims: true, large: false, thinks: false, line: true, ms };
     let of = |url: &str, model: &str| kept_in::<Found>(&dir, "model", url, model);
     assert_eq!(of("https://x.com/v1", "a"), None);
     keep_in(&dir, "model", "https://x.com/v1/", "a", &f(1)).unwrap();
@@ -303,11 +332,61 @@ fn what_was_found_is_kept_beside_the_keys() {
 
 #[test]
 fn every_reason_is_said_in_words() {
-    let long = Refusal::Other(json!({"error": {"message": format!("bad\n{}", "字".repeat(100))}}).to_string()).text();
-    assert!(long.starts_with("服务拒绝了请求：bad 字字") && long.ends_with('…') && long.chars().count() == 8 + SHOWN + 1, "{long}");
-    assert_eq!([Refusal::Unreachable.field(), Refusal::Key.field(), Refusal::Blind.field(), Refusal::Money.field()], ["url", "key", "model", ""]);
-    for r in [Refusal::Address(BadAddress::Open), Refusal::Address(BadAddress::Secret), Refusal::Address(BadAddress::Unreadable), Refusal::Key, Refusal::Money, Refusal::Busy, Refusal::NoModel(vec![]), Refusal::NoModel(vec!["a".into(), "b".into()]), Refusal::Blind, Refusal::NoHands, Refusal::Unreachable, Refusal::NotAnApi, Refusal::Other("x".into())] {
+    let other = |message: &str| Refusal::Other(json!({"error": {"message": message}}).to_string()).text();
+    // all of it, so that the user can do something about it or pass it on
+    assert_eq!(other(&format!("bad\n{}", "字".repeat(300))), format!("服务拒绝了请求：bad {}", "字".repeat(300)));
+    let long = other(&"字".repeat(SHOWN + 1));
+    assert!(long.ends_with("字…") && long.chars().count() == 8 + SHOWN + 1, "{long}");
+    assert_eq!(Refusal::Other("<!DOCTYPE html><html><head><title>502\n Bad Gateway</title></head><body>".into()).text(), "服务拒绝了请求：502 Bad Gateway");
+    assert_eq!((Refusal::Other("<html><body>".into()).text(), Refusal::Key(String::new()).text()), ("服务拒绝了请求".into(), "Key 无效，或没有权限使用这个模型".into()));
+    assert_eq!(Refusal::Key("OpenCode Go subscription required.".into()).text(), "Key 无效，或没有权限使用这个模型：OpenCode Go subscription required.");
+    assert_eq!([Refusal::Unreachable.field(), Refusal::Key(String::new()).field(), Refusal::Blind.field(), Refusal::Money.field()], ["url", "key", "model", ""]);
+    for r in [Refusal::Address(BadAddress::Open), Refusal::Address(BadAddress::Secret), Refusal::Address(BadAddress::Unreadable), Refusal::Key(String::new()), Refusal::Money, Refusal::Busy, Refusal::NoModel(vec![]), Refusal::NoModel(vec!["a".into(), "b".into()]), Refusal::Blind, Refusal::NoHands, Refusal::Unreachable, Refusal::NotAnApi, Refusal::Other("x".into())] {
         assert!(!r.text().is_empty());
     }
     assert!(Refusal::NoModel(vec!["a".into(), "b".into()]).text().contains("a、b"));
+}
+
+/// What OpenCode's Go answers whoever does not say which conversation it is, letter by letter, seen on 2026-12-29.
+pub const NO_SESSION: &str = r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/docs/console/go/#where-can-i-use-it"}}"#;
+
+/// OpenCode as it is: it looks for the conversation first, then at the key, and only then at the question.
+fn opencode(reply: impl Fn(&Asked) -> Reply + Send + Sync + 'static) -> impl Fn(&Asked) -> Reply + Send + Sync + 'static {
+    move |a| match a.path.as_str() {
+        "/zen/go/v1/models" => (200, "application/json", json!({"object": "list", "data": [
+            {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1214", "type": "chat", "modalities": {"input": ["text", "image/jpeg", "image/png"], "output": ["text"]}, "capabilities": {"tools": {"supported": true}}},
+            {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro", "type": "chat", "modalities": {"input": ["text"], "output": ["text"]}, "capabilities": {"tools": {"supported": true}}},
+            {"id": "gpt-6-luna-decision", "name": "GPT-6 Luna Decision", "type": "decision", "modalities": {"input": ["text", "image/png"], "output": ["text"]}, "capabilities": {"tools": {"supported": false}}},
+            {"id": "some-embedding", "name": "Some Embedding", "type": "embedding"}]}).to_string()),
+        _ if a.talk().is_empty() => (400, "application/json", NO_SESSION.into()),
+        _ if a.header("authorization") != Some("bearer sk-test") => (401, "application/json", json!({"error": {"type": "authentication_error", "message": "Invalid credential"}}).to_string()),
+        p if p == "/zen/go/v1/chat/completions" => reply(a),
+        _ => nothing(),
+    }
+}
+
+#[tokio::test]
+async fn opencode_can_be_tried_and_says_what_is_wrong() {
+    let args = hits(Places::Pixels, 0);
+    let (url, got) = service(opencode(move |a| if a.body["model"] == "deepseek-v4.1-flash" { chat(&args, 0) } else { no(403, "OpenCode Go subscription required.") })).await;
+    let (http, there) = as_opencode(&url);
+    let key = |k: &str| Auth::Key(crate::key::Key::fake(k));
+    let ask = async |k: &str, model: &str| {
+        let s = Service { http: &http, auth: Some(&key(k)), model, pictures: [picture(SIZE).unwrap(), picture(TRIED).unwrap()], talk: Talk::begin(), asked: AtomicU32::new(0) };
+        s.settle(Format::Chat, &format!("{there}/v1/chat/completions"), &|_| ()).await
+    };
+    assert_eq!(ask("sk-test", "deepseek-v4.1-flash").await.unwrap().manner.format, Format::Chat);
+    {
+        let asked = got.lock().unwrap();
+        assert!(asked.len() > 1 && asked.iter().all(|a| a.talk() == asked[0].talk() && a.talk().len() == 32), "one conversation, however many questions");
+        assert!(asked.iter().all(|a| a.header("user-agent") == Some(concat!("sayhand/", env!("CARGO_PKG_VERSION")))));
+    }
+    assert_eq!(ask("sk-wrong", "deepseek-v4.1-flash").await.unwrap_err(), Refusal::Key("Invalid credential".into()));
+    assert_eq!(ask("sk-test", "kimi").await.unwrap_err().text(), "Key 无效，或没有权限使用这个模型：OpenCode Go subscription required.");
+    let talks: std::collections::HashSet<_> = got.lock().unwrap().iter().map(|a| a.talk().to_string()).collect();
+    assert_eq!(talks.len(), 3, "a number of its own for each time it is tried");
+    // the list shows what the model is called and hands over what it is asked for by. Those without eyes or hands are not in it
+    let all = offers(&crate::vision::client().unwrap(), &format!("{url}/zen/go/v1"), None).await;
+    assert_eq!(all.iter().map(|m| (m.id.as_str(), m.full.as_str())).collect::<Vec<_>>(), [("deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1214")]);
+    assert_eq!(alike("DeepSeek V4.1 Flash 1214", &["kimi-k3".into(), "deepseek-v4.1-flash".into()])[0], "deepseek-v4.1-flash", "typed by hand, without a list");
 }

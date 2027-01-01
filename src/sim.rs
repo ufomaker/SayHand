@@ -33,9 +33,6 @@ struct RuleFile {
     delay_ms: u64,
 }
 
-/// What is in the pretend start menu.
-pub const PROGRAMS: [&str; 12] = ["记事本", "计算器", "Google Chrome", "Microsoft Edge", "画图", "设置", "照片", "媒体播放器", "时钟", "日历", "微信", "Microsoft Store"];
-
 fn default_delay() -> u64 {
     80
 }
@@ -62,6 +59,9 @@ struct StateFile {
     /// Where that window is; the rest of the screen belongs to normal windows. Missing: all of it.
     #[serde(default)]
     admin_box: Option<[f64; 4]>,
+    /// The window in front is still the one of this other state.
+    #[serde(default)]
+    window: Option<String>,
     /// What comes next all by itself, for the first state counted from the first sound.
     #[serde(default)]
     then: Option<Then>,
@@ -99,6 +99,7 @@ struct State {
     front: usize,
     admin: bool,
     admin_box: Option<Rect>,
+    window: Option<String>,
     then: Option<Then>,
     rules: Vec<Arc<Rule>>,
 }
@@ -132,6 +133,10 @@ impl SimPainter {
 impl Measure for SimPainter {
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         self.d2.text(text, font, max_w)
+    }
+
+    fn letters(&self, text: &str, font: f32, max_w: f32) -> std::rc::Rc<[(usize, f32)]> {
+        self.d2.letters(text, font, max_w)
     }
 }
 
@@ -177,7 +182,7 @@ impl Sim {
                 images.push(Arc::new(Frame { x: at[0], y: at[1], display: 1, ..im }));
             }
             let admin_box = s.admin_box.map(|b| Rect { x0: b[0] as i32, y0: b[1] as i32, x1: b[2] as i32, y1: b[3] as i32 });
-            states.insert(k, State { images, front: s.front, admin: s.admin, admin_box, then: s.then, rules });
+            states.insert(k, State { images, front: s.front, admin: s.admin, admin_box, window: s.window, then: s.then, rules });
         }
         for s in states.values() {
             for to in s.rules.iter().map(|r| &r.to).chain(s.then.as_ref().map(|t| &t.to)) {
@@ -278,8 +283,14 @@ impl Sim {
         self.show();
     }
 
+    pub fn in_front(&self) -> crate::displays::Front {
+        let on = self.states[&self.state()].front;
+        crate::displays::Front { window: self.foreground(), on: Some(on), ..Default::default() }
+    }
+
     pub fn foreground(&self) -> u64 {
-        self.state().bytes().fold(5381, |h: u64, b| h.wrapping_mul(33) ^ b as u64)
+        let s = self.state();
+        self.states[&s].window.as_ref().unwrap_or(&s).bytes().fold(5381, |h: u64, b| h.wrapping_mul(33) ^ b as u64)
     }
 
     pub fn apply(self: &Arc<Self>, a: &Action) {
@@ -364,8 +375,8 @@ mod tests {
         put("c", Shape::Circle([648.0, 456.0, 716.0, 488.0]), "", Look::named("red", "auto", "auto"));
         let red = |p: [u8; 3]| p[2] > 200 && p[0] < 120 && p[1] < 120;
         let count = |f: &Frame, r: [usize; 4], ok: &dyn Fn([u8; 3]) -> bool| (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| (x, y))).filter(|&(x, y)| ok(px(f, x, y))).count();
-        // the last stroke, and then the watcher has to pass it on
-        std::thread::sleep(ink.watch.seen().settled_at.unwrap() - Instant::now() + Duration::from_millis(150));
+        // the last stroke, the ball that has written goes, and then the watcher has to pass it on
+        std::thread::sleep(ink.watch.seen().settled_at.unwrap() - Instant::now() + Duration::from_millis(480));
         let seen = wait_for(&store, "a red plate and a red circle", |f| count(f, [1200, 640, 1240, 660], &red) > 300 && count(f, [600, 430, 760, 510], &red) > 200);
         let a = ink.watch.seen().marks[0].area.map(|v| v as usize);
         assert!(count(&seen, [a[0], a[1], a[2], a[3]], &|p| p.iter().all(|&c| c > 230)) > 100, "the letters can be read");

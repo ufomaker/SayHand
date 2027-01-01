@@ -61,7 +61,8 @@ impl Laps {
 
     /// The answer to the question that was asked at `asked` has come to something: what the whole way looked like up to here.
     fn decided(&mut self, id: u64, asked: Instant, now: Instant, what: &str) -> Option<Value> {
-        let l = self.open.take()?;
+        // one more step of an answer from before these words has nothing to do with them
+        let l = self.open.take_if(|l| asked >= l.first)?;
         Some(json!({"id": id, "what": what, "spoke_ms": from(l.first, l.last), "words_came_ms": from(l.last, l.came), "first_asked_ms": l.asked.map(|t| from(l.last, t)),
             "asked_ms": from(l.last, asked), "decided_ms": from(asked, now), "questions": l.questions, "given_up": l.given_up, "total_ms": from(l.last, now)}))
     }
@@ -125,6 +126,8 @@ mod tests {
         // it may begin before the last word
         l.words(now, Instant::now() + ms(500));
         assert!(l.shown(6, now).unwrap()["total_ms"].as_i64().unwrap() < 0);
+        l.words(now, now);
+        assert!(l.shown(6, now - ms(1)).is_none() && l.shown(6, now).is_some(), "asked before a word was said");
         l.words(now, now);
         l.forget();
         assert!(l.shown(7, now).is_none());

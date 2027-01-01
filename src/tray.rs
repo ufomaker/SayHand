@@ -1,5 +1,6 @@
 //! The icon beside the clock with its menu. The window behind it is never seen. It also finds out that the program was started once more.
 use crate::app::App;
+use crate::newest;
 use crate::ui::t;
 use anyhow::{Context, Result};
 use std::cell::RefCell;
@@ -26,6 +27,8 @@ const SETTINGS: usize = 1;
 const PAUSE: usize = 2;
 const QUIT: usize = 3;
 const HIDE: usize = 4;
+/// There is a newer version.
+const UPDATE: usize = 5;
 
 /// Numbers of the icons in the program file, see build.rs.
 pub const COLORED: u16 = 1;
@@ -102,19 +105,22 @@ fn put(h: HWND, how: NOTIFY_ICON_MESSAGE, pale: bool) {
 }
 
 /// What can be picked, in this order; the empty line stands before the last one. False: not now.
-fn entries(app: &App, ball: bool) -> Vec<(usize, &'static str, bool)> {
+fn entries(app: &App, ball: bool) -> Vec<(usize, String, bool)> {
     let hidden = app.hidden();
-    let hide = if hidden { t("显示", "Show") } else { t("隐藏", "Hide") };
-    let mut all = vec![(SETTINGS, t("设置", "Settings"), true)];
+    let hide = if hidden { t("显示", "Show") } else { t("隐藏", "Hide") }.to_string();
+    let mut all = vec![(SETTINGS, t("设置", "Settings").to_string(), true)];
     if ball {
         // whoever something is done for has to see it
         all.push((HIDE, hide, !app.busy()));
         return all;
     }
+    if let Some(v) = newest::newer() {
+        all.insert(0, (UPDATE, t(format!("更新到 {v}"), format!("Update to {v}")), true));
+    }
     let running = app.running();
-    all.push((PAUSE, if running && app.paused() { t("继续", "Resume") } else { t("暂停", "Pause") }, running));
+    all.push((PAUSE, if running && app.paused() { t("继续", "Resume") } else { t("暂停", "Pause") }.to_string(), running));
     all.push((HIDE, hide, hidden || !app.busy()));
-    all.push((QUIT, t("退出", "Quit"), true));
+    all.push((QUIT, t("退出", "Quit").to_string(), true));
     all
 }
 
@@ -125,7 +131,7 @@ fn menu(h: HWND, app: &App, at: (i32, i32), ball: bool) -> usize {
             if id == QUIT {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
             }
-            let _ = AppendMenuW(m, if possible { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(name));
+            let _ = AppendMenuW(m, if possible { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(name.as_str()));
         }
         if ball {
             crate::type_box::menu_opens();
@@ -146,6 +152,7 @@ fn menu(h: HWND, app: &App, at: (i32, i32), ball: bool) -> usize {
 fn picked(app: &Arc<App>, what: usize) {
     match what {
         SETTINGS => app.settings(""),
+        UPDATE => crate::settings_window::show("release"),
         PAUSE => app.pause(!app.paused()),
         HIDE if app.hidden() => app.hide(false),
         // it may have begun to work while the menu was open

@@ -74,7 +74,7 @@ async fn a_form_a_message_or_a_request() {
 #[tokio::test]
 async fn why_it_cannot_hear() {
     let why = async |reply: Box<dyn Fn(&Asked) -> Reply + Send + Sync>| went("/v1", "some-asr", reply).await.0.unwrap_err();
-    assert_eq!(why(Box::new(|_| says(401, json!({"error": "bad key"})))).await, Refusal::Key);
+    assert_eq!(why(Box::new(|_| says(401, json!({"error": "bad key: sk-test"})))).await, Refusal::Key("bad key: [key]".into()));
     assert_eq!(why(Box::new(|_| says(402, json!({})))).await, Refusal::Money);
     assert_eq!(why(Box::new(|_| nothing())).await, Refusal::NotAnApi);
     assert_eq!(why(Box::new(|_| (200, "text/html", "<html></html>".into()))).await, Refusal::NotAnApi);

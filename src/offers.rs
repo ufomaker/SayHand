@@ -6,7 +6,7 @@
 use crate::auth::Auth;
 use crate::key::Safe;
 use crate::probe::{keep_in, kept_in};
-use crate::wire::{self, Format, Manner};
+use crate::wire::{self, Format, Manner, Talk};
 use anyhow::{Context, Result};
 use reqwest::{Url, header::HeaderValue};
 use serde_json::Value;
@@ -133,10 +133,10 @@ struct Told {
 fn read(m: &Value) -> Option<Told> {
     let Some(id) = m.as_str().or_else(|| ["id", "model", "name"].iter().find_map(|k| m[*k].as_str())).map(str::trim).filter(|id| !id.is_empty()) else { return None };
     let list = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect::<Vec<_>>());
-    let has = |l: &Option<Vec<String>>, words: &[&str]| l.as_ref().filter(|l| !l.is_empty()).map(|l| l.iter().any(|x| words.contains(&x.as_str())));
-    // OpenRouter, DeepSeek, 阿里云百炼
-    let goes_in = [&m["architecture"]["input_modalities"], &m["input_modalities"], &m["inference_metadata"]["request_modality"]].into_iter().find_map(list);
-    let comes_out = [&m["architecture"]["output_modalities"], &m["output_modalities"], &m["inference_metadata"]["response_modality"]].into_iter().find_map(list);
+    let has = |l: &Option<Vec<String>>, words: &[&str]| l.as_ref().filter(|l| !l.is_empty()).map(|l| l.iter().any(|x| words.contains(&x.split('/').next().unwrap_or(x))));
+    // OpenRouter, DeepSeek, 阿里云百炼, OpenCode, where a picture is "image/png"
+    let goes_in = [&m["architecture"]["input_modalities"], &m["input_modalities"], &m["inference_metadata"]["request_modality"], &m["modalities"]["input"]].into_iter().find_map(list);
+    let comes_out = [&m["architecture"]["output_modalities"], &m["output_modalities"], &m["inference_metadata"]["response_modality"], &m["modalities"]["output"]].into_iter().find_map(list);
     let can = &m["capabilities"];
     Some(Told {
         id: id.into(),
@@ -147,7 +147,7 @@ fn read(m: &Value) -> Option<Told> {
         sees: has(&goes_in, &["image", "vision"]).or(m["supports_image_in"].as_bool()).or(can["image_input"]["supported"].as_bool()).or(can["vision"].as_bool()),
         hears: has(&goes_in, &["audio"]),
         writes: has(&comes_out, &["text"]).or(can["completion_chat"].as_bool()),
-        calls: has(&list(&m["supported_parameters"]), &["tools"]).or(has(&list(&m["features"]), &["function-calling"])).or(can["function_calling"].as_bool()),
+        calls: has(&list(&m["supported_parameters"]), &["tools"]).or(has(&list(&m["features"]), &["function-calling"])).or(can["function_calling"].as_bool()).or(can["tools"]["supported"].as_bool()),
     })
 }
 
@@ -174,7 +174,7 @@ async fn told(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec
 async fn fill(got: &mut Vec<Value>, http: &reqwest::Client, pages: Pages, address: Url, auth: Option<&HeaderValue>) {
     let anthropic = address.as_str().to_lowercase().contains("anthropic");
     let manner = Manner::new(if anthropic { Format::Messages } else { Format::Chat });
-    let mut after = String::new();
+    let (mut after, papers) = (String::new(), Talk::begin().papers(address.as_str()));
     for n in 1..=PAGES {
         let mut url = address.clone();
         match pages {
@@ -185,7 +185,7 @@ async fn fill(got: &mut Vec<Value>, http: &reqwest::Client, pages: Pages, addres
         if !after.is_empty() {
             url.query_pairs_mut().append_pair("after_id", &after);
         }
-        let Ok(r) = manner.signed(http.get(url), auth).send().await.and_then(|r| r.error_for_status()) else { return };
+        let Ok(r) = manner.signed(http.get(url), auth).headers(papers.clone()).send().await.and_then(|r| r.error_for_status()) else { return };
         let Ok(v) = r.json::<Value>().await else { return };
         let Some(some) = [&v["data"], &v["models"], &v["output"]["models"], &v].into_iter().find_map(Value::as_array).filter(|a| !a.is_empty()) else { return };
         got.extend(some.iter().cloned());

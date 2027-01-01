@@ -1,0 +1,16 @@
+{
+  "start": "desktop",
+  "states": {
+    "desktop": {"image": "desktop.png", "on": [{"do": "double_click", "box": [12, 216, 100, 284], "to": "browser"}, {"do": "hotkey", "text": "^win$", "to": "start"}]},
+    "start": {"image": "start.png", "on": [{"do": "type_text", "text": "微信", "to": "s_slow", "delay_ms": 150}, {"do": "type_text", "text": "chrome|浏览器", "to": "s_chrome", "delay_ms": 150}, {"do": "type_text", "to": "s_none", "delay_ms": 150}]},
+    "s_slow": {"image": "s_none.png", "on": [{"do": "hotkey", "text": "^enter$", "to": "opening_slowly", "delay_ms": 150}]},
+    "opening_slowly": {"image": "desktop.png", "window": "desktop", "then": {"to": "browser", "after_ms": 3000}, "on": [{"do": "hotkey", "text": "^win$", "to": "s_again"}]},
+    "s_none": {"image": "s_none.png"},
+    "s_chrome": {"image": "s_chrome.png", "on": [{"do": "hotkey", "text": "^enter$", "to": "opening", "delay_ms": 150}]},
+    "opening": {"image": "desktop.png", "window": "desktop", "then": {"to": "browser", "after_ms": 900}, "on": [{"do": "hotkey", "text": "^win$", "to": "s_again"}]},
+    "s_again": {"image": "start.png", "on": [{"do": "type_text", "text": "chrome|浏览器", "to": "s_chrome_again", "delay_ms": 150}, {"do": "type_text", "to": "s_none", "delay_ms": 150}]},
+    "s_chrome_again": {"image": "s_chrome.png", "on": [{"do": "hotkey", "text": "^enter$", "to": "twice", "delay_ms": 150}]},
+    "browser": {"image": "browser.png", "on": [{"do": "hotkey", "text": "^win$", "to": "s_again"}]},
+    "twice": {"image": "browser_url.png"}
+  }
+}

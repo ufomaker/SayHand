@@ -28,7 +28,7 @@ def packages():
 
 def texts(folder):
     """Licence files of a package, and of the C library it brings along."""
-    for place in [folder, folder / "upstream", folder / "opus"]:
+    for place in [folder, folder / "upstream"]:
         if place.is_dir():
             yield from (f for f in sorted(place.iterdir()) if f.is_file() and f.name.upper().startswith(("LICEN", "COPYING", "NOTICE", "COPYRIGHT")))
 

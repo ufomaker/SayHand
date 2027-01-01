@@ -1,33 +1,42 @@
-//! The microphone is always open, but no model listens to it: this computer notices when somebody speaks, and only then anything leaves it.
-//! What was said is cut at the pauses and written down piece by piece. As long as no task is going on, somebody has to say whether it was
-//! meant for us; the first step is thought about at the same time, and waits for that word. While a task is going on all of it goes to
-//! whoever is at work, as it does with Live. Only DeepSeek is asked for that word. With any other model at work what was said counts as said
-//! to us, and that model sees for itself whether there is anything to do.
+//! The microphone is always open: this computer notices when somebody speaks, and only then anything leaves it. (Only GPT Live gets every sound,
+//! see `listener`.) What was said is cut at the pauses and written down piece by piece, or while it is being said, see `word_by_word`. All of it counts
+//! as said to us: of who has spoken nothing is known but the words, and the model at work sees for itself whether there is anything to do. If
+//! there was nothing several times in a row, people are talking to each other, and it is asked less often.
 use super::*;
+use crate::latency;
 use crate::transcriber::{self, Transcriber};
 use crate::voice::{self, Cut, Gate};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
+/// What comes from whoever hears the user.
+pub enum ListenEv {
+    /// They are ready; it took so long.
+    Up { ms: u64 },
+    /// Something that was said: some letters of a sentence, or all that was said between two pauses. `more`: somebody is speaking already, or
+    /// more is on its way.
+    Words { text: String, began: Instant, ended: Instant, more: bool },
+    /// Somebody speaks, or what they said is not written down yet.
+    Coming(bool),
+    /// Whether words come while they are being said, and not only at the pauses.
+    Letters(bool),
+    /// Nobody has spoken since then, and these are most likely all the words.
+    Pause(Instant),
+    /// It is certain that they are.
+    Closed,
+    /// Something went wrong, but they go on listening.
+    Warn(String),
+    Down { error: Option<String> },
+}
+
 /// A line ends when nobody has spoken for this long.
 pub(super) const LINE_GAP: Duration = Duration::from_millis(900);
-/// The lines before the last one, and our own answers among them, tell what kind of talk it is; older ones say nothing about it any more.
-const LINES: usize = 7;
-const LINES_FOR: Duration = Duration::from_secs(300);
-/// Of a long answer the beginning is enough to know what it was about.
-const ANSWER: usize = 300;
-/// Among people who talk to each other nothing is thought about ahead. That is over so long after the last line that clearly was not for us,
-/// or when we have answered somebody.
-const CHATTER: Duration = Duration::from_secs(60);
+/// So many answers in a row had nothing to do with what was said. One alone is also the answer to half a sentence.
+const TALK: u32 = 3;
+/// After that it is over, whatever was said last.
+const TALK_FOR: Duration = Duration::from_secs(60);
 /// After such a pause the connections may be gone. They are made anew while the first words are still being spoken.
 const COLD: Duration = Duration::from_secs(240);
-/// Something that was said near the microphone, or what we have answered.
-pub(super) struct Line {
-    /// When it ended.
-    pub(super) at: Instant,
-    pub(super) ours: bool,
-    pub(super) text: String,
-}
 
 /// What was said between two pauses, on its way to becoming words.
 struct Piece {
@@ -36,12 +45,13 @@ struct Piece {
     ended: Instant,
     /// The pause after it was one.
     stands: bool,
-    words: Option<Result<String, String>>,
+    words: Option<Result<String, (String, bool)>>,
 }
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
-/// said is written down to its end, otherwise nobody waits for the rest.
-pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
+/// said is written down to its end, otherwise nobody waits for the rest. Returns what is left to do if some of it could not be written down.
+pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) -> Option<Transcript> {
+    let mut fallback = None;
     let (done, mut written) = mpsc::unbounded_channel();
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
@@ -49,7 +59,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
     let (mut told, mut failing) = (false, false);
     // sound that turned out to be no words is no reason to wait for any
     let mut trusted = true;
-    on(ListenEv::Up { ms: 0, sees: false });
+    on(ListenEv::Up { ms: 0 });
     loop {
         tokio::select! {
             c = sound.recv(), if open => {
@@ -74,7 +84,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                                 let mut e = json!({"piece": number, "ms": now.elapsed().as_millis() as u64, "after": ended.elapsed().as_millis() as u64, "seconds": sound.len() as f64 / audio::RATE as f64, "by": by.name()});
                                 match &words {
                                     Ok(t) => e["text"] = log.private(t),
-                                    Err(why) => e["error"] = json!(why),
+                                    Err((why, _)) => e["error"] = json!(why),
                                 }
                                 log.ev("written_down", e);
                                 let _ = done.send((number, words));
@@ -101,7 +111,13 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                     told = speaking || !pieces.is_empty();
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });
                 }
-                Some(Err(e)) => {
+                Some(Err((e, timed_out))) => {
+                    // Only the HTTP status from the transcriber counts, not numbers in the reply.
+                    if e.starts_with("HTTP 401 ") || e.starts_with("HTTP 402 ") {
+                        fallback = Some(Transcript::Refused(e.clone()));
+                    } else if timed_out && fallback.is_none() {
+                        fallback = Some(Transcript::TryWhole { retry: false });
+                    }
                     // once is enough until it works again
                     if !std::mem::replace(&mut failing, true) {
                         on(ListenEv::Warn(crate::ui::t(format!("这句话没能转成文字：{e}"), format!("Could not write that down: {e}"))));
@@ -111,7 +127,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
             }
         }
         if !open && pieces.is_empty() {
-            return;
+            return fallback;
         }
         let more = trusted && (speaking || !pieces.is_empty());
         if more != std::mem::replace(&mut told, more) {
@@ -130,11 +146,20 @@ pub struct SoFar {
     pub(super) more: bool,
 }
 
+/// What has become of what was said while the key was held.
+pub(super) enum Transcript {
+    Words(String),
+    /// Not all of it is known, so the whole recording is to be written down. `retry`: more than once if need be.
+    TryWhole { retry: bool },
+    /// The key or the money is not accepted, and would not be for the whole recording either.
+    Refused(String),
+}
+
 /// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come,
-/// and `coming` whether somebody speaks. None: part of it could not be written down.
-pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
+/// and `coming` whether somebody speaks.
+pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, gate: Gate, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Transcript {
     let all = Mutex::new((vec![], true));
-    listen(by, sound, Gate::held(), ledger, log, |e| match e {
+    let fallback = listen(by, sound, gate, ledger, log, |e| match e {
         ListenEv::Words { text, ended, more, .. } => {
             let words = {
                 let mut all = all.lock().unwrap();
@@ -151,50 +176,51 @@ pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<V
     })
     .await;
     let (all, went) = all.into_inner().unwrap();
-    went.then(|| transcriber::join(&all))
-}
-
-/// Everything else goes by what Live says and its `gate`. So what is at the line here is at that one there, and nothing and certainty stay what
-/// they are.
-fn as_live_says(p: f64, line: f64, gate: f64) -> f64 {
-    match p >= line {
-        true if line < 1.0 => gate + (p - line) / (1.0 - line) * (1.0 - gate),
-        true => 1.0,
-        false => p / line * gate,
+    match fallback {
+        Some(action) => action,
+        None if went && !all.is_empty() => Transcript::Words(transcriber::join(&all)),
+        None => Transcript::TryWhole { retry: true },
     }
 }
 
-/// Whether what was said is meant for us, and whether it is enough to begin with.
-pub struct Meant {
-    pub(super) task: u64,
-    /// So much had been heard by then.
-    pub(super) heard: usize,
-    pub(super) again: bool,
-    /// The model at work has seen them already and found nothing to do, see `judge_afterwards`.
-    pub(super) aside: bool,
-    pub(super) ms: u64,
-    pub(super) meant: Result<f64, String>,
-    pub(super) clear: bool,
-}
-
-impl Agent {
-    /// The microphone is open, and no model listens to it.
-    pub(super) fn open_mic(&self) -> bool {
-        !self.quiet && matches!(self.hearing, Hearing::Open(_))
-    }
-
-    /// There is nobody to connect to, only something to get ready.
-    pub(super) fn open_ears(&mut self, id: u64, sound: mpsc::UnboundedReceiver<Vec<i16>>) {
-        let Hearing::Open(by) = &self.hearing else { return };
-        self.fresh = self.opts.sim.is_none().then(Instant::now);
-        (self.coming, self.chatter, self.warmed) = (false, None, Instant::now());
-        self.lines.clear();
-        let (by, ledger, log, tx) = (by.clone(), self.ledger.clone(), self.log.clone(), self.tx.clone());
+impl Ears {
+    /// Write down everything that is said, until the microphone is closed. True: the words come while they are being said, and not only at the
+    /// pauses. `respond`: so long after a voice what was said counts as all of it.
+    pub fn listen(self, sound: mpsc::UnboundedReceiver<Vec<i16>>, respond: Duration, ledger: Ledger, log: Log, on: impl Fn(ListenEv) + Send + Sync + 'static) -> bool {
+        let by = match self {
+            Self::Live(l) => {
+                tokio::spawn(l.listen(sound, respond, ledger, log, on));
+                return true;
+            }
+            Self::Writer(by) => by,
+        };
+        if let Some(w) = by.word_by_word(&ledger) {
+            tokio::spawn(word_by_word::listen(by, w, sound, respond, ledger, log, on));
+            return true;
+        }
         tokio::spawn({
             let by = by.clone();
             async move { by.warm().await }
         });
-        tokio::spawn(listen(by, sound, Gate::default(), ledger, log, move |e| drop(tx.send(Ev::Listen(id, e)))));
+        tokio::spawn(listen(by, sound, Gate::open(respond), ledger, log, on));
+        false
+    }
+}
+
+impl Agent {
+    /// The microphone is open all the time.
+    pub(super) fn open_mic(&self) -> bool {
+        !self.quiet && matches!(self.hearing, Hearing::Open(_))
+    }
+
+    pub(super) fn open_ears(&mut self, id: u64, sound: mpsc::UnboundedReceiver<Vec<i16>>) {
+        let Hearing::Open(ears) = &self.hearing else { return };
+        let ears = ears.clone();
+        self.fresh = self.opts.sim.is_none().then(Instant::now);
+        (self.coming, self.warmed) = (false, Instant::now());
+        let tx = self.tx.clone();
+        (self.written, self.talk) = (true, Talked::new());
+        self.letters = ears.listen(sound, self.cfg.live.respond(), self.ledger.clone(), self.log.clone(), move |e| drop(tx.send(Ev::Listen(id, e))));
     }
 
     /// Somebody speaks, or what they said is on its way; or that is over.
@@ -206,11 +232,18 @@ impl Agent {
         }
         let now = Instant::now();
         self.last_voice = now;
-        if let Hearing::Open(by) = &self.hearing
+        if let Hearing::Open(ears) = &self.hearing
             && now - self.warmed > COLD
         {
-            let (by, vision) = (by.clone(), self.vision.clone());
-            tokio::spawn(async move { tokio::join!(by.warm(), vision.warm()) });
+            let (ears, vision) = (ears.clone(), self.vision.clone());
+            tokio::spawn(async move {
+                let writer = async {
+                    if let Ears::Writer(by) = &ears {
+                        by.warm().await
+                    }
+                };
+                tokio::join!(writer, vision.warm())
+            });
         }
         self.warmed = now;
     }
@@ -218,188 +251,90 @@ impl Agent {
     /// This was said a moment ago: writing it down takes longer than saying it. `more`: more is on its way.
     pub(super) fn on_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool) {
         self.coming = more;
+        if latency::was_aside(began) {
+            return;
+        }
         // whoever has stopped everything did not mean what they had said before that; what they say from then on counts
         if began + DEAF < self.deaf_until {
             return;
         }
         let gap = began.saturating_duration_since(self.task.last_heard) > LINE_GAP;
+        let goes_on = self.word_by_word() && self.sentence.replace(began) == Some(began);
         let letters = |c: Option<char>| c.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
         let between = match self.task.heard.chars().last() {
             None => "",
             Some(_) if gap => "\n",
+            _ if goes_on => "",
+            // GPT Live writes one text all the time, with everything that belongs between the sentences
+            _ if matches!(self.hearing, Hearing::Open(Ears::Live(_))) => "",
+            // whoever else writes along has not said yet how the one before ends
+            Some(c) if self.word_by_word() && c.is_alphanumeric() && !c.is_ascii() => "，",
             last => if letters(last) && letters(text.chars().next()) { " " } else { "" },
         };
-        self.log_line(text, began, ended);
+        // a sentence that begins on a line of its own needs no gap before it
+        let text = if between == "\n" || self.task.heard.is_empty() { text.trim_start() } else { text };
         let since_audio = self.log.since_audio().unwrap_or_default().saturating_sub(ended.elapsed());
         self.monitor.heard(&format!("{}{text}", between.trim_matches('\n')), Instant::now());
+        // what was said earlier in the same sentence is not counted once more
+        let began = if goes_on { began.max(self.task.last_heard).min(ended) } else { began };
         self.take_down(&format!("{between}{text}"), began, ended, since_audio.as_millis() as u64);
+        if self.word_by_word() {
+            return self.on_letters();
+        }
         self.task.open = more;
         // it is in the hands of whoever is at work, who sees it at the next look: the pause is long enough by the time the words are here
         if self.open() && self.confirm.is_none() && self.paused.is_none() {
-            self.monitor.for_us = Some(true);
-            self.announce();
+            return self.announce();
+        }
+        // whoever is not talking to us says a lot. The look after a longer pause is enough for that
+        if self.among_others() {
+            self.task.for_us = true;
+        } else {
+            self.said_to_us(true);
+        }
+    }
+
+    /// The model at work had nothing to do with what was said lately, and that several times.
+    pub(super) fn among_others(&self) -> bool {
+        self.open_mic() && self.talk.times >= TALK && self.talk.at.elapsed() < TALK_FOR
+    }
+
+    /// The model has answered to all the words up to `heard`. `vain`: there was nothing to do for us.
+    pub(super) fn was_for_us(&mut self, id: u64, heard: (u64, usize), vain: bool, usd: f64) {
+        self.keeps_still = vain && self.task.lasting;
+        let new = heard.0 != self.talk.heard.0 || heard.1 > self.talk.heard.1;
+        // there may well be something to do with the whole sentence, if not with its beginning
+        let half = heard.0 == self.task.id && heard.1 < self.task.heard.len();
+        if !self.open_mic() || vain && (!new || half) {
             return;
         }
-        self.judge(false);
-    }
-
-    fn log_line(&mut self, text: &str, began: Instant, ended: Instant) {
-        match self.lines.back_mut().filter(|l| !l.ours && began.saturating_duration_since(l.at) <= LINE_GAP) {
-            Some(l) => {
-                l.at = ended;
-                l.text += text;
-            }
-            None => self.add_line(Line { at: ended, ours: false, text: text.into() }),
-        }
-    }
-
-    /// What is said right after an answer is mostly about it, and does not make sense to anybody who does not know it.
-    pub(super) fn we_said(&mut self, text: &str) {
-        if self.open_mic() {
-            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ANSWER).collect();
-            self.add_line(Line { at: Instant::now(), ours: true, text });
-            self.chatter = None;
-        }
-    }
-
-    fn add_line(&mut self, line: Line) {
-        self.lines.retain(|l| l.at.elapsed() < LINES_FOR);
-        self.lines.push_back(line);
-        while self.lines.len() > LINES {
-            self.lines.pop_front();
-        }
-    }
-
-    /// The last line that was said to us or to others, and what came before it.
-    pub(super) fn last_line(&self) -> Option<(String, String)> {
-        let last = self.lines.iter().rposition(|l| !l.ours)?;
-        let before = self.lines.iter().take(last).map(|l| format!("{}：{}\n", if l.ours { "助手" } else { "听到" }, l.text)).collect();
-        Some((before, self.lines[last].text.clone()))
-    }
-
-    /// Only DeepSeek is asked that on the side: it costs next to nothing there and is known within half a second.
-    pub(super) fn asks_who_is_meant(&self) -> bool {
-        self.cfg.provider.api == crate::config::Api::DeepSeek
-    }
-
-    /// Ask whether the last line is meant for us. `again`: the first answer did not come.
-    fn judge(&mut self, again: bool) {
-        if !self.asks_who_is_meant() {
-            // Of who has spoken nothing is known but the words, so they count as the user's. Whether there is anything to do is for the
-            // model at work to say, which may as well wait for the rest.
-            return self.on_decision(1.0, 1.0);
-        }
-        let Some((before, last)) = self.last_line() else { return };
-        let hold = || self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
-        let Some(meant) = hold() else { return };
-        // whoever has stopped speaking has said all of it
-        let still = if self.coming { hold() } else { None };
-        let (vision, tx, task, heard) = (self.vision.clone(), self.tx.clone(), self.task.id, self.task.heard.len());
-        tokio::spawn(async move {
-            let t0 = Instant::now();
-            let clear = async {
-                match still {
-                    Some(h) => vision.clear(&last, h).await.unwrap_or(false),
-                    None => true,
-                }
-            };
-            let (meant, clear) = tokio::join!(vision.meant(&before, &last, meant), clear);
-            let _ = tx.send(Ev::Meant(Meant { task, heard, again, aside: false, ms: t0.elapsed().as_millis() as u64, meant, clear }));
-        });
-        if !again {
-            self.ask_ahead();
-        }
-    }
-
-    /// While a task stands by, what is said goes to whoever is at work without such a question. If there was nothing to do, it is asked after all:
-    /// only this tells half a sentence from talk with somebody else. Nobody waits for it.
-    pub(super) fn judge_afterwards(&mut self) {
-        // whoever is still speaking has the next question to come
-        if !self.open_mic() || !self.asks_who_is_meant() || self.coming || !self.stands_by() {
+        // while somebody tells what is to be drawn or written, there is nothing to do with many a sentence
+        let agreed = self.name.is_some() || self.task.lasting;
+        self.talk = Talked { times: if vain && !agreed { self.talk.times + 1 } else { 0 }, at: Instant::now(), heard };
+        if !vain {
             return;
         }
-        let Some((before, last)) = self.last_line() else { return };
-        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0) else { return };
-        let (vision, tx, task, heard) = (self.vision.clone(), self.tx.clone(), self.task.id, self.task.heard.len());
-        tokio::spawn(async move {
-            let t0 = Instant::now();
-            let meant = vision.meant(&before, &last, hold).await;
-            let _ = tx.send(Ev::Meant(Meant { task, heard, again: true, aside: true, ms: t0.elapsed().as_millis() as u64, meant, clear: true }));
-        });
-    }
-
-    /// What to do takes longer to find out than whether it is wanted at all, so both are asked at once. Nothing comes of it before that is
-    /// known.
-    fn ask_ahead(&mut self) {
-        // those do not know all of the words
-        self.drop_flights(|f| f.ahead.is_some());
-        let busy = self.acting.is_some() || self.marking.is_some() || self.paused.is_some() || self.confirm.is_some() || self.flights.values().any(|f| !f.quick);
-        if !self.cfg.provider.ahead || busy || self.chatter.is_some_and(|t| t.elapsed() < CHATTER) || self.picture().is_none() {
-            return;
+        self.log.ev("nothing_to_do", json!({"id": id, "usd": usd, "times": self.talk.times}));
+        if self.task.finished.is_some() {
+            self.in_vain(heard.1);
         }
-        let before = self.counter;
-        self.ask_quick(false);
-        self.ask(AHEAD);
-        self.flights.iter_mut().filter(|(id, _)| **id > before).for_each(|(_, f)| f.ahead = Some(vec![]));
-    }
-
-    pub(super) fn on_meant(&mut self, m: Meant) {
-        let current = m.task == self.task.id && m.heard == self.task.heard.len();
-        self.log.ev("meant", json!({"ms": m.ms, "meant": m.meant.as_ref().ok(), "error": m.meant.as_ref().err(), "clear": m.clear, "aside": m.aside, "current": current, "after": self.task.last_heard.elapsed().as_millis() as u64}));
-        if !current {
-            return; // about these words and those that have come since, somebody else has been asked
-        }
-        if m.aside {
-            let no = m.meant.is_ok_and(|p| p < self.cfg.live.deepseek_gate);
-            if let Some((_, read)) = self.task.idle.filter(|i| no && self.stands_by() && i.1 > self.task.vain.1) {
-                self.in_vain(read);
-            }
-            return;
-        }
-        let p = match m.meant {
-            Ok(p) => p,
-            Err(_) if !m.again => return self.judge(true),
-            Err(e) => {
-                say!("！无法判断这句话是不是对助手说的：{e}");
-                0.0
-            }
-        };
-        let line = self.cfg.live.deepseek_gate;
-        let ours = p >= line;
-        // whoever was nearly understood says it again, and that should not take longer
-        self.chatter = (p < line / 2.0).then(Instant::now);
-        if !ours {
-            self.drop_flights(|f| f.ahead.is_some());
-        }
-        self.on_decision(as_live_says(p, line, self.cfg.live.gate), if m.clear || !self.coming { 1.0 } else { 0.0 });
-    }
-
-    /// The words were for us, so the program they name can be opened.
-    pub(super) fn let_quick_ones_go(&mut self) {
-        let ids: Vec<u64> = self.flights.iter().filter(|(_, f)| f.quick && f.ahead.is_some()).map(|(id, _)| *id).collect();
-        for id in ids {
-            let kept = self.flights.get_mut(&id).and_then(|f| f.ahead.take());
-            for (size, e) in kept.into_iter().flatten() {
-                self.on_model(id, size, e);
-            }
+        // nothing has come of it, so it is no task, and is forgotten after a while
+        if self.among_others() && self.task.steps.is_empty() {
+            self.task.engaged = false;
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// How often in a row there was nothing to do with what was said.
+pub(super) struct Talked {
+    times: u32,
+    at: Instant,
+    /// The task then, and how much of it had been heard.
+    heard: (u64, usize),
+}
 
-    #[test]
-    fn its_line_is_lives_gate() {
-        for (line, gate) in [(0.5, 0.6), (0.9, 0.6), (0.2, 0.8), (0.0, 0.6), (1.0, 0.6)] {
-            let says = |p| as_live_says(p, line, gate);
-            assert!(says(line) >= gate && says(1.0) == 1.0, "{line} {gate}");
-            for n in 0..=100 {
-                let p = n as f64 / 100.0;
-                assert_eq!(says(p) >= gate, p >= line, "{p} {line} {gate}: {}", says(p));
-                assert!((0.0..=1.0).contains(&says(p)) && (n == 0 || says(p) >= says(p - 0.01)), "{p}");
-            }
-        }
+impl Talked {
+    pub(super) fn new() -> Self {
+        Self { times: 0, at: Instant::now(), heard: (0, 0) }
     }
 }

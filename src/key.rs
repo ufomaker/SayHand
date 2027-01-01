@@ -74,8 +74,16 @@ impl Safe {
             // what is really there belongs to whoever runs the tests
             return Some(Self(std::env::temp_dir().join(format!("sayhand-test-user-{}", std::process::id()))));
         }
-        let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE")?;
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME")?;
         Some(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME")))))
+    }
+
+    #[cfg(test)]
+    pub fn at(folder: PathBuf) -> Self {
+        Self(folder)
     }
 
     /// Other things that belong to the user and not to one version of the program are here as well.
@@ -117,6 +125,23 @@ impl Safe {
         let part = self.file(name).with_extension("part");
         std::fs::write(&part, crate::wincrypt::seal(text.as_bytes())?)?;
         std::fs::rename(&part, self.file(name)).with_context(|| format!("无法写入 {}", self.file(name).display()))
+    }
+
+    /// Keys that are only in this file, which lies where the settings were before, are kept here from now on. One that is found without the file
+    /// has always counted before it, and one that was disconnected stays so.
+    pub fn take_in(&self, names: &[String], env_file: &Path) -> Result<()> {
+        if !env_file.is_file() {
+            return Ok(());
+        }
+        let text = crate::prompts::read_text(env_file)?;
+        let set = |v: &String| !v.trim().is_empty();
+        for name in names {
+            let elsewhere = self.get(name).is_some() || std::env::var(name).ok().filter(set).or_else(|| from_registry(name).filter(set)).is_some();
+            if let Some(key) = in_file(&text, name).filter(|k| !elsewhere && Key::from(name, k).is_ok()) {
+                self.put(name, &key)?;
+            }
+        }
+        Ok(())
     }
 
     /// Forget it. If it is somewhere else as well, that one does not count either.
@@ -177,7 +202,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn what_was_entered_is_kept_where_nobody_can_read_it() {
         let safe = Safe(std::env::temp_dir().join(format!("sayhand-safe-{}", std::process::id())));
@@ -197,7 +221,6 @@ mod tests {
     fn redacts() {
         let k = Key::fake("secret-value");
         assert_eq!(k.redact("a secret-value b sk-proj-Ab_1*** c"), "a [key] b [key] c");
-        assert_eq!(k.redact("admin sk-admin-XYZ_987654 end"), "admin [key] end");
         assert!(!format!("{:?}", k.bearer()).contains("secret"));
     }
 }

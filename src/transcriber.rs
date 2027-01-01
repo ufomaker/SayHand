@@ -9,12 +9,12 @@ use crate::ledger::Ledger;
 use crate::log::Log;
 use crate::level_meter::VOICE;
 use crate::hearing::Heard;
-use crate::write_along::Along;
+use crate::write_along::{Along, Writer};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// DeepSeek takes at most 120 seconds at a time. What is longer goes in pieces of at most this many samples.
 const PIECE: usize = 110 * RATE as usize;
@@ -28,11 +28,26 @@ const PAUSE: usize = RATE as usize * 3 / 10;
 const GRAIN: usize = RATE as usize / 50;
 /// So many grains have to be loud enough before anybody has said anything.
 const WORDS: usize = 5;
-const PATIENCE: Duration = Duration::from_secs(40);
 const AGAIN: Duration = Duration::from_millis(600);
 
 /// Quieter than this is always quiet, whatever the room is like.
 const QUIET: f32 = 0.015;
+
+/// Upload and reply share one deadline. At 128 kbit/s, one second of 24 kHz PCM takes three seconds to send.
+fn patience(samples: usize, retry: bool) -> Duration {
+    const MAX_WAIT: Duration = Duration::from_secs(40);
+    // After a piece timed out, the whole recording gets just one chance. Give it the full deadline.
+    if !retry {
+        return MAX_WAIT;
+    }
+    Duration::from_secs_f64(15.0 + 3.0 * samples as f64 / RATE as f64).min(MAX_WAIT)
+}
+
+/// Scoped to this recording or piece, even when its chunks are sent concurrently.
+struct Attempts {
+    retry: bool,
+    timed_out: AtomicBool,
+}
 
 /// Something was said, and nobody has spoken for this long at the end.
 pub fn over(sound: &[i16], long: Duration) -> bool {
@@ -155,13 +170,20 @@ impl Transcriber {
 
     /// The line on which the words come while they are being said, if there is one.
     fn line(&self, ledger: &Ledger) -> Option<&Along> {
-        let open = self.own.as_ref().and_then(|h| h.open(&self.to.model));
-        (open.is_some() || !self.to.streaming_model.is_empty()).then(|| {
-            self.along.get_or_init(|| match open {
-                Some(o) => Along::over(o, json!({}), self.to.usd_per_hour, self.key.clone(), ledger.clone()),
-                None => Along::new(self.to.clone(), self.key.clone(), ledger.clone()),
-            })
-        })
+        let by = self.writer(ledger)?;
+        Some(self.along.get_or_init(|| Along::new(by)))
+    }
+
+    fn writer(&self, ledger: &Ledger) -> Option<Writer> {
+        match self.own.as_ref().and_then(|h| h.open(&self.to.model)) {
+            Some(line) => Some(Writer { line, more: json!({}), usd_per_hour: self.to.usd_per_hour, key: self.key.clone(), ledger: ledger.clone() }),
+            None => (!self.to.streaming_model.is_empty()).then(|| Writer::new(self.to.clone(), self.key.clone(), ledger.clone())),
+        }
+    }
+
+    /// Whoever takes the sound as it comes, one sentence after another over the same line, and sends the words back while they are being said.
+    pub fn word_by_word(&self, ledger: &Ledger) -> Option<Writer> {
+        self.writer(ledger).filter(|w| !w.line.once() && self.failures.load(Ordering::Relaxed) < HOPELESS)
     }
 
     pub fn api(&self) -> crate::config::Api {
@@ -192,15 +214,17 @@ impl Transcriber {
             Some(h) => h.address.strip_prefix("ws").map_or_else(|| h.address.clone(), |rest| format!("http{rest}")),
             None => at(&self.to.url, "models"),
         };
-        let _ = self.http.get(there).send().await;
+        let papers = crate::wire::Talk::begin().papers(&there);
+        let _ = self.http.get(there).headers(papers).send().await;
     }
 
     /// All that was said, in one text. An error means that nothing of it is known, however many pieces came through.
-    pub async fn write_down(&self, sound: &[i16], ledger: &Ledger, log: &Log) -> Result<String> {
+    pub async fn write_down(&self, sound: &[i16], ledger: &Ledger, log: &Log, retry: bool) -> Result<String> {
+        let attempts = Attempts { retry, timed_out: AtomicBool::new(false) };
         let t0 = Instant::now();
         let all = pieces(sound, self.longest());
         let n = all.len();
-        let went = futures_util::future::try_join_all(all.into_iter().map(|p| self.one(p, ledger))).await;
+        let went = futures_util::future::try_join_all(all.into_iter().map(|p| self.one(p, ledger, &attempts))).await;
         let ms = t0.elapsed().as_millis() as u64;
         let seconds = sound.len() as f64 / RATE as f64;
         match went {
@@ -217,11 +241,12 @@ impl Transcriber {
         }
     }
 
-    /// What was said between two pauses, or why that is not known.
-    pub async fn piece(&self, sound: &[i16], ledger: &Ledger) -> Result<String, String> {
+    /// What was said between two pauses. On failure, report whether any attempt timed out.
+    pub async fn piece(&self, sound: &[i16], ledger: &Ledger) -> Result<String, (String, bool)> {
+        let attempts = Attempts { retry: true, timed_out: AtomicBool::new(false) };
         // whoever whispers makes no pauses
-        let all = pieces(sound, self.longest()).into_iter().map(|p| self.one(p, ledger));
-        futures_util::future::try_join_all(all).await.map(|t| join(&t)).map_err(|e| self.key.redact(&format!("{e:#}")))
+        let all = pieces(sound, self.longest()).into_iter().map(|p| self.one(p, ledger, &attempts));
+        futures_util::future::try_join_all(all).await.map(|t| join(&t)).map_err(|e| (self.key.redact(&format!("{e:#}")), attempts.timed_out.load(Ordering::Relaxed)))
     }
 
     /// So many samples at a time.
@@ -233,7 +258,7 @@ impl Transcriber {
         }
     }
 
-    async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
+    async fn one(&self, sound: &[i16], ledger: &Ledger, attempts: &Attempts) -> Result<String> {
         if self.own.as_ref().is_some_and(|h| h.open(&self.to.model).is_some())
             && let Some(line) = self.line(ledger)
         {
@@ -247,18 +272,25 @@ impl Transcriber {
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
             if let Some(h) = &self.own {
                 let key = self.key.bearer();
-                let asked = crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), &self.to.languages, sound);
-                return tokio::time::timeout(PATIENCE, asked).await.context("请求超时")?;
+                return crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), &self.to.languages, sound).await;
             }
-            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body.clone()).send();
-            let r = tokio::time::timeout(PATIENCE, r).await.context("请求超时")??;
-            Ok((r.status(), tokio::time::timeout(PATIENCE, r.text()).await.context("回答中断")??))
+            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body.clone()).send().await?;
+            Ok((r.status(), r.text().await.context("回答中断")?))
         };
-        let mut got = ask().await;
+        let attempt = async || {
+            let result = tokio::time::timeout(patience(sound.len(), attempts.retry), ask()).await.context("请求超时").and_then(|r| r);
+            if let Err(e) = &result
+                && (e.is::<tokio::time::error::Elapsed>() || e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
+            {
+                attempts.timed_out.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let mut got = attempt().await;
         // a busy service or a lost connection may be over in a moment; anything else would only fail again
-        if got.as_ref().map_or(true, |(s, _)| s.is_server_error() || s.as_u16() == 429) {
+        if attempts.retry && got.as_ref().map_or(true, |(s, _)| s.is_server_error() || s.as_u16() == 429) {
             tokio::time::sleep(AGAIN).await;
-            got = ask().await;
+            got = attempt().await;
         }
         let (status, answer) = got?;
         if !status.is_success() {
@@ -330,6 +362,11 @@ pub mod tests {
                     } else {
                         (200, "{}".into())
                     };
+                    // Status zero keeps the connection open until the client times out.
+                    if answer.0 == 0 {
+                        let _ = s.read(&mut [0]).await;
+                        return;
+                    }
                     let _ = s.write_all(format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.0, answer.1.len(), answer.1).as_bytes()).await;
                 });
             }
@@ -357,6 +394,19 @@ pub mod tests {
         let dir = std::env::temp_dir().join(format!("sayhand-transcriber-{name}-{}", std::process::id()));
         let log = Log::open(&dir, false).unwrap();
         Desk { ledger: Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default()).unwrap(), log, dir }
+    }
+
+    #[test]
+    fn uploads_get_more_time_for_longer_recordings() {
+        assert_eq!(patience(S, true), Duration::from_secs(18));
+        assert_eq!(patience(8 * S, true), Duration::from_secs(39));
+        assert_eq!(patience(90 * S, true), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn the_single_fallback_after_a_timeout_gets_the_full_deadline() {
+        assert_eq!(patience(S, false), Duration::from_secs(40));
+        assert_eq!(patience(90 * S, false), Duration::from_secs(40));
     }
 
     #[test]
@@ -411,9 +461,9 @@ pub mod tests {
         let own = Heard { address: format!("{url}/v1/chat/completions"), way: Way::Message, ms: 300 };
         let t = Transcriber::new(to(Api::Custom, &format!("{url}/v1")), Key::fake("k")).unwrap().by(Some(own));
         assert!(t.along(&d.ledger).is_none(), "it writes nothing down before all of it is there");
-        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本。");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap(), "打开记事本。");
         // whatever is longer goes in shorter pieces than to a service that is known
-        t.write_down(&speech(70.0), &d.ledger, &d.log).await.unwrap();
+        t.write_down(&speech(70.0), &d.ledger, &d.log, true).await.unwrap();
         let asked = asked.lock().unwrap();
         assert!(asked.len() == 3 && asked.iter().all(|a| a.path == "/v1/chat/completions" && a.body["model"] == "m1"), "{}", asked.len());
         assert!(asked[0].body["messages"].to_string().contains("input_audio"));
@@ -428,7 +478,7 @@ pub mod tests {
         let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
         let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
         assert!(t.along(&d.ledger).is_none(), "it writes nothing down before all of it is there");
-        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "请帮我打开记事本。");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap(), "请帮我打开记事本。");
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].path, "/api/v1/services/aigc/multimodal-generation/generation");
@@ -449,12 +499,12 @@ pub mod tests {
         .await;
         let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
         let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
-        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "好");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap(), "好");
         assert_eq!(asked.lock().unwrap().len(), 2, "asked again after the busy answer");
         let (url, _) = service(|_| (401, "application/json", json!({"error": {"message": "bad key secret-key"}}).to_string())).await;
         let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
         let t = Transcriber::new(to(Api::Custom, &url), Key::fake("secret-key")).unwrap().by(Some(own));
-        let e = format!("{:#}", t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap_err());
+        let e = format!("{:#}", t.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap_err());
         assert!(e.contains("401") && e.contains("[key]") && !e.contains("secret-key"), "{e}");
     }
 
@@ -464,7 +514,7 @@ pub mod tests {
         let (url, mut got) = stand_in(|_, _| (200, r#"{"request_id":"1","text":" 打开记事本。 ","duration_ms":1000}"#.into())).await;
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("secret-key")).unwrap();
         let sound = speech(1.0);
-        assert_eq!(s.write_down(&sound, &d.ledger, &d.log).await.unwrap(), "打开记事本。");
+        assert_eq!(s.write_down(&sound, &d.ledger, &d.log, true).await.unwrap(), "打开记事本。");
         let q = got.recv().await.unwrap();
         assert!(q.head.starts_with("post /v1/tools/asr ") && q.head.contains("authorization: bearer secret-key"), "{}", q.head);
         assert_eq!((q.fields.matches("form-data").count(), q.samples), (1, sound), "{}", q.fields);
@@ -476,7 +526,7 @@ pub mod tests {
         let d = desk("openai");
         let (url, mut got) = stand_in(|_, _| (200, r#"{"text":"打开记事本"}"#.into())).await;
         let s = Transcriber::new(to(Api::OpenAi, &url), Key::fake("k")).unwrap();
-        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本");
+        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap(), "打开记事本");
         let q = got.recv().await.unwrap();
         assert!(q.head.starts_with("post /audio/transcriptions "), "{}", q.head);
         for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"languages[]\"\r\n\r\nzh\r\n", "name=\"languages[]\"\r\n\r\nen\r\n", "name=\"keywords[]\"\r\n\r\n记事本\r\n"] {
@@ -498,7 +548,7 @@ pub mod tests {
         // so that each piece begins with its number: the cut lies in the middle of the quiet place
         let first: Vec<i16> = pieces(&sound, PIECE).iter().map(|p| p[0]).collect();
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("k")).unwrap();
-        let t = s.write_down(&sound, &d.ledger, &d.log).await.unwrap();
+        let t = s.write_down(&sound, &d.ledger, &d.log, true).await.unwrap();
         assert_eq!(t, first.iter().map(|n| format!("第{n}段。")).collect::<String>());
         assert_eq!(first.len(), 3);
         assert!((d.ledger.spent().0 - sound.len() as f64 / S as f64 / 1000.0).abs() < 1e-6);
@@ -509,10 +559,10 @@ pub mod tests {
         let d = desk("busy");
         let (url, _got) = stand_in(|n, _| if n == 0 { (503, "busy".into()) } else { (200, r#"{"text":"好"}"#.into()) }).await;
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("k")).unwrap();
-        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "好");
+        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap(), "好");
         let (url, mut got) = stand_in(|_, _| (401, "bad key secret-key".into())).await;
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("secret-key")).unwrap();
-        let e = format!("{:#}", s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap_err());
+        let e = format!("{:#}", s.write_down(&speech(1.0), &d.ledger, &d.log, true).await.unwrap_err());
         assert!(e.contains("401") && e.contains("[key]") && !e.contains("secret-key"), "{e}");
         assert!(got.recv().await.is_some() && got.try_recv().is_err(), "asked once");
     }

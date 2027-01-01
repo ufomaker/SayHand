@@ -13,42 +13,70 @@ pub fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed) > 0
 }
 
+pub fn has_keys() -> bool {
+    is_open()
+}
+
+pub fn may_come() -> bool {
+    true
+}
+
+pub fn menu_opens() {}
+
+pub fn menu_at(_x: i32, _y: i32) -> bool {
+    false
+}
+
 const FULL: f32 = 0.67;
 const EMPTY: f32 = 0.45;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
-    pub long: bool,
+    pub wide: i32,
     pub rows: u32,
     pub row: i32,
 }
 
-#[derive(Clone, Copy)]
-pub struct Sizes {
-    pub short: i32,
-    pub long: i32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub wide: i32,
+    pub font: f32,
     pub rows: u32,
+}
+
+#[derive(Clone)]
+pub struct Sizes {
+    pub all: Vec<Size>,
+    pub below: i32,
 }
 
 impl Sizes {
     #[allow(dead_code)]
     fn wide(&self, long: bool) -> i32 {
-        if long { self.long } else { self.short }
+        if long {
+            self.all.last().map_or(290, |s| s.wide)
+        } else {
+            self.all.first().map_or(112, |s| s.wide)
+        }
     }
 
     #[allow(dead_code)]
     fn long(&self, widest: i32, several: bool, was: bool) -> bool {
-        several || widest as f32 > self.short as f32 * if was { EMPTY } else { FULL }
+        let short = self.all.first().map_or(112, |s| s.wide);
+        several || widest as f32 > short as f32 * if was { EMPTY } else { FULL }
     }
 }
 
 pub enum Said {
     Room(Room),
+    Begun,
     Line(Option<String>),
 }
 
 struct CallbackCtx {
     on: std::sync::Mutex<Box<dyn Fn(Said) + Send>>,
+    short_w: i32,
+    long_w: i32,
     finished: AtomicBool,
 }
 
@@ -57,8 +85,9 @@ extern "C" fn on_room(ctx: *mut c_void, long_mode: bool, rows: u32, row_h: i32) 
         return;
     }
     let c = unsafe { &*(ctx as *const CallbackCtx) };
+    let wide = if long_mode { c.long_w } else { c.short_w };
     if let Ok(f) = c.on.lock() {
-        f(Said::Room(Room { long: long_mode, rows, row: row_h }));
+        f(Said::Room(Room { wide, rows, row: row_h }));
     }
 }
 
@@ -121,10 +150,15 @@ impl Drop for TypeBox {
     }
 }
 
-pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static) -> Result<(TypeBox, Room)> {
+pub fn open(at: (i32, i32), sizes: Sizes, hint: &str, on: impl Fn(Said) + Send + 'static) -> Result<(TypeBox, Room)> {
     let hint_c = CString::new(hint.replace('\0', "")).unwrap_or_default();
+    let first = sizes.all.first().copied().unwrap_or(Size { wide: 112, font: 14.0, rows: 1 });
+    let last = sizes.all.last().copied().unwrap_or(first);
+    let max_rows = sizes.all.iter().map(|s| s.rows).max().unwrap_or(5).max(1);
     let ctx = Arc::new(CallbackCtx {
         on: std::sync::Mutex::new(Box::new(on)),
+        short_w: first.wide,
+        long_w: last.wide,
         finished: AtomicBool::new(false),
     });
     let mut row_h = 0i32;
@@ -133,10 +167,10 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
         ui_bridge::sh_typebox_open(
             at.0,
             at.1,
-            sizes.short,
-            sizes.long,
-            sizes.rows,
-            font,
+            first.wide,
+            last.wide,
+            max_rows,
+            first.font,
             hint_c.as_ptr(),
             on_room,
             on_done,
@@ -148,7 +182,7 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
         OPEN.fetch_sub(1, Ordering::Relaxed);
         anyhow::bail!("无法打开 macOS 输入框");
     }
-    let room = Room { long: false, rows: 1, row: row_h.max(1) };
+    let room = Room { wide: first.wide, rows: 1, row: row_h.max(1) };
     Ok((TypeBox { ptr, ctx, at: Cell::default() }, room))
 }
 
@@ -158,7 +192,13 @@ mod tests {
 
     #[test]
     fn it_gets_long_in_time_and_does_not_flutter() {
-        let s = Sizes { short: 112, long: 290, rows: 5 };
+        let s = Sizes {
+            all: vec![
+                Size { wide: 112, font: 14.0, rows: 1 },
+                Size { wide: 290, font: 14.0, rows: 5 },
+            ],
+            below: 120,
+        };
         assert!(!s.long(74, false, false) && s.long(76, false, false), "two thirds");
         assert!(s.long(60, false, true) && !s.long(49, false, true), "taking one letter back changes nothing");
         assert!(s.long(10, true, false), "two lines are never narrow");

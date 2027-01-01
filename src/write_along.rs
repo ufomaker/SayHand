@@ -26,9 +26,9 @@ const BEFORE: usize = RATE as usize * 3 / 10;
 /// Of the silence before the first word no more than this is kept.
 const SILENCE: usize = RATE as usize * 3;
 /// Nobody answers for so long: the connection is dead, whatever it looks like.
-const PING_EVERY: Duration = Duration::from_secs(15);
+pub const PING_EVERY: Duration = Duration::from_secs(15);
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Order {
     sound: mpsc::UnboundedReceiver<Vec<i16>>,
@@ -52,24 +52,9 @@ pub struct Along {
 }
 
 impl Along {
-    pub fn new(to: Transcribe, key: Key, ledger: Ledger) -> Self {
-        let line = Open { way: Way::Line, address: at(&to.url, "realtime").replacen("http", "ws", 1), model: to.streaming_model.clone() };
-        let mut more = json!({"delay": to.streaming_delay});
-        if !to.languages.is_empty() {
-            more["languages"] = json!(to.languages);
-        }
-        // one with a line break or such brackets would have the whole session refused
-        let names: Vec<_> = to.keywords.iter().filter(|k| !k.trim().is_empty() && !k.contains(['<', '>', '\r', '\n'])).collect();
-        if !names.is_empty() {
-            more["keywords"] = json!(names);
-        }
-        Self::over(line, more, to.streaming_usd_per_hour, key, ledger)
-    }
-
-    /// The same over any other line. `more`: what else the model is to know.
-    pub fn over(line: Open, more: Value, usd_per_hour: f64, key: Key, ledger: Ledger) -> Self {
+    pub fn new(by: Writer) -> Self {
         let (orders, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker { line, more, usd_per_hour, key, ledger }.run(rx));
+        tokio::spawn(by.run(rx));
         Self { orders }
     }
 
@@ -86,15 +71,37 @@ impl Along {
     }
 }
 
-struct Worker {
-    line: Open,
-    more: Value,
-    usd_per_hour: f64,
-    key: Key,
-    ledger: Ledger,
+/// Who writes it down, and what it takes to get a line to them.
+#[derive(Clone)]
+pub struct Writer {
+    pub line: Open,
+    /// What else the model is to know.
+    pub more: Value,
+    pub usd_per_hour: f64,
+    pub key: Key,
+    pub ledger: Ledger,
 }
 
-impl Worker {
+impl Writer {
+    pub fn new(to: Transcribe, key: Key, ledger: Ledger) -> Self {
+        let line = Open { way: Way::Line, address: at(&to.url, "realtime").replacen("http", "ws", 1), model: to.streaming_model.clone() };
+        let mut more = json!({"delay": to.streaming_delay});
+        if !to.languages.is_empty() {
+            more["languages"] = json!(to.languages);
+        }
+        // one with a line break or such brackets would have the whole session refused
+        let names: Vec<_> = to.keywords.iter().filter(|k| !k.trim().is_empty() && !k.contains(['<', '>', '\r', '\n'])).collect();
+        if !names.is_empty() {
+            more["keywords"] = json!(names);
+        }
+        Self { line, more, usd_per_hour: to.streaming_usd_per_hour, key, ledger }
+    }
+
+    /// So much sound has been written down.
+    pub fn charge(&self, seconds: f64) {
+        self.ledger.charge("transcribe", seconds / 3600.0 * self.usd_per_hour, json!({"model": self.line.model, "seconds": seconds}));
+    }
+
     async fn run(self, mut orders: mpsc::UnboundedReceiver<Option<Order>>) {
         let (mut line, mut last): (Option<Socket>, Option<Instant>) = (None, None);
         loop {
@@ -135,7 +142,7 @@ impl Worker {
                 _ = done.closed() => None,
             };
             if seconds > 0.0 {
-                self.ledger.charge("transcribe", seconds / 3600.0 * self.usd_per_hour, json!({"model": self.line.model, "seconds": seconds}));
+                self.charge(seconds);
             }
             let went = matches!(said, Some(Ok(_)));
             if !went || self.line.once() {
@@ -151,7 +158,7 @@ impl Worker {
         }
     }
 
-    async fn connect(&self) -> Result<Socket> {
+    pub async fn connect(&self) -> Result<Socket> {
         let req = self.line.request(Some(&self.key.bearer()))?;
         let (mut ws, _) = tokio::time::timeout(CONNECT, crate::proxy::connect(req)).await.context("连接超时")?.context("连接失败")?;
         ws.send(Message::text(self.line.opening(self.more.clone()).to_string())).await?;
@@ -203,7 +210,8 @@ impl Worker {
                 _ = tokio::time::sleep_until((ended.unwrap_or_else(Instant::now) + LAST_WORDS).into()), if ended.is_some() => bail!("最后几个字没有等到"),
             };
             match self.line.told(&e, &mut words) {
-                Told::SoFar(words) if ended.is_none() => so_far(words),
+                // also after the key was let go: they are there half a second before it is certain that they were all
+                Told::SoFar(words) => so_far(words),
                 Told::Item(i) => item = Some(i).filter(|i| !i.is_empty()),
                 Told::All(text) if ended.is_some() && item.as_deref().is_none_or(|i| e["item_id"] == i) => {
                     let was = Some(words.trim().to_string()).filter(|w| *w != text);
@@ -322,7 +330,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default()).unwrap();
         let to = Transcribe { streaming_model: "m-live".into(), ..to(Api::OpenAi, url) };
-        Desk { along: Along::new(to, Key::fake("secret-key"), ledger.clone()), ledger, dir, so_far: Arc::default() }
+        Desk { along: Along::new(Writer::new(to, Key::fake("secret-key"), ledger.clone())), ledger, dir, so_far: Arc::default() }
     }
 
     impl Desk {
@@ -371,7 +379,7 @@ mod tests {
         let (url, mut got) = pretend(|_| None).await;
         let mut d = desk("once", &url);
         let line = Open { way: Way::AliLine, address: url.replacen("http", "ws", 1), model: "asr-rt".into() };
-        d.along = Along::over(line, json!({}), 3.6, Key::fake("secret-key"), d.ledger.clone());
+        d.along = Along::new(Writer { line, more: json!({}), usd_per_hour: 3.6, key: Key::fake("secret-key"), ledger: d.ledger.clone() });
         assert!(d.say(vec![speech(0.5), speech(0.5)]).await.unwrap().text.starts_with("字"));
         let second = d.say(vec![speech(1.0)]).await.unwrap();
         assert!(second.text.ends_with('。'));

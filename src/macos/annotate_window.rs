@@ -38,7 +38,7 @@ impl D2 {
                     let flat: Vec<f32> = points.iter().flat_map(|&(x, y)| [x, y]).collect();
                     pts_store.push(flat);
                 }
-                Draw::Text { text, .. } | Draw::Writing { text, .. } => {
+                Draw::Text { text, .. } | Draw::Words { text, .. } => {
                     cstr_store.push(CString::new(text.replace('\0', "")).unwrap_or_default());
                 }
                 Draw::Fill { .. } => {}
@@ -141,16 +141,19 @@ impl D2 {
                         text: s.as_ptr(),
                     });
                 }
-                Draw::Writing { area: [x0, y0, x1, y1], text: _, font, pad, color, plate, alpha, shown, soft, dot } => {
+                Draw::Words { text: _, at, font, wide, color, plate, alpha, upto: _, ball: _ } => {
                     let s = &cstr_store[si];
                     si += 1;
-                    let (has_plate, pr, pg, pb) = plate.map_or((false, 0, 0, 0), |c| (true, c.0, c.1, c.2));
+                    let (x0, y0, x1, y1, has_plate, pr, pg, pb, pad_x, pad_y) = match plate {
+                        Some(p) => (p.rect[0], p.rect[1], p.rect[2], p.rect[3], true, p.color.0, p.color.1, p.color.2, (at.0 - p.rect[0]).max(0.0), (at.1 - p.rect[1]).max(0.0)),
+                        None => (at.0, at.1, at.0 + wide, area[3].max(at.1 + font * 1.6), false, 0, 0, 0, 0.0, 0.0),
+                    };
                     cmds.push(ShDrawCmd {
-                        kind: 4,
-                        x0: *x0,
-                        y0: *y0,
-                        x1: *x1,
-                        y1: *y1,
+                        kind: 3,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
                         width: 0.0,
                         r: color.0,
                         g: color.1,
@@ -158,16 +161,16 @@ impl D2 {
                         alpha: *alpha,
                         ellipse: false,
                         font: *font,
-                        pad_x: pad.0,
-                        pad_y: pad.1,
+                        pad_x,
+                        pad_y,
                         center: false,
                         has_plate,
                         plate_r: pr,
                         plate_g: pg,
                         plate_b: pb,
-                        shown: *shown,
-                        soft: *soft,
-                        dot: *dot,
+                        shown: 0.0,
+                        soft: 0.0,
+                        dot: 0.0,
                         points: std::ptr::null(),
                         point_count: 0,
                         text: s.as_ptr(),

@@ -7,6 +7,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Vision/Vision.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
@@ -1158,4 +1159,101 @@ void sh_tap_stop(uintptr_t run_loop_ptr) {
     CFRunLoopRef rl = (CFRunLoopRef)run_loop_ptr;
     CFRunLoopStop(rl);
     CFRunLoopWakeUp(rl);
+}
+
+// Local Apple Vision OCR over a tightly-packed BGRA image.
+// Returns a malloc'd UTF-8 JSON array of lines:
+//   [[{"text":"...","x0":...,"y0":...,"x1":...,"y1":...}, ...], ...]
+// Caller must free via `sh_free_cstr`.
+char *sh_vision_ocr_bgra(const uint8_t *bgra, uint32_t w, uint32_t h) {
+    if (!bgra || w == 0 || h == 0) {
+        return NULL;
+    }
+    @autoreleasepool {
+        size_t bytes_per_row = (size_t)w * 4;
+        size_t total = bytes_per_row * (size_t)h;
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, bgra, (CFIndex)total);
+        if (!data) {
+            return NULL;
+        }
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+        CGImageRef img = CGImageCreate(w, h, 8, 32, bytes_per_row, cs, info, provider, NULL, false, kCGRenderingIntentDefault);
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        CFRelease(data);
+        if (!img) {
+            return NULL;
+        }
+
+        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = NO;
+        req.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+        NSError *err = nil;
+        BOOL ok = [handler performRequests:@[req] error:&err];
+        CGImageRelease(img);
+        if (!ok || !req.results) {
+            return NULL;
+        }
+
+        NSMutableArray *lines = [NSMutableArray arrayWithCapacity:req.results.count];
+        for (VNRecognizedTextObservation *obs in req.results) {
+            VNRecognizedText *cand = [obs topCandidates:1].firstObject;
+            NSString *str = cand.string;
+            if (!cand || str.length == 0) {
+                continue;
+            }
+            NSMutableArray *words = [NSMutableArray array];
+            __block NSRange pendingRange = NSMakeRange(0, 0);
+            [str enumerateSubstringsInRange:NSMakeRange(0, str.length)
+                                    options:NSStringEnumerationByComposedCharacterSequences
+                                 usingBlock:^(NSString *sub, NSRange subRange, NSRange enclosingRange, BOOL *stop) {
+                (void)enclosingRange;
+                (void)stop;
+                if ([sub stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
+                    return;
+                }
+                NSError *boxErr = nil;
+                VNRectangleObservation *box = [cand boundingBoxForRange:subRange error:&boxErr];
+                CGRect r = box ? box.boundingBox : obs.boundingBox;
+                double x0 = (double)r.origin.x * (double)w;
+                double x1 = (double)(r.origin.x + r.size.width) * (double)w;
+                double y0 = (1.0 - (double)(r.origin.y + r.size.height)) * (double)h;
+                double y1 = (1.0 - (double)r.origin.y) * (double)h;
+                [words addObject:@{
+                    @"text": sub,
+                    @"x0": @(x0),
+                    @"y0": @(y0),
+                    @"x1": @(x1),
+                    @"y1": @(y1),
+                }];
+                (void)pendingRange;
+            }];
+            if (words.count > 0) {
+                [lines addObject:words];
+            }
+        }
+
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:lines options:0 error:nil];
+        if (!jsonData) {
+            return NULL;
+        }
+        char *out = (char *)malloc(jsonData.length + 1);
+        if (!out) {
+            return NULL;
+        }
+        memcpy(out, jsonData.bytes, jsonData.length);
+        out[jsonData.length] = '\0';
+        return out;
+    }
+}
+
+void sh_free_cstr(char *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
 }

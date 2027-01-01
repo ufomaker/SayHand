@@ -34,7 +34,7 @@ pub fn programs() -> Result<Vec<String>> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn programs() -> Result<Vec<String>> {
-    anyhow::bail!("macOS 应用扫描尚未实现（计划于 M1/M2）")
+    Ok(vec![])
 }
 
 /// Everything in the start menu: what it is called, and what it stands for.
@@ -64,6 +64,7 @@ unsafe fn name(item: &IShellItem, kind: SIGDN) -> Result<String> {
 }
 
 /// Without what nobody asks for by voice: web pages, papers, and what removes a program. Each name once, for one has to be enough to find it.
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn only_programs(all: Vec<(String, String)>) -> Vec<String> {
     const PAPERS: [&str; 9] = [".html", ".htm", ".pdf", ".txt", ".chm", ".url", ".rtf", ".md", ".hlp"];
     const WORDS: [&str; 11] = ["uninstall", "卸载", "documentation", " docs", "manual", "readme", "release notes", "faq", " website", "用户手册", "帮助文档"];
@@ -95,7 +96,6 @@ mod tests {
         assert_eq!(only_programs((0..400).map(|i| e(&format!("程序 {i}"), "x")).collect()).len(), MOST);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn this_pc_has_some() {
         let all = programs().unwrap();

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 /// Digital silence: a real microphone always has some noise, so this means muted, or a virtual device without a source.
 pub const SILENT: f32 = 0.00005;
-/// Live still understands speech this quiet (tested down to a peak of -43 dB); normal speech is far louder.
+/// Speech this quiet is still understood (tested down to a peak of -43 dB); normal speech is far louder.
 pub const VOICE: f32 = 0.005;
 const FIRST_HINT: Duration = Duration::from_secs(6);
 const NEXT_HINT: Duration = Duration::from_secs(30);
@@ -32,8 +32,6 @@ pub enum Hint {
     Silent,
     /// Something, but too quiet to be speech close to the microphone.
     Quiet,
-    /// Loud enough, yet no words came back.
-    Unheard,
     /// It worked before, and now there is not even noise.
     Muted,
 }
@@ -41,8 +39,6 @@ pub enum Hint {
 pub struct Monitor {
     now: f32,
     pub loudest: f32,
-    /// 40 ms pieces loud enough for speech since the last word.
-    voiced: u32,
     /// Pieces of digital silence in a row, and whether that was mentioned already.
     zeros: u32,
     told: bool,
@@ -52,19 +48,17 @@ pub struct Monitor {
     hinted: bool,
     caption: String,
     caption_at: Instant,
-    pub for_us: Option<bool>,
 }
 
 impl Monitor {
     pub fn new(now: Instant) -> Self {
-        Self { now: 0.0, loudest: 0.0, voiced: 0, zeros: 0, told: false, words: false, since: now, hinted: false, caption: String::new(), caption_at: now, for_us: None }
+        Self { now: 0.0, loudest: 0.0, zeros: 0, told: false, words: false, since: now, hinted: false, caption: String::new(), caption_at: now }
     }
 
     /// Loudest sample of one 40 ms piece.
     pub fn level(&mut self, peak: f32) {
         self.now = peak.max(self.now * 0.8);
         self.loudest = self.loudest.max(peak);
-        self.voiced += (peak >= VOICE) as u32;
         self.zeros = if peak < SILENT { self.zeros + 1 } else { 0 };
     }
 
@@ -76,7 +70,7 @@ impl Monitor {
     pub fn heard(&mut self, text: &str, now: Instant) {
         self.caption += text;
         (self.caption_at, self.since, self.words, self.hinted) = (now, now, true, false);
-        (self.voiced, self.loudest, self.told) = (0, 0.0, false);
+        (self.loudest, self.told) = (0.0, false);
     }
 
     /// The finished caption, once the speaker has paused.
@@ -84,10 +78,9 @@ impl Monitor {
         if self.caption.is_empty() || now - self.caption_at < CAPTION_GAP {
             return None;
         }
-        let ours = if self.for_us.take() == Some(false) { "（非指令）" } else { "" };
         let said = std::mem::take(&mut self.caption);
         let said = said.trim_start_matches(|c: char| !c.is_alphanumeric());
-        (!said.is_empty()).then(|| format!("听到：{said}{ours}"))
+        (!said.is_empty()).then(|| format!("听到：{said}"))
     }
 
     pub fn live_line(&self, paused: bool) -> String {
@@ -110,14 +103,13 @@ impl Monitor {
         if now - self.since < if self.hinted { NEXT_HINT } else { FIRST_HINT } {
             return None;
         }
-        // once words got through, only a long stretch of loud sound without words is suspicious
+        // once words got through, quiet is normal
         let hint = match self.loudest {
-            _ if self.words => (self.voiced >= 250).then_some(Hint::Unheard),
-            l if l < SILENT => Some(Hint::Silent),
-            l if l < VOICE => Some(Hint::Quiet),
-            _ => (self.voiced >= 50).then_some(Hint::Unheard),
-        }?;
-        (self.since, self.hinted, self.voiced) = (now, true, 0);
+            l if self.words || l >= VOICE => return None,
+            l if l < SILENT => Hint::Silent,
+            _ => Hint::Quiet,
+        };
+        (self.since, self.hinted) = (now, true);
         Some(hint)
     }
 }
@@ -135,12 +127,11 @@ mod tests {
     }
 
     #[test]
-    fn tells_silence_from_quiet_from_unheard() {
+    fn tells_silence_from_quiet() {
         assert_eq!(after(0.0, 150, 6), Some(Hint::Silent));
         assert_eq!(after(0.0, 0, 6), Some(Hint::Silent), "no data at all");
         assert_eq!(after(0.004, 150, 6), Some(Hint::Quiet));
-        assert_eq!(after(0.2, 60, 6), Some(Hint::Unheard));
-        assert_eq!(after(0.2, 10, 6), None, "a knock is not speech");
+        assert_eq!(after(0.2, 60, 6), None, "something is there, whatever it is");
     }
 
     #[test]
@@ -153,16 +144,11 @@ mod tests {
         m.heard("记事本", t + s * 6);
         assert_eq!(m.hint(t + s * 7), None);
         assert_eq!(m.caption(t + s * 6), None);
-        m.for_us = Some(false);
-        assert_eq!(m.caption(t + s * 8).unwrap(), "听到：打开记事本（非指令）");
+        assert_eq!(m.caption(t + s * 8).unwrap(), "听到：打开记事本");
         assert_eq!(m.caption(t + s * 9), None);
         m.heard(" 。", t + s * 9);
         assert_eq!(m.caption(t + s * 11), None, "punctuation alone");
         assert_eq!(m.hint(t + s * 60), None, "quiet after words is normal");
-        (0..250).for_each(|_| m.level(0.3));
-        assert_eq!(m.hint(t + s * 61), Some(Hint::Unheard));
-        (0..250).for_each(|_| m.level(0.3));
-        assert_eq!(m.hint(t + s * 71), None, "not again so soon");
     }
 
     #[test]

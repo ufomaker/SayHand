@@ -7,7 +7,7 @@ use crate::audio::{self, AudioEv, Source};
 use crate::auth::Auth;
 use crate::macos::{bridge, keys as mac_keys, ui_bridge};
 use crate::ui::t;
-use crate::{chatgpt, hearing, keys, level_meter, offers, probe, prompts};
+use crate::{chatgpt, hearing, keys, latency, level_meter, offers, probe, prompts};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SIZE: (f32, f32) = (440.0, 672.0);
+const SIZE_ADVANCED: (f32, f32) = (920.0, 460.0);
 const BALL: ((f32, f32), f32) = ((220.0, 226.0), 264.0);
 const HTML: &str = include_str!("../../assets/settings.html");
 const PRIVACY: [&str; 2] = [
@@ -24,19 +25,35 @@ const PRIVACY: [&str; 2] = [
     "https://github.com/Lenfaa/SayHand/blob/main/README.en.md#privacy",
 ];
 
-static OPEN_PTR: AtomicUsize = AtomicUsize::new(0);
-static WANTED: Mutex<&'static str> = Mutex::new("");
-static OPEN_STATE: Mutex<Option<Arc<WinState>>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    First,
+    Advanced,
+}
 
-/// Push live quota/balance snapshot into the open macOS settings window.
+impl Which {
+    const BOTH: [Self; 2] = [Self::First, Self::Advanced];
+
+    fn size(self) -> (f32, f32) {
+        if self == Self::First { SIZE } else { SIZE_ADVANCED }
+    }
+}
+
+static OPEN_PTR: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static WANTED: Mutex<&'static str> = Mutex::new("");
+static OPEN_STATE: [Mutex<Option<Arc<WinState>>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// Push live quota/balance snapshot into open macOS settings windows.
 pub fn push_quota(snap: &crate::quota::Snapshot) {
-    if let Some(st) = OPEN_STATE.lock().unwrap().clone() {
-        st.say(&json!({"say": "quota", "quota": snap}));
+    for w in Which::BOTH {
+        if let Some(st) = OPEN_STATE[w as usize].lock().unwrap().clone() {
+            st.say(&json!({"say": "quota", "quota": snap}));
+        }
     }
 }
 
 pub fn is_open() -> bool {
-    OPEN_PTR.load(Ordering::SeqCst) != 0
+    OPEN_PTR[Which::First as usize].load(Ordering::SeqCst) != 0
 }
 
 pub fn complain(what: &str) {
@@ -52,6 +69,7 @@ pub fn show(what: &str) {
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
         "pay-api" => "https://platform.openai.com/settings/organization/billing/overview",
         "usage" => chatgpt::USAGE,
+        "release" => crate::newest::LATEST,
         "webview2" => "https://developer.apple.com/safari/",
         _ => return,
     };
@@ -60,8 +78,10 @@ pub fn show(what: &str) {
 
 /// Push fresh state when something the page shows changes while the window is open.
 pub fn refresh() {
-    if let Some(st) = OPEN_STATE.lock().unwrap().clone() {
-        st.send_state();
+    for w in Which::BOTH {
+        if let Some(st) = OPEN_STATE[w as usize].lock().unwrap().clone() {
+            st.send_state();
+        }
     }
 }
 
@@ -313,10 +333,14 @@ fn connected(app: &App, mics: &[String], side: Side, who: Who, first: bool) -> V
     }
     app.changed(false);
     app.quota.poke();
+    if let Some(st) = OPEN_STATE[Which::Advanced as usize].lock().unwrap().clone() {
+        st.send_state();
+    }
     json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, mics)})
 }
 
 struct WinState {
+    which: Which,
     app: Arc<App>,
     ptr: AtomicUsize,
     mics: Mutex<Option<Vec<String>>>,
@@ -325,6 +349,7 @@ struct WinState {
     grab: Mutex<Option<GrabHook>>,
     doing: Mutex<Option<tokio::task::AbortHandle>>,
     asking: Mutex<Option<tokio::task::AbortHandle>>,
+    timing: Mutex<[Option<tokio::task::AbortHandle>; 2]>,
 }
 
 impl WinState {
@@ -345,8 +370,19 @@ impl WinState {
         let guard = self.mics.lock().unwrap();
         let mut state = state_of(&self.app, guard.as_deref().unwrap_or_default());
         state["talk"]["looking"] = json!(guard.is_none());
+        if self.which == Which::Advanced {
+            state["advanced"] = self.app.accounts().advanced();
+        }
         drop(guard);
         self.say(&json!({"say": "state", "state": state}));
+    }
+
+    fn changed_both(&self) {
+        self.send_state();
+        let other = if self.which == Which::First { Which::Advanced } else { Which::First };
+        if let Some(st) = OPEN_STATE[other as usize].lock().unwrap().clone() {
+            st.send_state();
+        }
     }
 
     fn look_for_mics(self: &Arc<Self>) {
@@ -368,25 +404,51 @@ impl WinState {
         });
     }
 
-    fn hear(self: &Arc<Self>) {
+    fn hear_with_tx(self: &Arc<Self>, tx: tokio::sync::mpsc::UnboundedSender<Vec<i16>>) {
         let over = Arc::new(AtomicBool::new(false));
         *self.ear.lock().unwrap() = Some(Ear(over.clone()));
         let mic = self.app.accounts().microphone();
         let st = self.clone();
         std::thread::spawn(move || {
-            let (tx, mut sound) = tokio::sync::mpsc::unbounded_channel();
             let st2 = st.clone();
             let level = move |e| {
                 if let AudioEv::Level(l) = e {
                     st2.say(&json!({"say": "level", "v": loud(l)}));
                 }
             };
-            let _open = audio::start(&Source::Mic(mic), tx, level);
-            while !over.load(Ordering::Relaxed) {
+            let _open = audio::start(&Source::Mic(mic), tx.clone(), level);
+            while !over.load(Ordering::Relaxed) && !tx.is_closed() {
                 std::thread::sleep(Duration::from_millis(40));
-                while sound.try_recv().is_ok() {}
             }
         });
+    }
+
+    fn hear(self: &Arc<Self>) {
+        let (tx, mut sound) = tokio::sync::mpsc::unbounded_channel();
+        self.app.runtime.spawn(async move {
+            while sound.recv().await.is_some() {}
+        });
+        self.hear_with_tx(tx);
+    }
+
+    fn time(self: &Arc<Self>, side: Side) -> tokio::task::AbortHandle {
+        let cfg = self.app.accounts().in_use();
+        let now = move |step: &str, times: Value, why: &str| json!({"say": "time", "side": side.name(), "step": step, "times": times, "why": why});
+        let end = move |r: Result<Value, String>| match r {
+            Ok(times) => now("done", times, ""),
+            Err(why) => now("failed", Value::Null, &why),
+        };
+        match side {
+            Side::Work => self.later(async move { end(latency::work(&cfg).await) }),
+            Side::Hear => {
+                let (to, sound) = tokio::sync::mpsc::unbounded_channel();
+                self.hear_with_tx(to);
+                let st = self.clone();
+                self.later(async move {
+                    end(latency::hear(&cfg, sound, |step| st.say(&now(step, Value::Null, ""))).await)
+                })
+            }
+        }
     }
 
     fn on_grab(self: &Arc<Self>, vk: u16, mods: u8) {
@@ -431,20 +493,23 @@ impl WinState {
                 self.ready.store(true, Ordering::Relaxed);
                 self.send_state();
                 let scale = m["scale"].as_f64().unwrap_or(1.0) as f32;
+                let (bw, bh) = self.which.size();
                 let p = self.ptr.load(Ordering::SeqCst);
                 if p != 0 {
                     unsafe {
-                        ui_bridge::sh_settings_fit(p as *mut c_void, SIZE.0 * scale.clamp(0.85, 1.5), SIZE.1 * scale.clamp(0.85, 1.5));
+                        ui_bridge::sh_settings_fit(p as *mut c_void, bw * scale.clamp(0.85, 1.5), bh * scale.clamp(0.85, 1.5));
                         ui_bridge::sh_settings_focus(p as *mut c_void);
                     }
                 }
-                let st = self.clone();
-                let app = self.app.clone();
-                self.app.runtime.spawn(async move {
-                    if called_anew(&app).await {
-                        st.say(&json!({"say": "full", "services": services(&app)}));
-                    }
-                });
+                if self.which == Which::First {
+                    let st = self.clone();
+                    let app = self.app.clone();
+                    self.app.runtime.spawn(async move {
+                        if called_anew(&app).await {
+                            st.say(&json!({"say": "full", "services": services(&app)}));
+                        }
+                    });
+                }
             }
             "drawn" => {
                 let p = self.ptr.load(Ordering::SeqCst);
@@ -463,14 +528,14 @@ impl WinState {
                 if s("id") == "mic" && self.ear.lock().unwrap().is_some() {
                     self.hear();
                 }
-                self.send_state();
+                self.changed_both();
             }
             "reset" => {
                 match self.app.accounts().reset() {
                     Ok(()) => self.app.changed(false),
                     Err(e) => complain(&format!("{e:#}")),
                 }
-                self.send_state();
+                self.changed_both();
             }
             "connect" => {
                 let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
@@ -581,6 +646,22 @@ impl WinState {
                     let _ = app.quota.refresh_now().await;
                 });
             }
+            "open_logs" => {
+                let dir = self.app.accounts().0.0.join("logs");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("open").arg(dir).spawn();
+            }
+            "advanced" => open_which(Which::Advanced, self.app.clone(), "advanced"),
+            "time" => {
+                let Some(side) = side else { return };
+                if let Some(old) = self.timing.lock().unwrap()[side as usize].take() {
+                    old.abort();
+                }
+                if m["on"] == true {
+                    let h = self.time(side);
+                    self.timing.lock().unwrap()[side as usize] = Some(h);
+                }
+            }
             "open" => show(s("what")),
             "agent" => {
                 let _ = ui_bridge::clipboard_write(&for_an_agent(&self.app.accounts().0.0));
@@ -621,9 +702,10 @@ impl WinState {
             }
             "finish" => {
                 self.finish();
-                close();
+                close_which(self.which);
             }
-            "close" => close(),
+            "close" => close_which(self.which),
+            "left" => close_which(self.which),
             _ => {}
         }
     }
@@ -653,20 +735,31 @@ extern "C" fn on_web_closed(ctx: *mut c_void) {
     if let Some(a) = st.asking.lock().unwrap().take() {
         a.abort();
     }
-    OPEN_PTR.store(0, Ordering::SeqCst);
-    *OPEN_STATE.lock().unwrap() = None;
-    st.app.guided(None);
-    st.app.greet();
+    for slot in st.timing.lock().unwrap().iter_mut() {
+        if let Some(a) = slot.take() {
+            a.abort();
+        }
+    }
+    let idx = st.which as usize;
+    OPEN_PTR[idx].store(0, Ordering::SeqCst);
+    *OPEN_STATE[idx].lock().unwrap() = None;
+    if st.which == Which::First {
+        st.app.guided(None);
+        st.app.greet();
+    }
     drop(st);
 }
 
-pub fn open(app: Arc<App>, page: &'static str) {
-    *WANTED.lock().unwrap() = page;
-    crate::fast::settings_opened();
-    let existing = OPEN_PTR.load(Ordering::SeqCst);
+fn open_which(which: Which, app: Arc<App>, page: &'static str) {
+    if which == Which::First {
+        *WANTED.lock().unwrap() = page;
+        crate::fast::settings_opened();
+    }
+    let idx = which as usize;
+    let existing = OPEN_PTR[idx].load(Ordering::SeqCst);
     if existing != 0 {
         unsafe { ui_bridge::sh_settings_focus(existing as *mut c_void) };
-        if !page.is_empty() {
+        if which == Which::First && !page.is_empty() {
             let msg = json!({"say": "go", "page": page});
             if let Ok(c) = CString::new(msg.to_string()) {
                 unsafe { ui_bridge::sh_settings_post_json(existing as *mut c_void, c.as_ptr()) };
@@ -676,6 +769,7 @@ pub fn open(app: Arc<App>, page: &'static str) {
     }
 
     let st = Arc::new(WinState {
+        which,
         app,
         ptr: AtomicUsize::new(0),
         mics: Mutex::new(None),
@@ -684,29 +778,39 @@ pub fn open(app: Arc<App>, page: &'static str) {
         grab: Mutex::new(None),
         doing: Mutex::new(None),
         asking: Mutex::new(None),
+        timing: Mutex::new([None, None]),
     });
-    *OPEN_STATE.lock().unwrap() = Some(st.clone());
+    *OPEN_STATE[idx].lock().unwrap() = Some(st.clone());
     let ctx_ptr = Arc::into_raw(st.clone()) as *mut c_void;
     let html = CString::new(with_pictures(HTML)).unwrap_or_default();
+    let (bw, bh) = which.size();
     let ptr = unsafe {
-        ui_bridge::sh_settings_open(html.as_ptr(), SIZE.0, SIZE.1, on_web_msg, on_web_closed, ctx_ptr)
+        ui_bridge::sh_settings_open(html.as_ptr(), bw, bh, on_web_msg, on_web_closed, ctx_ptr)
     };
     if ptr.is_null() {
-        *OPEN_STATE.lock().unwrap() = None;
+        *OPEN_STATE[idx].lock().unwrap() = None;
         unsafe { drop(Arc::from_raw(ctx_ptr as *const WinState)) };
         complain(t("无法打开设置窗口", "The settings window can’t be opened"));
         return;
     }
     st.ptr.store(ptr as usize, Ordering::SeqCst);
-    OPEN_PTR.store(ptr as usize, Ordering::SeqCst);
+    OPEN_PTR[idx].store(ptr as usize, Ordering::SeqCst);
     st.look_for_mics();
 }
 
-pub fn close() {
-    let p = OPEN_PTR.swap(0, Ordering::SeqCst);
+pub fn open(app: Arc<App>, page: &'static str) {
+    open_which(Which::First, app, page);
+}
+
+fn close_which(which: Which) {
+    let p = OPEN_PTR[which as usize].swap(0, Ordering::SeqCst);
     if p != 0 {
         unsafe { ui_bridge::sh_settings_close(p as *mut c_void) };
     }
+}
+
+pub fn close() {
+    Which::BOTH.iter().for_each(|&w| close_which(w));
 }
 
 #[cfg(test)]

@@ -1,14 +1,16 @@
 //! What the settings window shows and changes: whose hand works and whose ear listens, the accounts behind them, and how the user is heard.
 //! Everything else is in the settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FAST, Lang, OPENAI, Pace, Provider, STANDARD, Speed, with_line, without};
+use crate::advanced;
+use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line, without};
 use crate::fast::{self, Why, is_fast};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
+use crate::newest;
 use crate::prompts::{Home, read_text, write_text};
 use crate::services::{self, Service};
 use crate::trouble::Trouble;
 use crate::ui::t;
-use crate::{chatgpt, keys};
+use crate::{chatgpt, displays, film_store, keys};
 use anyhow::{Context, Result, anyhow};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -196,9 +198,10 @@ fn stays(cfg: &Config, has: Has) -> Lines {
 }
 
 /// Lines of the settings file: section, key and value as it is written there.
-type Lines = Vec<(String, &'static str, String)>;
+pub type Lines = Vec<(String, &'static str, String)>;
 
-fn text(s: &str) -> String {
+/// As a text stands there.
+pub fn text(s: &str) -> String {
     Value::from(s).to_string()
 }
 
@@ -243,6 +246,12 @@ fn begun(cfg: &Config, side: Side, who: Who, id: &str, before: Has) -> Lines {
     l
 }
 
+/// Whoever does the work if nobody was chosen yet. `entered`: only the accounts the user has given to this program. A key for OpenAI that some
+/// other program wants to have in the environment costs money, and is taken only if there is nobody else.
+fn at_first(cfg: &Config, entered: Has, has: Has) -> Lines {
+    entered.next(Side::Work).map_or(vec![], |who| begun(cfg, Side::Work, who, "", has))
+}
+
 /// Who takes over on one side, and which of the user's own services that is; None: nobody can.
 type Next = Option<(Who, String)>;
 
@@ -285,17 +294,16 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("work", _) => use_it(Who::named(value)?),
         ("hear", _) => hear_with(Some(Who::named(value).filter(|w| w.ear().is_some())?)),
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
-        // the others are asked in another way
         (SPEED_DEEPSEEK, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::DeepSeek)), "speed", value),
         (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
-        (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
-        (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
+        (EAR, "live") => line("live", "model", GPT_LIVE),
+        (EAR, "letters") => line("live", "model", ""),
         ("mode", "key" | "open") => vec![("hear".into(), "always", (value == "open").to_string())],
         ("key", _) if keys::to_hold(value).is_some() => line("hotkeys", "talk", value),
-        _ => return None,
+        _ => return advanced::chosen(id, value, cfg),
     })
 }
 
@@ -318,12 +326,11 @@ fn try_fast_again(cfg: &Config) {
     }
 }
 
-/// Their switches for the speed; the one of GPT is only called "speed".
+/// How fast the others are. For them that is no tier of their own but how often they are asked.
 const SPEED_DEEPSEEK: &str = "speed-deepseek";
 const SPEED_CUSTOM: &str = "speed-custom";
-/// And those for a look at every place before it is pressed. GPT has none.
-const PRECISE_DEEPSEEK: &str = "precise-deepseek";
-const PRECISE_CUSTOM: &str = "precise-custom";
+/// Who of OpenAI hears the user when no key is held: the model that also tells whom it was for, or the one that only writes down.
+const EAR: &str = "ear";
 
 /// The provider that is meant by "GPT", "DeepSeek" or the user's own services: one the user has named counts while it is in use.
 fn used_as(cfg: &Config, api: Api) -> &str {
@@ -343,6 +350,23 @@ impl Accounts {
         Config::load(&self.0.settings(), None, None).unwrap_or_else(|_| Config::delivered()).beside(&self.0.0)
     }
 
+    /// The same, as whoever is at work gets them.
+    pub fn in_use(&self) -> Config {
+        let mut cfg = self.config();
+        fit(&mut cfg);
+        cfg
+    }
+
+    /// Nobody has chosen anything in this folder yet. Whoever is connected already does the work: the keys and the sign-in belong to the user and
+    /// not to the folder.
+    pub fn settle(&self) -> Result<()> {
+        let cfg = self.config();
+        let safe = Safe::usual();
+        let key = |api: &str| cfg.named(api).is_ok_and(|p| safe.as_ref().and_then(|s| s.get(&p.key_env)).is_some_and(|k| !k.is_empty()));
+        let entered = Has { plan: chatgpt::signed_in(), api: key(OPENAI), deepseek: key(DEEPSEEK), ..Has::default() };
+        self.write(at_first(&cfg, entered, Has::of(&cfg)))
+    }
+
     /// The account in use is there.
     pub fn ready(&self) -> bool {
         let cfg = self.config();
@@ -358,6 +382,10 @@ impl Accounts {
 
     pub fn lang(&self) -> Lang {
         self.config().lang()
+    }
+
+    pub fn checks_updates(&self) -> bool {
+        self.config().app.check_updates
     }
 
     /// As it stands in the settings.
@@ -393,17 +421,15 @@ impl Accounts {
         let tier = cfg.named(gpt(&cfg)).map(|p| p.tier).unwrap_or_default();
         // what was chosen stays in the settings; shown is the speed there really is, and why it is another one
         let why = without_fast(&cfg).filter(|_| is_fast(&tier));
-        let mut speed = gives("speed", "speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
+        let paces = |id: &str, value: &str| gives(id, "speed", value, [["normal", "normal"], ["fast", "quick"]]);
+        let mut speed = paces("speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" });
         speed["why"] = why.unwrap_or("").into();
-        let other = |id: &str, api: Api| gives(id, "speed", if cfg.pace_of(used_as(&cfg, api), api) == Pace::Fast { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
-        let precise = |id: &str, api: Api| gives(id, "precise", if cfg.precise(used_as(&cfg, api), api) { "on" } else { "off" }, [["off", "off"], ["on", "on"]]);
         let rows = [
             speed,
             gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]),
-            other(SPEED_DEEPSEEK, Api::DeepSeek),
-            other(SPEED_CUSTOM, Api::Custom),
-            precise(PRECISE_DEEPSEEK, Api::DeepSeek),
-            precise(PRECISE_CUSTOM, Api::Custom),
+            gives(EAR, EAR, if cfg.live.model.trim().is_empty() { "letters" } else { "live" }, [["live", "live"], ["letters", "letters"]]),
+            paces(SPEED_DEEPSEEK, cfg.pace(used_as(&cfg, Api::DeepSeek), Api::DeepSeek).name()),
+            paces(SPEED_CUSTOM, cfg.pace(used_as(&cfg, Api::Custom), Api::Custom).name()),
         ];
         let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
@@ -420,10 +446,20 @@ impl Accounts {
             "service": {"work": own(Side::Work, hand == Who::Custom), "hear": own(Side::Hear, hears == Some(Who::Custom))},
             "acc": {"plan": chatgpt::mail().map(|m| json!({"mail": m})), "api": key(OPENAI), "deepseek": key(DEEPSEEK)},
             "lang": cfg.lang().name(),
+            "version": {"now": newest::OURS, "newer": newest::newer().unwrap_or_default()},
             "rows": rows,
             "talk": {"mode": if cfg.always() { "open" } else { "key" }, "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk), "mic": mic, "mics": mics},
             "prefs": {"lines": memory::items(&self.preferences()), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })
+    }
+
+    /// What the window with the advanced settings shows besides.
+    pub fn advanced(&self) -> Value {
+        let mut all = advanced::state(&self.config(), self.ready());
+        let screen = displays::list().iter().map(|d| (d.w, d.h)).max_by_key(|s| s.0 * s.1).unwrap_or_default();
+        let ([least, most], limit) = film_store::memory(screen);
+        all["look_back_memory"] = json!({"least": least, "most": most, "limit": limit});
+        all
     }
 
     /// What is known about the user. How long records are kept makes no difference here.
@@ -707,29 +743,27 @@ mod tests {
         a.set("speed", "normal").unwrap();
         assert_eq!(speed(&a), ("normal".into(), String::new()), "nobody asks for it");
         a.write(vec![("provider.openai".into(), "auth", text("api_key")), ("provider.openai".into(), "tier", text(FAST)), ("provider.openai".into(), "model", text("gpt-6.1-terra"))]).unwrap();
-        // the others have their own, also while nobody uses them
-        let speeds = |a: &Accounts| {
-            let s = a.state(&[]);
-            [2, 3].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
-        };
-        assert_eq!(speeds(&a), ["speed-deepseek speed fast", "speed-custom speed normal"]);
+        // the others have no such tier. How often they are asked is chosen for each of them
+        let paces = |a: &Accounts| { let s = a.state(&[]); [3, 4].map(|i| format!("{} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap())) };
+        assert_eq!(paces(&a), ["speed-deepseek fast", "speed-custom normal"]);
         a.set("speed-deepseek", "normal").unwrap();
         a.set("speed-custom", "fast").unwrap();
-        assert_eq!(speeds(&a), ["speed-deepseek speed normal", "speed-custom speed fast"]);
-        assert_eq!((a.config().named(DEEPSEEK).unwrap().pace, speed(&a).0.as_str()), (Pace::Normal, "fast"), "and that of GPT stays");
-        assert!(a.set("speed-custom", "slow").is_err());
-        // a look before every press: off until somebody wants it, each for itself, and GPT has none
-        let precise = |a: &Accounts| {
-            let s = a.state(&[]);
-            [4, 5].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
-        };
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise off"]);
-        a.set("precise-deepseek", "on").unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise on", "precise-custom precise off"]);
-        a.set("precise-custom", "on").unwrap();
-        a.set("precise-deepseek", "off").unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise on"]);
-        assert!(!a.config().provider.precise && a.set("precise-custom", "maybe").is_err() && a.set("precise", "on").is_err());
+        assert_eq!(paces(&a), ["speed-deepseek normal", "speed-custom fast"]);
+        assert!(a.config().provider.tier == FAST && a.config().afresh() && a.set("speed-custom", "x").is_err(), "GPT stays as it is");
+        a.set("speed-deepseek", "fast").unwrap();
+        a.set("speed-custom", "normal").unwrap();
+        // what stands in the other window is kept in the same way
+        let shown = |a: &Accounts, id: &str| a.advanced()[id]["value"].clone();
+        a.set("size", "24").unwrap();
+        assert!(shown(&a, "size") == json!(24.0) && a.set("size", "500").is_err() && a.set("precise", "on").is_err(), "GPT looks at no place twice");
+        // whoever hears all the time can be changed as well, and with a key held it makes no difference
+        let row = |a: &Accounts| a.state(&[])["rows"].as_array().unwrap().iter().find(|r| r["id"] == "ear").unwrap()["value"].clone();
+        assert_eq!(row(&a), "live");
+        a.set("ear", "letters").unwrap();
+        assert_eq!((row(&a), a.config().live.model.as_str()), (json!("letters"), ""));
+        a.set("ear", "live").unwrap();
+        assert_eq!((row(&a), a.config().live.model.as_str()), (json!("live"), GPT_LIVE));
+        assert!(a.set("ear", "x").is_err());
         a.set("mic", "realtek").unwrap();
         a.set("mode", "open").unwrap();
         // a service of one's own shows where it is, and whether there is a key for it, but not the key
@@ -737,18 +771,19 @@ mod tests {
         a.write([listed(&own), put_on(Side::Work, Some(Who::Custom), "mine")].concat()).unwrap();
         let s = a.state(&mics);
         assert_eq!((&s["work"], &s["talk"]["mode"], &s["talk"]["mic"]), (&json!("custom"), &json!("open"), &json!(mics[0])));
-        assert!(a.config().provider.precise && precise(&a)[1] == "precise-custom precise on");
-        assert!(a.config().provider.pace == Pace::Fast && speeds(&a)[1] == "speed-custom speed fast", "chosen before there was one");
-        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
-        assert_eq!((&s["services"], &s["service"]), (&shown, &json!({"work": "mine", "hear": ""})));
+        assert_eq!(shown(&a, "precise"), "off");
+        a.set("precise", "on").unwrap();
+        assert!(a.config().provider.precise && shown(&a, "precise") == "on");
+        let services = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
+        assert_eq!((&s["services"], &s["service"]), (&services, &json!({"work": "mine", "hear": ""})));
         assert!(a.ready(), "whether it wants a key is its own business");
-        // as it was delivered, but for who is used and the language
+        // as it was delivered, in both windows, but for who is used and the language
         a.set("lang", "en").unwrap();
         a.set("pointer", "slow").unwrap();
         a.reset().unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise off"]);
+        assert_eq!([shown(&a, "size"), shown(&a, "precise")], [json!(18.0), json!("off")]);
         let s = a.state(&mics);
-        assert_eq!((&s["work"], &s["services"], &s["lang"], &s["talk"]["mode"], &s["talk"]["mic"], &s["rows"][1]["value"]), (&json!("custom"), &shown, &json!("en"), &json!("key"), &json!(""), &json!("fast")));
+        assert_eq!((&s["work"], &s["services"], &s["lang"], &s["talk"]["mode"], &s["talk"]["mic"], &s["rows"][1]["value"]), (&json!("custom"), &services, &json!("en"), &json!("key"), &json!(""), &json!("fast")));
         assert!(a.set("nothing", "x").is_err());
         // an address that cannot be one never gets into the file
         for (side, url, model) in [(Side::Hear, "", "m"), (Side::Hear, "example.com/v1", "m"), (Side::Hear, "https://", "m"), (Side::Hear, "https://a.example", " "), (Side::Work, "wss://a.example", "m")] {
@@ -760,6 +795,21 @@ mod tests {
     /// `at`: OpenAI's key, DeepSeek's, and a service that hears.
     fn keys(plan: bool, at: [bool; 3], hand: bool) -> Has {
         Has { deepseek: at[1], plan, api: at[0], hand, ears: at }
+    }
+
+    #[test]
+    fn in_a_new_folder_whoever_is_connected_already_does_the_work() {
+        let new = Config::delivered();
+        let of = |has: Has| { let c = after(at_first(&new, has, has)); (needs(&c.provider), ear(&c, has)) };
+        assert_eq!(of(keys(true, [false; 3], false)), (Who::Plan, None));
+        assert_eq!(of(keys(true, [false, true, false], false)), (Who::Plan, Some(Who::DeepSeek)));
+        assert_eq!(of(keys(false, [false, true, false], false)), (Who::DeepSeek, Some(Who::DeepSeek)));
+        // OPENAI_API_KEY is there for some other program
+        let (env, plan) = (keys(true, [true, false, false], false), keys(true, [false; 3], false));
+        let c = after(at_first(&new, plan, env));
+        assert_eq!((needs(&c.provider), ear(&c, env)), (Who::Plan, Some(Who::Api)));
+        let nobody = keys(false, [false; 3], false);
+        assert!([nobody, keys(false, [true, false, false], false)].iter().all(|has| at_first(&new, nobody, *has).is_empty()), "as it is delivered");
     }
 
     #[test]

@@ -73,6 +73,23 @@ pub fn window_closed(_window: u64) -> bool {
     false
 }
 
+pub fn display_bounds(at: (i32, i32)) -> [i32; 4] {
+    let all = list();
+    let idx = holding(&all, (at.0, at.1, at.0 + 1, at.1 + 1)).unwrap_or(0);
+    all.get(idx).map_or([0, 0, 1440, 900], |d| [d.x, d.y, d.x + d.w as i32, d.y + d.h as i32])
+}
+
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    let [x0, y0, x1, y1] = display_bounds(at);
+    let top = crate::macos::ui_bridge::display_top_inset(at.0, at.1).max(0);
+    let y = (y0 + top).min(y1);
+    [x0, y, (x1 - x0).max(1), (y1 - y).max(1)]
+}
+
+pub fn scaling(_at: (i32, i32)) -> f32 {
+    1.0
+}
+
 pub fn front_id() -> u64 {
     bridge::front_window().map_or(0, |(w, _)| w.window_id)
 }

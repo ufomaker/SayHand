@@ -9,15 +9,13 @@ use crate::pointer_lease::{Lease, Verdict};
 use crate::overlay::{Press, StopButton};
 #[cfg(windows)]
 use anyhow::anyhow;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use anyhow::Result;
 #[cfg(windows)]
 use std::cell::RefCell;
 use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::atomic::Ordering;
-#[cfg(not(target_os = "macos"))]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -30,6 +28,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Windows repeats a key that is held at least this often, whatever the user has set.
 pub const REPEATS: Duration = Duration::from_millis(1500);
+
+/// Tab is a yes while the user is asked for one. But whoever is typing may press it at that very moment for the program they type in: so long
+/// they must have been able to read the question, and so long they must not have pressed any other key.
+const TO_READ: Duration = Duration::from_millis(700);
+const NOT_TYPING: Duration = Duration::from_millis(1000);
+const TAB: u16 = 0x09;
+
+/// Whoever moves the mouse further than this with the button down means to move the ball, in pixels.
+const DRAGS: i32 = 4;
 
 /// Volume and media keys.
 const VOLUME: std::ops::RangeInclusive<u16> = 0xAD..=0xB7;
@@ -106,13 +113,15 @@ pub struct Core {
     ours: u8,
     /// Buttons whose press was hidden, so the release has to be hidden too.
     hidden: u8,
+    /// The button went down on the ball: where the user's mouse was then, and whether it has gone further than a press needs.
+    grabbed: Option<((i32, i32), bool)>,
     /// This press is on a menu that belongs to what the user types for us.
     on_our_menu: bool,
 }
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false }
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, grabbed: None, on_our_menu: false }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -190,6 +199,12 @@ impl Core {
             }
             return (None, hide);
         }
+        if vk == TAB && held == 0 && self.swallowed != Some(vk) && self.stop.asked().is_some_and(|t| now.saturating_duration_since(t) >= TO_READ)
+            && !self.lease.just_used(Duration::ZERO, NOT_TYPING) && !crate::type_box::is_open()
+        {
+            self.swallowed = Some(vk);
+            return (Some(GuardEv::Confirm), true);
+        }
         for (c, ev) in [(&self.toggle, GuardEv::Toggle), (&self.confirm, GuardEv::Confirm)] {
             if c.mods == held && c.main() == Some(vk) {
                 let repeat = self.swallowed == Some(vk);
@@ -252,6 +267,11 @@ impl Core {
                 if !v.hide {
                     self.marks.mouse_at(at.0, at.1);
                 }
+                let hand = v.warp.or(self.lease.home()).unwrap_or(at);
+                self.stop.hand_at(Some(hand));
+                if let Some((from, far)) = &mut self.grabbed {
+                    *far |= (hand.0 - from.0).abs().max((hand.1 - from.1).abs()) > DRAGS;
+                }
                 (None, v)
             }
             Mouse::Button(b, false) => {
@@ -261,7 +281,8 @@ impl Core {
                     // whoever has dragged something is done only now
                     self.lease.touched(false, now);
                 }
-                (None, Verdict { hide, warp: None })
+                let held = self.grabbed.take_if(|_| b == 0);
+                (held.map(|(_, far)| GuardEv::Front(if far { Press::Drop } else { Press::Ball })), Verdict { hide, warp: None })
             }
             Mouse::Button(b, true) => {
                 // such as paste. It may lie on our buttons, and what is typed for us is no takeover
@@ -280,6 +301,11 @@ impl Core {
                         Press::Stop => GuardEv::Halt,
                         Press::Yes => GuardEv::Confirm,
                         Press::No => GuardEv::Refuse,
+                        // it may be moved, so what is meant is not known yet
+                        Press::Ball => {
+                            self.grabbed = Some((hand, false));
+                            GuardEv::Front(Press::Grab)
+                        }
                         p => GuardEv::Front(p),
                     };
                     return (Some(ev), Verdict { hide: true, warp: None });
@@ -405,13 +431,6 @@ impl Drop for Hooks {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)]
-pub use crate::macos::input_hook::{Hooks, start};
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub struct Hooks;
-
 /// Install the hooks on a dedicated thread. `generation` is bumped right inside the hook, so the executor stops without
 /// waiting for any other thread.
 #[cfg(windows)]
@@ -438,9 +457,15 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
     rx.recv()?
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::macos::input_hook::start;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub struct Hooks;
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn start(_core: Core, _generation: Arc<AtomicU64>, _on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
-    anyhow::bail!("macOS 键鼠监听尚未实现（M1: CGEventTap）")
+    anyhow::bail!("输入钩子暂不支持当前平台")
 }
 
 #[cfg(test)]
@@ -501,6 +526,32 @@ mod tests {
         c.c.lease.end();
         c.c.lease.begin(|| (500, 500), Duration::from_secs(5));
         assert_eq!(c.c.mouse(press, (110, 110), false, t).0, Some(GuardEv::Takeover(Touch::Button, None)), "our click is there, not the user's hand");
+    }
+
+    /// Whoever moves the ball does not want to type, and the work goes on meanwhile.
+    #[test]
+    fn a_press_on_the_ball_is_one_only_if_it_is_not_moved() {
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Ball, [100, 0, 144, 44])]);
+        let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
+        let hidden = || Verdict { hide: true, warp: None };
+        for (way, meant) in [(vec![(1, 1), (3, -2)], Press::Ball), (vec![(9, 0), (-9, 0)], Press::Drop)] {
+            let mut at = (120, 20);
+            assert_eq!(c.c.mouse(Mouse::Button(0, true), at, false, t), (Some(GuardEv::Front(Press::Grab)), hidden()));
+            for d in way {
+                at = (at.0 + d.0, at.1 + d.1);
+                assert_eq!(c.c.mouse(Mouse::Move(d.0, d.1), at, false, t), (None, Verdict::default()));
+                assert_eq!(stop.hand(), Some(at));
+            }
+            assert_eq!(c.c.mouse(Mouse::Button(0, false), at, false, t), (Some(GuardEv::Front(meant)), hidden()));
+            assert_eq!(c.c.mouse(Mouse::Button(0, false), at, false, t), (None, Verdict::default()));
+        }
+        // while the pointer is on loan the hand is where it was borrowed, and goes on from there
+        c.c.lease.begin(|| (120, 20), Duration::from_secs(5));
+        c.c.mouse(Mouse::Button(0, true), (900, 900), false, t);
+        c.c.mouse(Mouse::Move(7, 0), (907, 900), false, t);
+        assert_eq!(stop.hand(), Some((127, 20)));
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (900, 900), false, t).0, Some(GuardEv::Front(Press::Drop)));
     }
 
     /// Paste is picked from a menu that may lie on our buttons. That is no takeover either: it is for the line the user types to us.
@@ -660,6 +711,36 @@ mod tests {
         // the user's own Ctrl still makes it a shortcut for the program in front
         c.key(ctrl, true, false, t);
         assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key, None)));
+    }
+
+    #[test]
+    fn tab_is_a_yes_only_while_the_user_is_asked_and_has_seen_it() {
+        let stop = StopButton::default();
+        let (mut c, t, ms) = (with(Watch::default(), stop.clone()), Instant::now(), Duration::from_millis);
+        let usual = || (Some(GuardEv::Takeover(Touch::Key, None)), false);
+        let long_ago = |c: &Desk| c.c.lease.touched(true, Instant::now() - Duration::from_secs(5));
+        let press = |c: &mut Desk, injected, at| {
+            let r = c.key(TAB, true, injected, at);
+            c.key(TAB, false, injected, at);
+            r
+        };
+        assert_eq!(press(&mut c, false, t), usual(), "nobody asks");
+        long_ago(&c);
+        stop.asks(Some(t));
+        assert_eq!(press(&mut c, false, t + ms(300)), usual(), "pressed for something else, just when the question came up");
+        assert_eq!(press(&mut c, false, t + ms(5000)), usual(), "still typing there");
+        long_ago(&c);
+        assert_eq!(press(&mut c, true, t + ms(5000)), (None, false), "our own is none");
+        c.key(0xA4, true, false, t);
+        assert_eq!(c.key(TAB, true, false, t + ms(5000)), usual(), "they go to another window");
+        c.key(0xA4, false, false, t);
+        c.key(TAB, false, false, t);
+        long_ago(&c);
+        assert_eq!(c.key(TAB, true, false, t + ms(5000)), (Some(GuardEv::Confirm), true));
+        assert_eq!(c.key(TAB, true, false, t + ms(5030)), (None, true), "once, however long it is held");
+        stop.asks(None);
+        assert_eq!((c.key(TAB, true, false, t + ms(5060)), c.key(TAB, false, false, t + ms(5090))), ((None, true), (None, true)), "no other program hears of it");
+        assert_eq!(press(&mut c, false, t + ms(6000)), usual());
     }
 
     #[test]

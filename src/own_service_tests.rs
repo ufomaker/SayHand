@@ -3,7 +3,7 @@
 use super::*;
 use crate::conversation::Line;
 use crate::memory::Memory;
-use crate::wire::tests::{Asked, Reply, service, stream as lines};
+use crate::wire::tests::{Asked, Reply, as_opencode, service, stream as lines};
 use crate::wire::{Format, Manner, Places, Service};
 use std::sync::Mutex;
 
@@ -46,11 +46,11 @@ fn on(what: &str, small: bool, x: i32, y: i32) -> Reply {
 
 /// It gives these answers to what comes with a picture, one after the other, and this one to everything else.
 async fn own(r: &mut Rig, places: Places, script: Vec<Reply>, aside: Reply) -> Heard {
-    own_sized(r, (places, false), script, aside).await
+    own_sized(r, (places, false), places, script, aside).await
 }
 
-/// The same; the second of them says whether large pictures arrive there as they are.
-async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, aside: Reply) -> Heard {
+/// The same; the second of them says whether large pictures arrive there as they are. `near`: how it counts on an enlarged part.
+async fn own_sized(r: &mut Rig, places: (Places, bool), near: Places, script: Vec<Reply>, aside: Reply) -> Heard {
     let script = Mutex::new(VecDeque::from(script));
     let (url, asked) = service(move |a| match a.body["tools"].is_array() {
         true => script.lock().unwrap().pop_front().unwrap_or_else(|| (500, "text/plain", "it was not to be asked so often".into())),
@@ -58,13 +58,13 @@ async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, asid
     })
     .await;
     let file = r.dir.join("settings.toml");
-    std::fs::write(&file, format!("[model]\nprovider = \"custom\"\nquick = false\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
+    std::fs::write(&file, format!("[model]\nprovider = \"custom\"\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     assert_eq!((cfg.provider.api, cfg.provider.small_height), (Api::Custom, 0));
-    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100);
+    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100).nearby(near);
     let (provider, auth, http) = (cfg.provider.clone(), Auth::Key(Key::fake("test")), crate::vision::client().unwrap());
     let line = Line::telling_all(provider.clone(), auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(found)));
-    let case = Case { small: false, parts: true, twice: false, whole: true, ..r.a.vision.case };
+    let case = Case { small: false, parts: true, twice: false, whole: true, short_wait: true, wipe_step: true, ..r.a.vision.case };
     r.a.vision = Arc::new(Vision { http, auth, provider, quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::Custom)), case, line: Some(line) });
     r.a.cfg = cfg;
     asked
@@ -110,37 +110,11 @@ async fn a_model_that_counts_in_thousandths_presses_the_right_place() {
     assert!((r.a.ledger.spent().0 - 0.004).abs() < 1e-9, "it says itself what it costs");
 }
 
-/// The quicker of two answers is done, the other one is not, and the conversation goes on as if there had been only one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn at_the_fast_speed_each_question_goes_out_twice_and_is_done_once() {
-    let mut r = held("own-fast", None);
-    let (click, end) = (clicks(&[(500, 500)]), calls(&[("done", json!({}))]));
-    let asked = own(&mut r, Places::Thousandths, vec![click.clone(), click, end.clone(), end], says("")).await;
-    assert!(r.a.cfg.provider.one_by_one() && !r.a.cfg.provider.twice, "unless the user wants it otherwise");
-    (r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (crate::config::Pace::Fast, true);
-    let both = async |n: usize| {
-        for _ in 0..400 {
-            if questions(&asked).len() >= n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("{} instead of {n}", questions(&asked).len());
-    };
-    r.type_in("点一下中间");
-    both(2).await;
-    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
-    both(4).await;
-    let q = questions(&asked);
-    assert!(q.len() == 4 && q[0]["messages"] == q[1]["messages"] && q[2]["messages"] == q[3]["messages"]);
-    assert_eq!(roles(&q[2]), ["system", "user", "assistant", "tool", "user"]);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_that_counts_in_pixels_gets_a_picture_that_nobody_makes_smaller() {
     for (large, (w, h)) in [(false, crate::crops::for_anybody(1920, 1080, 1.0)), (true, crate::crops::TRIED)] {
         let mut r = held(&format!("own-pixels-{large}"), None);
-        let asked = own_sized(&mut r, (Places::Pixels, large), vec![clicks(&[(w as i32 / 2, h as i32 / 2)]), calls(&[("done", json!({}))])], says("")).await;
+        let asked = own_sized(&mut r, (Places::Pixels, large), Places::Pixels, vec![clicks(&[(w as i32 / 2, h as i32 / 2)]), calls(&[("done", json!({}))])], says("")).await;
         r.type_in("点一下中间");
         let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
         let middle = crate::frame::to_native(w as i32 / 2, h as i32 / 2, (w, h), (1920, 1080));
@@ -176,21 +150,6 @@ async fn what_it_does_not_take_any_more_is_left_out_from_then_on() {
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await.len(), 1);
     let forced: Vec<bool> = questions(&asked).iter().map(|q| q["tool_choice"] == "required").collect();
     assert_eq!(forced, [true, false, false], "the user has noticed nothing: {}", r.written());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_task_that_takes_a_plan_is_thought_about_first() {
-    let mut r = held("own-hard", None);
-    let done = || calls(&[("done", json!({}))]);
-    let asked = own(&mut r, Places::Thousandths, vec![done(), done(), done()], says("是")).await;
-    r.type_in("查一下明天去上海的高铁，挑最便宜的那班");
-    r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let q = questions(&asked);
-    let small = q.iter().find(|q| q["tools"].is_null()).expect("a small question of its own");
-    assert!(small.to_string().contains("他说：查一下明天去上海的高铁") && !small.to_string().contains("image"), "{small}");
-    assert!(r.written().contains("\"hard\":true") && r.written().contains("\"think\":true"), "{}", r.written());
-    // the plain question that was given up for it may arrive after it
-    assert!(q.iter().any(|q| q["tools"].is_array() && newest(q).contains("先把整条路想一遍")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -282,7 +241,7 @@ fn at_own(name: &str) -> Rig {
     let mut r = held(name, None);
     let v = &r.a.vision;
     r.a.cfg.provider.api = Api::Custom;
-    (r.a.cfg.provider.red_cross, r.a.cfg.model.quick) = (true, false);
+    r.a.cfg.provider.red_cross = true;
     r.a.vision = Arc::new(Vision { http: v.http.clone(), auth: v.auth.clone(), provider: v.provider.clone(), quality: v.quality, prompts: Arc::new(crate::prompts::Prompts::of(Api::Custom)), case: v.case, line: v.line.clone() });
     r
 }
@@ -292,10 +251,10 @@ async fn who_may_stop_without_being_asked_again() {
     // once for the same words, and once more for new ones
     let mut r = at_own("short-once");
     r.type_in("打开画图");
-    assert_eq!(r.wants_to_wait(), [STOPS_SHORT]);
+    assert_eq!(r.wants_to_wait(), ["stops short"]);
     assert!(r.wants_to_wait().is_empty());
     r.type_in("画一座房子");
-    assert_eq!(r.wants_to_wait(), [STOPS_SHORT]);
+    assert_eq!(r.wants_to_wait(), ["stops short"]);
     // the user has called it off, or wants it to wait
     for words in ["算了，不用了", "先等一下"] {
         let mut r = at_own("short-off");
@@ -315,7 +274,7 @@ async fn who_may_stop_without_being_asked_again() {
     let mut r = at_own("short-lasting");
     r.type_in("我讲你画");
     r.reply(r.flight(), Action::Task { name: Some("陪着画".into()), lasting: true });
-    assert!(r.a.task.lasting && !r.wants_to_wait().contains(&STOPS_SHORT));
+    assert!(r.a.task.lasting && !r.wants_to_wait().contains(&"stops short"));
     // GPT has no such sentence, so nothing changes for it
     let mut r = held("short-gpt", None);
     r.type_in("打开画图");
@@ -327,15 +286,15 @@ async fn who_may_stop_without_being_asked_again() {
 async fn new_words_during_the_work_come_first() {
     let mut r = at_own("new-words");
     r.type_in("把这三行加粗");
-    assert!(!r.a.notes("speech", false, false).contains(NEW_WORDS), "these are the task itself");
+    assert!(!r.a.notes(Reason::Speech, false).contains(NEW_WORDS), "these are the task itself");
     let id = r.flight();
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.reply(id, Action::Pause { ms: 5000 });
     r.done(true);
-    assert!(!r.a.notes("next step", false, false).contains(NEW_WORDS) && !r.a.next.is_spoken());
+    assert!(!r.a.notes(Reason::NextStep, false).contains(NEW_WORDS) && !r.a.next.is_spoken());
     let talk = r.press();
     r.so_far(talk, "这一格是什么意思？");
-    assert!(r.a.notes("next step", false, false).contains(NEW_WORDS));
+    assert!(r.a.notes(Reason::NextStep, false).contains(NEW_WORDS));
     assert!(r.a.next.is_spoken(), "and nobody sits out the pause");
     // once an answer has seen them they are not new any more
     r.written_down(talk, Ok("这一格是什么意思？"));
@@ -343,14 +302,14 @@ async fn new_words_during_the_work_come_first() {
     let id = r.flight();
     r.reply(id, say_so("合计", false));
     r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: String::new(), calls: vec![(String::new(), "reply".into())], tokens: 0, place: None });
-    assert!(!r.a.notes("next step", false, false).contains(NEW_WORDS), "{}", r.log());
+    assert!(!r.a.notes(Reason::NextStep, false).contains(NEW_WORDS), "{}", r.log());
     // GPT is told nothing else than before
     let mut r = held("new-words-gpt", None);
     r.type_in("把这三行加粗");
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
     r.done(true);
     r.type_in("这一格是什么意思？");
-    assert_eq!(r.a.notes("speech", false, false), "");
+    assert_eq!(r.a.notes(Reason::Speech, false), "");
 }
 
 /// Where the last press went is marked on the next picture only if it may have missed.
@@ -369,7 +328,7 @@ async fn a_press_that_may_have_missed_is_marked_for_the_model() {
 #[tokio::test]
 async fn the_mark_is_where_the_press_went_and_only_right_after_it() {
     let mut r = at_own("cross-at");
-    let small = |small: bool| Some(Pressed { what: "任务栏上的图标".into(), small, gone: false });
+    let small = |small: bool| Some(Pressed { what: "任务栏上的图标".into(), words: String::new(), small, gone: false });
     let press = |r: &mut Rig, y: i32, sm: bool, changed: bool| {
         r.type_in("切过去");
         let id = r.flight();
@@ -403,6 +362,68 @@ async fn a_word_in_a_menu_bar_is_looked_at_once_more_too() {
     }
 }
 
+/// A click on something with these words on it.
+fn on_words(what: &str, text: &str, small: bool, (x, y): (i32, i32)) -> Reply {
+    calls(&[("act", json!({"steps": [{"do": "click", "target": what, "text": text, "small": small, "x": x, "y": y}]}))])
+}
+
+/// The screen shows a menu bar at its upper left corner: 文件 编辑 视图 插入 格式 工具, and 启动 twice, one above the other.
+fn with_a_menu(r: &mut Rig) {
+    let bar = Frame::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/menu.png")).unwrap();
+    let mut f = flat(1920, 1080, 243);
+    for y in 0..bar.h as usize {
+        let row = bar.w as usize * 4;
+        f.bgra[y * 1920 * 4..][..row].copy_from_slice(&bar.bgra[y * row..][..row]);
+    }
+    r.a.store.push(f);
+}
+
+/// The model reads well and points badly, so what is pressed are the words, if they are near.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_click_goes_to_the_words_it_is_after() {
+    if !crate::by_words::ready() {
+        return println!("this Windows has no text reader");
+    }
+    // in thousandths: (72, 30) is (138, 32) on the screen, between 编辑 with its middle at 96 and 视图 at 158
+    for (name, what, text, at, to) in [
+        ("beside", "顶上那排里的编辑", "编辑", (72, 30), Some((96, 32))),
+        ("on", "顶上那排里的视图", "视图", (84, 30), None),
+        ("icon", "软盘图标", "", (72, 30), None),
+        ("other", "顶上那排里的帮助", "帮助", (72, 30), None),
+        ("alike", "启动", "启动", (300, 40), None),
+        ("arrow", "编辑旁边的小箭头", "编辑", (72, 30), None),
+    ] {
+        let mut r = held(&format!("own-words-{name}"), None);
+        with_a_menu(&mut r);
+        let asked = own(&mut r, Places::Thousandths, vec![on_words(what, text, false, at), done()], says("")).await;
+        assert!(r.a.cfg.provider.by_words, "without having to ask for it");
+        r.type_in("点一下");
+        let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+        let (x, y) = did[0].trim_start_matches("click(").trim_end_matches(')').split_once(", ").map(|(x, y)| (x.parse::<i32>().unwrap(), y.parse::<i32>().unwrap())).unwrap();
+        let there = to.unwrap_or_else(|| crate::frame::to_native(at.0, at.1, (1000, 1000), (1920, 1080)));
+        assert!(did.len() == 1 && (x - there.0).abs() <= 4 && (y - there.1).abs() <= 5, "{name}: {did:?} instead of {there:?}");
+        assert_eq!(questions(&asked).len(), 2, "nobody is asked for that");
+        let log = r.written();
+        assert!(log.contains("\"by_words\":[") != text.is_empty() && !log.contains("\"why\":\"moved\"") == to.is_none(), "{name}: {log}");
+    }
+}
+
+/// The words first, and only then the enlarged look, around the place where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_look_is_at_the_words() {
+    if !crate::by_words::ready() {
+        return println!("this Windows has no text reader");
+    }
+    let mut r = held("own-words-twice", None);
+    with_a_menu(&mut r);
+    // no clear answer: then the place it was asked about counts
+    let asked = own(&mut r, Places::Thousandths, vec![on_words("编辑", "编辑", true, (72, 30)), calls(&[("point", json!({"x": 6000, "y": 500}))]), done()], says("")).await;
+    r.type_in("点一下");
+    let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+    assert!(did.len() == 1 && did[0].starts_with("click(9"), "{did:?}");
+    assert_eq!(questions(&asked).len(), 3);
+}
+
 /// What the model calls small is looked at once more, enlarged, and that is asked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_small_target_is_looked_at_once_more_before_it_is_pressed() {
@@ -422,6 +443,23 @@ async fn a_small_target_is_looked_at_once_more_before_it_is_pressed() {
     own(&mut r, Places::Thousandths, all, says("")).await;
     r.type_in("存一下");
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
+}
+
+/// 千问 on 百炼, as somebody has told: pixels on the screen, thousandths on the enlarged part. What it says there was taken for pixels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_an_enlarged_part_it_may_count_in_another_way() {
+    let (w, h) = crate::crops::for_anybody(1920, 1080, 1.0);
+    for (near, found, told) in [(Places::Thousandths, (600, 500), "1000x1000 pixels:"), (Places::Pixels, (576, 270), "960x540 pixels:")] {
+        let mut r = held("own-near", None);
+        let steps = vec![on("保存图标", true, w as i32 / 2, h as i32 / 2), calls(&[("point", json!({"x": found.0, "y": found.1}))]), done()];
+        let asked = own_sized(&mut r, (Places::Pixels, false), near, steps, says("")).await;
+        r.type_in("存一下");
+        let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+        let (x, y) = did[0].trim_start_matches("click(").trim_end_matches(')').split_once(", ").unwrap();
+        // a tenth of 480 pixels to the right of the middle
+        assert!((x.parse::<i32>().unwrap() - 1008).abs() < 3 && (y.parse::<i32>().unwrap() - 540).abs() < 3, "{near:?}: {did:?}");
+        assert!(newest(&questions(&asked)[1]).contains(told), "{}", newest(&questions(&asked)[1]));
+    }
 }
 
 /// Something else would be pressed, so the model is told and looks again. If it is certain all the same, it may.
@@ -472,7 +510,7 @@ async fn precisely(name: &str, script: Vec<Reply>) -> (Rig, Vec<Value>, Heard) {
         assert!(t0.elapsed() < Duration::from_secs(20), "it never came to an end\n{}\n{}", r.log(), r.written());
         tokio::time::sleep(Duration::from_millis(5)).await;
         while let Ok(e) = r._ev.try_recv() {
-            if matches!(e, Ev::Model(..) | Ev::Weighed(_) | Ev::Executed(_)) {
+            if matches!(e, Ev::Model(..) | Ev::Executed(_)) {
                 r.a.on(e);
             }
         }
@@ -519,3 +557,40 @@ async fn whoever_names_nothing_is_told_again_after_it_has_learned_it() {
     }).collect();
     assert_eq!(seen, ["told", "told", "pressed", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
 }
+
+/// The same service, as if it were OpenCode.
+fn at_opencode(r: &mut Rig) {
+    let v = r.a.vision.clone();
+    let service = v.line.as_ref().unwrap().service().unwrap();
+    let (url, path) = service.address.split_once("/v1/").unwrap();
+    let (http, there) = as_opencode(url);
+    let same = Service::new(&format!("{there}/v1/{path}"), service.manner(), (service.places, service.large), service.thinks, 100);
+    let line = Line::telling_all(v.provider.clone(), v.auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(same)));
+    r.a.vision = Arc::new(Vision { http, line: Some(line), ..(*v).clone() });
+}
+
+/// From the first word to the note about it: every question says to which conversation it belongs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opencode_can_tell_the_conversations_apart() {
+    let mut r = held("own-opencode", None);
+    r.a.kept = Kept::new(Some(Memory::at(&r.dir.join("kept"), 7)));
+    let script = vec![on("保存图标", true, 500, 500), calls(&[("point", json!({"x": 600, "y": 500}))]), clicks(&[(100, 300), (200, 300), (300, 300), (400, 300), (500, 300)]), done(), calls(&[("change", json!({"remove": [], "add": []}))]), done()];
+    let asked = own(&mut r, Places::Thousandths, script, says("填好了三家的报价。")).await;
+    at_opencode(&mut r);
+    r.type_in("存一下，再把三家的报价填进表里");
+    r.until("the end", |r| r.a.task.finished.is_some()).await;
+    r.a.end_task("完成");
+    r.until("the note", |r| !r.a.kept.pending()).await;
+    let of = |all: &[Asked], main: bool| -> Vec<String> {
+        all.iter().filter(|a| a.body["tools"].as_array().is_some_and(|t| t.len() > 3) == main).map(|a| a.talk().to_string()).collect()
+    };
+    let all = asked.lock().unwrap().clone();
+    assert!(all.iter().all(|a| a.path.starts_with("/zen/go/v1/") && a.talk().len() == 32 && a.header("user-agent").is_some_and(|n| n.starts_with("sayhand/"))), "{:?}", all.iter().map(|a| &a.head).collect::<Vec<_>>());
+    let (work, aside) = (of(&all, true), of(&all, false));
+    assert!(work.len() == 3 && work.iter().all(|t| *t == work[0]), "one conversation: {work:?}\n{}", r.written());
+    // the enlarged look, what the user has said and what was done
+    assert_eq!(aside.len(), 3, "{}", r.written());
+    let apart: std::collections::HashSet<_> = aside.iter().chain(&work).collect();
+    assert_eq!(apart.len(), 4, "each of them stands for itself: {aside:?} {work:?}");
+}
+

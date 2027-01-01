@@ -1146,13 +1146,15 @@ pub mod tests {
                 screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
                 ask_first: false, elevated: false, whole: true, film: false, open_task: false,
                 memory: false, records: false, english: false, short_wait: false, wipe_step: false,
+                lines: false, words: false,
             },
             line: None,
         };
         let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?.on_plan(true);
         let hold = ledger.hold("gpt-test", "fast", 0).context("ledger hold")?;
         let mut got_end = false;
-        vision.ask(Ask::quick("M4 OAuth test".into(), (false, false)), hold, |_, ev| {
+        let frame = Arc::new(crate::frame::Frame::new(1, 1, vec![0; 4]));
+        vision.ask(Ask::about(frame, (1, 1), "M4 OAuth test".into()), hold, |_, ev| {
             if matches!(ev, ModelEv::End { .. }) {
                 got_end = true;
             }

@@ -87,7 +87,7 @@ async fn preferences_are_told_once_and_again_when_they_change() {
     m.set_preferences("少说话\n以后别开 Edge").unwrap();
     let click = |x: i32| vec![("click", json!({"x": x, "y": 20}))];
     let mut q = r.on_a_line(rules(vec![("算一加一", click(10)), ("", click(30)), ("", click(50)), ("", click(70))])).await;
-    r.hear("算一加一", 0.9, 0.9);
+    r.hear("算一加一");
     // whichever question follows it, for there may be more than one
     r.until("the first step", |r| r.a.task.steps.len() == 1 && r.asked().is_some()).await;
     let first = texts(&q.recv().await.unwrap());
@@ -116,7 +116,7 @@ async fn a_wish_is_taken_from_the_words_of_the_user_alone() {
     m.set_preferences("少说话").unwrap();
     // the first try fails
     let asked = clerk(&mut r, vec![(500, String::new()), change(&["不要开 Edge"], &[]), change(&["多说几句"], &[1])], |_| says("无")).await;
-    r.hear("以后别开 Edge，打开计算器", 0.9, 0.9);
+    r.hear("以后别开 Edge，打开计算器");
     let id = r.flight();
     r.reply(id, Action::Remember);
     r.a.on_tick();
@@ -140,7 +140,7 @@ async fn a_wish_is_taken_from_the_words_of_the_user_alone() {
     work_in(&mut r).await;
     assert_eq!(asked.words().len(), 2);
     // new words: those from before help to understand them
-    r.hear("算了，还是多说几句", 0.9, 0.9);
+    r.hear("算了，还是多说几句");
     let id = r.flight();
     r.reply(id, Action::Remember);
     work_in(&mut r).await;
@@ -166,7 +166,7 @@ async fn a_wish_there_is_no_room_for_changes_nothing() {
     r.a.look_up_what_is_kept();
     let told = r.a.preferences_text();
     assert!(told.contains("\n- 周报这样写：\n  字字") && told.ends_with("字\n- 少说话\n"), "{told}");
-    r.hear("以后别开 Edge，打开计算器", 0.9, 0.9);
+    r.hear("以后别开 Edge，打开计算器");
     let id = r.flight();
     r.reply(id, Action::Remember);
     r.reply(id, Action::OpenApp { name: "计算器".into() });
@@ -176,7 +176,7 @@ async fn a_wish_there_is_no_room_for_changes_nothing() {
     assert!(r.written().contains("自定义指令最长 2000 字"), "{}", r.written());
     assert!(asked.words.lock().unwrap()[0]["input"].as_str().unwrap().contains("\n1. 周报这样写：\n  字字"));
     // one in the place of another one has room enough, but a long one stays, whatever the model thinks of it
-    r.hear("以后别说话", 0.9, 0.9);
+    r.hear("以后别说话");
     let id = r.flight();
     r.reply(id, Action::Remember);
     work_in(&mut r).await;
@@ -190,7 +190,7 @@ async fn what_nobody_has_noticed_is_found_when_the_task_is_over() {
     let mut r = rig("wish-late");
     let m = with_memory(&mut r);
     let asked = clerk(&mut r, vec![change(&["家在第三个路口左边"], &[])], |_| says("无")).await;
-    r.hear("记住我家在第三个路口左边，帮我看看怎么过去", 0.9, 0.9);
+    r.hear("记住我家在第三个路口左边，帮我看看怎么过去");
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "地图".into() });
     r.done(true);
@@ -204,7 +204,7 @@ async fn what_nobody_has_noticed_is_found_when_the_task_is_over() {
     assert!(r.written().contains("\"noticed\":false"));
     // the service is away: it stays there until it can be written, and is not asked about for ever
     let away = clerk(&mut r, vec![(500, String::new()), (500, String::new()), change(&["少说话"], &[])], |_| (500, String::new())).await;
-    r.hear("以后少说话，打开计算器", 0.9, 0.9);
+    r.hear("以后少说话，打开计算器");
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "计算器".into() });
     r.done(true);
@@ -228,7 +228,7 @@ async fn nothing_is_lost_when_the_program_ends_in_the_middle() {
     let mut r = rig("kept-leaves");
     let m = with_memory(&mut r);
     let asked = clerk(&mut r, vec![], |_| says("无")).await;
-    r.hear("以后默认用 Firefox，打开网页", 0.9, 0.9);
+    r.hear("以后默认用 Firefox，打开网页");
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "Firefox".into() });
     r.done(true);
@@ -267,7 +267,7 @@ async fn what_the_user_has_changed_meanwhile_is_not_overwritten() {
     })
     .await;
     r.with_model(url, None);
-    r.hear("以后不用说人话了", 0.9, 0.9);
+    r.hear("以后不用说人话了");
     let id = r.flight();
     r.reply(id, Action::Remember);
     work_in(&mut r).await;
@@ -275,7 +275,7 @@ async fn what_the_user_has_changed_meanwhile_is_not_overwritten() {
     assert!(asked.lock().unwrap()[1].contains("1. 说人话\n2. 主动一点"));
     // where nothing can be kept nobody is asked
     let mut r = rig("wish-nowhere");
-    r.hear("以后少说话", 0.9, 0.9);
+    r.hear("以后少说话");
     let id = r.flight();
     r.reply(id, Action::Remember);
     assert!(!r.a.kept.pending() && r.log().contains("remember -> failed"));
@@ -290,7 +290,7 @@ async fn another_name_closes_the_record_of_the_task_before() {
     let today = chrono::Local::now().date_naive();
     let name = |n: &str| Action::Task { name: Some(n.into()), lasting: false };
     let does = |r: &mut Rig, words: &str, first: Action, app: &str| {
-        r.hear(words, 0.9, 0.9);
+        r.hear(words);
         let id = r.flight();
         r.reply(id, first);
         r.reply(id, Action::OpenApp { name: app.into() });
@@ -330,7 +330,7 @@ async fn a_task_that_is_over_is_written_down_and_can_be_looked_up() {
     let asked = clerk(&mut r, vec![], |t| says(if t.contains("便宜") { "比了两家，便宜的是第二家，记在 报价.txt" } else { "无" })).await;
     let today = chrono::Local::now().date_naive();
     assert_eq!(r.a.records_text(), "");
-    r.hear("帮我把便宜的那家记下来", 0.9, 0.9);
+    r.hear("帮我把便宜的那家记下来");
     let id = r.flight();
     r.reply(id, Action::Task { name: Some("比较价格".into()), lasting: false });
     r.reply(id, Action::OpenApp { name: "记事本".into() });
@@ -353,10 +353,10 @@ async fn a_task_that_is_over_is_written_down_and_can_be_looked_up() {
         assert!(!all.contains(gone), "one sentence is all that stays: {gone}\n{all}");
     }
     // talk that was not for us is nobody's business
-    r.hear("你晚上想吃什么", 0.1, 0.0);
+    r.a.hears("你晚上想吃什么");
     r.a.stop_task("非指令");
     // and nobody will ever ask about this
-    r.hear("打开计算器", 0.9, 0.9);
+    r.hear("打开计算器");
     let id = r.flight();
     r.reply(id, Action::OpenApp { name: "计算器".into() });
     r.done(true);
@@ -366,7 +366,7 @@ async fn a_task_that_is_over_is_written_down_and_can_be_looked_up() {
     assert!(m.unwritten().is_empty() && !asked.words().iter().any(|w| w.contains("晚上")));
 
     // asked about, it is looked up; nothing of it goes along before
-    r.hear("我今天做了什么", 0.9, 0.9);
+    r.hear("我今天做了什么");
     assert_eq!(r.a.records_text(), format!("\npast_days has records of {today}."));
     let (id, day) = (r.flight(), today.to_string());
     r.answers(id, vec![Action::PastDays { from: day.clone(), to: day.clone() }]);
@@ -381,21 +381,4 @@ async fn a_task_that_is_over_is_written_down_and_can_be_looked_up() {
     m.clear().unwrap();
     r.a.look_up_what_is_kept();
     assert!(r.a.past.is_empty() && r.a.records_text().is_empty() && !r.a.earlier().contains("第二家"));
-}
-
-/// Live opens programs without knowing what the user prefers.
-#[tokio::test]
-async fn with_preferences_live_alone_opens_nothing() {
-    for (preferences, opens) in [("", true), ("我的浏览器是 Firefox", false)] {
-        let mut r = rig("live-preferences");
-        let m = with_memory(&mut r);
-        let Hearing::Always { live, .. } = &mut r.a.hearing else { unreachable!() };
-        live.apps = Arc::new(vec!["Google Chrome".into()]);
-        m.set_preferences(preferences).unwrap();
-        r.a.look_up_what_is_kept();
-        r.a.on_heard("打开浏览器", 0);
-        r.a.on_app("Google Chrome".into(), 0.95, 0.95);
-        assert_eq!(!r.presses().is_empty(), opens, "{preferences}");
-        assert_eq!(r.a.doubt, !opens, "somebody who knows them is asked instead");
-    }
 }

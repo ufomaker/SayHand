@@ -1,16 +1,11 @@
 //! The assistant's own mouse pointer: a small window that clicks pass through, that never takes the focus,
 //! and that is left out of screen captures so neither the model nor our own comparisons see it. It is there only while there is something
 //! to do, and goes to the top of the screen when that is over. There a bar says what is going on, with a button that stops it.
-#[cfg(any(windows, target_os = "macos"))]
 use crate::annotate_window::Pill;
-#[cfg(any(windows, target_os = "macos"))]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(windows)]
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-#[cfg(target_os = "macos")]
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
@@ -30,6 +25,12 @@ pub trait Pointer: Send + Sync {
     fn at(&self, x: i32, y: i32);
     /// Show that something is being clicked here.
     fn press(&self);
+    /// It flies there and is the ball that writes a text from then on, which is drawn elsewhere.
+    fn lend(&self, _: i32, _: i32) {}
+    /// It is a pointer again, from here on.
+    fn back(&self, x: i32, y: i32) {
+        self.at(x, y);
+    }
     /// A task is going on: it stays where it is, also when there is nothing to do for a while.
     fn stay(&self) {}
     /// Nothing to do any more: it goes.
@@ -60,6 +61,9 @@ pub enum Press {
     No,
     /// The ball itself, or the words beside it: the user wants to type.
     Ball,
+    /// The mouse button went down on it. What is meant is known only when it goes up: that was a press, or it was moved and is let go here.
+    Grab,
+    Drop,
     /// The same with the right mouse button: what else there is.
     Menu,
     /// The button beside a trouble that makes it go away.
@@ -73,9 +77,10 @@ pub enum Press {
 }
 
 /// Where the buttons are (x0, y0, x1, y1 on the desktop) while there are any, those on top first. What they are on lets clicks through,
-/// so it is the mouse hook that finds out whether the user means it.
+/// so it is the mouse hook that finds out whether the user means it. The other way round it says where the user's own mouse is, which is not
+/// where the pointer of the system is while that is on loan.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>);
+pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>, Arc<Mutex<Option<(i32, i32)>>>, Arc<Mutex<Option<Instant>>>);
 
 impl StopButton {
     /// Only the one that stops.
@@ -85,6 +90,24 @@ impl StopButton {
 
     pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
         *self.0.lock().unwrap() = all;
+    }
+
+    pub fn hand_at(&self, at: Option<(i32, i32)>) {
+        *self.1.lock().unwrap() = at;
+    }
+
+    /// None as long as the hook has not seen it move.
+    pub fn hand(&self) -> Option<(i32, i32)> {
+        *self.1.lock().unwrap()
+    }
+
+    /// Since when the user has seen that Tab means yes; None: it means what it always does.
+    pub fn asks(&self, since: Option<Instant>) {
+        *self.2.lock().unwrap() = since;
+    }
+
+    pub fn asked(&self) -> Option<Instant> {
+        *self.2.lock().unwrap()
     }
 
     /// Where what they are on ends.
@@ -119,9 +142,18 @@ pub struct Tip {
     now: Arc<Mutex<Place>>,
 }
 
+/// So long after the last thing it did it may be in the middle of something.
+const AT_WORK: Duration = Duration::from_millis(400);
+
 #[derive(Default)]
 struct Place {
     at: Option<(i32, i32)>,
+    /// It is seen here instead, at words that are being written or were. Nothing is ever pressed there.
+    beside: Option<(i32, i32)>,
+    /// It writes.
+    lent: bool,
+    /// When it last did something.
+    used: Option<Instant>,
     since: Option<Instant>,
     stays: bool,
 }
@@ -140,7 +172,7 @@ impl Tip {
     /// None while it is not on the screen.
     pub fn get(&self) -> Option<(i32, i32)> {
         let n = self.now.lock().unwrap();
-        n.at.filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
+        n.beside.or(n.at).filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
     }
 
     /// Where it was last, also if it has left the screen since.
@@ -151,9 +183,40 @@ impl Tip {
     pub fn at(&self, x: i32, y: i32) {
         {
             let mut n = self.now.lock().unwrap();
-            (n.at, n.since) = (Some((x, y)), Some(Instant::now()));
+            let now = Some(Instant::now());
+            (n.at, n.beside, n.lent, n.used, n.since) = (Some((x, y)), None, false, now, now);
         }
         self.pointer.at(x, y);
+    }
+
+    /// Go and write, unless there is something else to do with it: that always comes first.
+    pub fn lend(&self, (x, y): (i32, i32)) -> bool {
+        {
+            let mut n = self.now.lock().unwrap();
+            if n.used.is_some_and(|t| t.elapsed() < AT_WORK) {
+                return false;
+            }
+            (n.beside, n.lent, n.since) = (Some((x, y)), true, Some(Instant::now()));
+        }
+        self.pointer.lend(x, y);
+        true
+    }
+
+    /// It has written so far. False: it had to go, and the rest is written without it.
+    pub fn along(&self, at: (i32, i32)) -> bool {
+        let mut n = self.now.lock().unwrap();
+        if n.lent {
+            (n.beside, n.since) = (Some(at), Some(Instant::now()));
+        }
+        n.lent
+    }
+
+    /// Nothing more to write.
+    pub fn back(&self, (x, y): (i32, i32)) {
+        if self.along((x, y)) {
+            self.now.lock().unwrap().lent = false;
+            self.pointer.back(x, y);
+        }
     }
 
     pub fn press(&self) {
@@ -368,29 +431,44 @@ impl Drop for Window {
     }
 }
 
+#[cfg(windows)]
+fn monitor(at: (i32, i32)) -> MONITORINFO {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
+    i
+}
+
 /// The display with this point on it.
 #[cfg(windows)]
 pub fn display(at: (i32, i32)) -> [i32; 4] {
-    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
-    [i.rcMonitor.left, i.rcMonitor.top, i.rcMonitor.right, i.rcMonitor.bottom]
+    let r = monitor(at).rcMonitor;
+    [r.left, r.top, r.right, r.bottom]
 }
 
 #[cfg(target_os = "macos")]
 pub fn display(at: (i32, i32)) -> [i32; 4] {
-    let all = crate::macos::displays::list();
-    let hit = all
-        .iter()
-        .find(|d| (d.x..d.x + d.w as i32).contains(&at.0) && (d.y..d.y + d.h as i32).contains(&at.1))
-        .or_else(|| all.first());
-    match hit {
-        Some(d) => [d.x, d.y, d.x + d.w as i32, d.y + d.h as i32],
-        None => [0, 0, 1920, 1080],
-    }
+    crate::macos::displays::display_bounds(at)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn display(_at: (i32, i32)) -> [i32; 4] {
+    [0, 0, 1920, 1080]
+}
+
+/// What the taskbar leaves of it: x, y, width, height.
+#[cfg(windows)]
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    let r = monitor(at).rcWork;
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
+}
+
+#[cfg(target_os = "macos")]
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    crate::macos::displays::free_part(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn free_part(_at: (i32, i32)) -> [i32; 4] {
     [0, 0, 1920, 1080]
 }
 
@@ -402,7 +480,12 @@ pub fn scaling(at: (i32, i32)) -> f32 {
     x as f32 / 96.0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn scaling(at: (i32, i32)) -> f32 {
+    crate::macos::displays::scaling(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn scaling(_at: (i32, i32)) -> f32 {
     1.0
 }
@@ -503,10 +586,10 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
     }
 }
 
+#[cfg(windows)]
 impl Overlay {
     /// The window lives on its own thread until this value is dropped.
     /// `size`: of the pointer in pixels at 100 % scaling. `rest`: so long after the last thing it did it goes by itself, unless a task is going on.
-    #[cfg(windows)]
     pub fn start(stop: StopButton, size: u32, rest: Duration) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
         std::thread::spawn(move || match Window::new(size, scaling((0, 0))) {
@@ -519,8 +602,10 @@ impl Overlay {
         up.recv().context("光标窗口线程退出")??;
         Ok(Self(tx))
     }
+}
 
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+impl Overlay {
     pub fn start(stop: StopButton, size: u32, rest: Duration) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
         std::thread::spawn(move || {
@@ -609,22 +694,23 @@ impl Overlay {
         up.recv().context("光标窗口线程退出")??;
         Ok(Self(tx))
     }
+}
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos")))]
+impl Overlay {
     pub fn start(_stop: StopButton, _size: u32, _rest: Duration) -> Result<Self> {
-        anyhow::bail!("macOS 光标叠加层尚未实现（计划于 M3）")
+        anyhow::bail!("当前平台暂不支持光标叠加层")
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use windows::Win32::System::StationsAndDesktops::*;
 
     /// Runs on a desktop of its own, which is never shown, so nothing appears on the user's screen.
-    #[cfg(windows)]
     #[test]
     fn window_floats_without_getting_in_the_way() {
-        use windows::Win32::System::StationsAndDesktops::*;
         std::thread::spawn(|| unsafe {
             let d = CreateDesktopW(w!("sayhand-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
             SetThreadDesktop(d).unwrap();

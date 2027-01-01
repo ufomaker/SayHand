@@ -1,33 +1,6 @@
 # Sentences added to a request in certain situations. Keys are fixed; "" sends nothing; a missing key uses the default.
 # {name} is replaced by the current value.
 
-# the user still holds the talk key: can something be started with what was heard so far ([provider.*] ahead)? A request of its own, answered with 能 or 等
-clear = """一个人坐在 Windows 电脑前，按住说话键对电脑助手说话，助手会替他操作电脑。下面是到现在为止听写到的字，话可能还没说完。
-判断：现在是不是已经听得出要办什么，可以先动手做一步能退回来的操作（比如打开用得上的程序或网页、切到那个窗口、点到要改的地方）？
-还听不出要做什么、对象还没说出来、在自言自语、跟别人说话、犹豫、让你先别动：都算不能。
-只回答一个字：能 或 等。"""
-
-# the microphone is always open ([provider.*] live = "deepseek") and no task is going on: was that meant for the assistant? A request of its own, answered with 是 or 否; how sure it has to be: [live] gate
-meant = """一个人坐在 Windows 电脑前，麦克风一直开着。电脑里有一个语音助手，名字叫 SayHand，能替他点鼠标、打字、开程序、查东西，也能和他对话。下面按先后列出刚才的情况。“听到”是麦克风自动听写的，会听错字，也分不出是谁说的；“助手”是助手给他的回答。
-只判断最后一行：是不是对助手说的？要它做事、让它停、问它、叫它、跟它打招呼，都算。
-- 听写不认识 SayHand 这个名字，会写成读音相近的字或英文，比如 say hand、hey hand、say hi、赛汉、黑汉。放在称呼的位置、照字面意思又不通的，就是在叫它。
-- 没有叫别人的名字、前面也没有在跟别人说话，开口就是“你好”“hello”“喂”“在吗”这样的招呼，也是跟它打的，不用带名字。
-- 助手刚回答完，紧接着的话多半是冲着这个回答说的：追问、纠正、补充要求、对结果表示疑问，就是。转头把结果讲给旁边的人听，不是。
-- 一句话就能在这台电脑上照着做的，比如开关窗口、翻页、点某个按钮、改字、播放暂停、查东西、接着上一步说“继续”“不对，是那个”，没有迹象是在跟别人说，就是。
-- 在跟旁边的人聊天、打电话教别人操作、视频里的讲解和台词、念稿子举的例子、自己嘀咕，不是。看前几行就知道当时是哪一种；但他随时会在中间插一句给助手的。
-只回答一个字：是 或 否。"""
-
-# a longer request, and no Live to judge it: does it take a plan ([provider.*] think)? A request of its own, at the same time as the first step, answered with 是 or 否
-hard = """一个人坐在 Windows 电脑前，让电脑助手替他做事。助手看着屏幕一步步点鼠标、打字，平时不停下来想。下面是他说的话。
-判断：动手之前，是不是要先查清楚、比较一下，或者想好先后？
-- 要从几个地方找到东西再合起来，要在几样里挑，有好几个条件要一起满足，做错顺序就得重来，要自己构思一篇东西：是。
-- 看着屏幕就知道下一步的，步骤多也一样，比如开程序、搜索、播放、改几个字、照他说的内容填：否。
-- 聊天，问屏幕上的东西：否。
-拿不准就是否。只回答一个字：是 或 否。"""
-
-# the answer to that was 是, or Live asked for planning first
-think = "这件事要先弄清楚或者先计划一下。先把整条路想一遍，眼前能做的现在就做；再在这一次的最后用一句 take_note，把后面的拆成几小步记下，每步写明屏幕上看到什么算做完。"
-
 # old screenshots are about to be dropped ([provider.*] keep_tokens); sent once, with a request that is made anyway
 clearing = "旧截图快要清掉了。前面从截图上查到、以后还要用、现在屏幕上又看不见的，这一次写完动作，再用一句 take_note 记下。没有就不记，不用为它多想。"
 
@@ -40,6 +13,9 @@ only_text = "你上一次只写了文字，没有调用函数。写在外面的�
 # the model wants to wait for the user, who has said everything; nothing was said to them, and the task is not done. Asked once for the same words
 stops_short = "用户的话你都看到了，他已经 {seconds} 秒没有出声，在等你；你上一次没动手也没说话，就停下来等他了。看看他要的办完没有：没办完就接着做；没听懂，或者他是问你、跟你打招呼，就用 reply 说一句；办完了就 done。他叫你停、叫你等着，话明显只说了半截，或者不是对你说的，才再 wait for=user。"
 
+# the user has said something new while the steps of the last answer are still being done; which ones those are is said right before this
+in_between = "用户在这中间说了新的话。手上的步骤没有停，剩下的会自己接着做，不要再写一遍。先看新的话和它们是什么关系：排在后面办的，或者不影响它们的，只写 wait for=user，全部做完会再叫你；要先办新的，或者剩下的不要了、要改，就直接写新的步骤，写了，剩下的就不再做；只是问你什么，用 reply 答一句（finished=false），再 wait for=user；叫你停，就 done。"
+
 # the user has said something new while a task is going on
 spoken_up = "The user says 后面最新的几句，是你做这件事的时候他说的，先顾它：问你什么，就先用 reply 答一句（finished=false），再接着做；要改、要加、叫你停，就照他说的来；像是对你说的、字却听错了，先照屏幕上的名字猜，猜不出就用 reply 问一句。跟你无关的，接着做手上的事。"
 
@@ -47,7 +23,7 @@ spoken_up = "The user says 后面最新的几句，是你做这件事的时候�
 crossed = "截图上的小红十字是程序替你画的，屏幕上没有：它的正中间，就是你上次点下去的地方。点偏了，就看它跟目标差多少，挪过去再点；点中了，不用再点。"
 
 # waiting for the screen
-waiting = "你已经等屏幕 {seconds} 秒了。"
+waiting = "你已经等屏幕 {seconds} 秒了。再写 wait，很久才会看下一眼；还要盯着，就写 look_again。"
 
 # checking its own annotations
 review = "你的标注画好了，这张截图上看得到。看一眼：有不对的就改；都对就 done。这一次只能画和写。"

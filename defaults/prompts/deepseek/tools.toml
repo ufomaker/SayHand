@@ -1,11 +1,13 @@
 # Tool and field descriptions as the model sees them. Keys are fixed; a missing key uses the default.
 
 # input, as steps of act
-act = "用鼠标和键盘操作电脑：一步，或者好几步按顺序做，中间不再看屏幕。现在看得准的几步写在一次里。steps 里每一步以 do 开头，do 只有这几种：click、double_click、right_click、move、drag、hold、release、scroll、type_text、hotkey、open_app、pause、wait、task、take_note。"
-act_film = "还有 watch。"   # added with [model] film
+act = "用鼠标和键盘操作电脑：一步，或者好几步按顺序做，中间不再看屏幕。现在看得准的几步写在一次里。steps 里每一步以 do 开头，do 只有这几种：click、double_click、right_click、move、drag、hold、release、scroll、type_text、hotkey、open_app、pause、wait、look_again、task、take_note。"
+act_film = "还有 watch。"   # added unless [model] look_back_s is 0
 click = "左键点一下截图上的 (x, y)。原点在左上角。"
 target = "要点的是什么、长什么样、在哪一块或挨着什么，比如：顶上工具栏里的保存图标，软盘样子。"
+target_text = "要点的东西自己上面写着的字，照抄，程序照着字对准。它是图标、小方框、箭头、小叉、开关这类自己没有字的，或者是往一段字里放光标，就写空的，不要写旁边的字。"   # only with [provider.*] by_words
 small = "要点的东西小，或者看不清，就是 true：程序先放大那一块，找准了再点。别的是 false。"
+on = "x、y 是按哪张图数的：整屏的截图写 0，放大图写它的编号。"
 double_click = "双击，比如打开桌面图标或文件。"
 right_click = "右键点一下。"
 move = "把鼠标移到 (x, y)，不点，比如让悬停菜单出来。按住鼠标键的时候，就是拖着走。"
@@ -17,15 +19,16 @@ scroll = "把鼠标放在 (x, y) 滚动滚轮。一格大约三行。"
 type_text = "在现在的输入位置打字。换行只用在纯文本编辑器里。"
 hotkey = "按一个键或组合键，比如 enter、esc、ctrl+f、alt+f4。按键都用它。"
 open_app = "像人那样打开程序：按 win、打名字、回车，一次做完。名字用这台电脑的开始菜单里的叫法。"
-pause = "写在两步之间：后一步在前一步之后过这么多毫秒再做，比如要隔开点几次，或者下一步要等一下才能用。停着的时候看不到屏幕，所以别用它等画面里的东西走到、放完、加载好；要等这些就写 wait，新图来了还早，就再 wait 一次。正按住什么的时候，还是按时间等。"
+pause = "写在两步之间：后一步在前一步之后过这么多毫秒再做，比如要隔开点几次，或者下一步要等一下才能用。停着的时候看不到屏幕，所以别用它等画面里的东西走到、放完、加载好；要等这些就写 wait，新图来了还早，就再写一次。正按住什么的时候，还是按时间等。"
 act_wait = "写在最后：等下一张图，不用写时间。画面动过又停稳了，就截给你；一直没有动静，大约 1.5 秒后也会截；一直在动，最多等 2.5 秒。用在做完以后要打开、要加载的时候。不写它，程序也会等画面停下来再截图，只是等得短一点。"
+look_again = "写在最后，代替 wait：画面一直在动，你要盯着它，看准时候动手，或者看它什么时候办完。ms 是最迟过多少毫秒再看一眼，先停稳了会提前看。眼看就要动手的写几百，下载、安装写几千到几万。等得越久，看得越疏。"
 task = "给正在做的事起个名字，显示在屏幕顶上给用户看，两到十个字，比如：比较显卡价格。name=null 是收起来。"
 task_lasting = "true：约好一直陪着，直到用户说结束，比如开会时翻译、他念稿你配合、到他发言时替他写。中间很久没有你的事也不会断。平常要办完的事是 false。"
 take_note = "记一句以后还要用、又没法再看到的东西。只在程序叫你先计划、等加载、事情办完、换去做别的，或者旧截图快要清掉的时候用，平时不用。"
-watch = "回看刚过去的 20 秒：程序一直替你留着屏幕的画面，用户跟你说话以前的也在。用户问刚才屏幕上有什么、他刚才做了什么，或者有提示、口令、动画一闪而过，就用它。(x, y) 到 (to_x, to_y) 是要看的那一块，不知道在哪，就给整个屏幕；画面和下一张截图一起给你。和别的步骤写在同一次里，看的是它们做完以后的。现在的截图上看得到的，不用它。"
+watch = "回看刚过去的 {look_back_s} 秒：屏幕的画面一直留着，用户说话以前的也在。用户问刚才屏幕上有什么、他刚才做了什么，或者有提示、口令、动画一闪而过，就用它。(x, y) 到 (to_x, to_y) 是要看的那一块，越小越清楚，不知道在哪就给整个屏幕；画面和下一张截图一起给你。和别的步骤写在同一次里，看的是它们做完以后的。现在的截图上看得到的，不用它。"
 
 # screenshots
-look_closer = "放大屏幕上的一块：(x, y) 是它的左上角，(to_x, to_y) 是右下角，按现在这张截图算。放大的图和下一张截图一起给你，用来读小字、看清细节。"
+look_closer = "放大屏幕上的一块或几块：parts 里每块一项，(x, y) 是它的左上角，(to_x, to_y) 是右下角，按现在这张截图算，最多四块。放大的图和下一张截图一起给你，用来读小字、看清细节。"
 look_closer_second_look = "只是要点一个小东西，不用它：直接 click，写 small=true。"   # added with second_look
 look_back = "再看一次下面列出的之前的整页画面，最多四张，会和下一张截图一起给你。用在用户或者任务提到、而现在已经看不到的东西上。只能看：坐标总是按现在的屏幕算。"
 past_days = "查前些天的使用记录：哪天、用户说了什么、做到哪、你怎么回的。用户问起昨天、前几天做过什么，或者要接着做那时候的事，才用。from 和 to 是日期，写成 2026-12-26 的样子；只查一天就写成一样的。"
@@ -61,14 +64,3 @@ done = "用户要的都办完了，屏幕上也看得到。"
 
 # the user's lasting wishes: a request of its own that sees only what the user said, see remember in notes.toml
 change = "改偏好：remove 是要去掉的编号，add 是要加上的句子。没有要改的，两个都给空的。"
-
-# text-only request
-quick_open_app = "从开始菜单打开一个程序。"
-quick_open_app_name = "程序在这台电脑的开始菜单里的叫法。"
-quick_wait = "其他情况。"
-quick_erase = "擦掉屏幕上画的、写的东西。"
-quick_erase_id = "all，或者清单里某一个标注的 id。"
-quick_erase_only = "用户没有要别的，就是 true。"
-quick_show_again = "把已经没有了的字再写到屏幕上。"
-quick_show_again_id = "清单里那条字的 id。"
-quick_show_again_only = "用户只是想再看一眼那条字，没有要别的，就是 true。"

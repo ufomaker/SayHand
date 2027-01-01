@@ -13,7 +13,7 @@ use crate::offers::{alike, models};
 use crate::probe::{Refusal, keep_in, kept_in, meaning, seconds};
 use crate::transcriber::{self, wav};
 use crate::ui::t;
-use crate::wire::{self, BadAddress};
+use crate::wire::{self, BadAddress, Talk};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -155,7 +155,8 @@ pub type Came = (reqwest::StatusCode, String);
 /// Ask once. `sound` is as it comes from the microphone. `languages`: what is likely to be spoken; empty: zh and en.
 pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, auth: Option<&HeaderValue>, languages: &[String], sound: &[i16]) -> Result<Came> {
     let file = wav(&audio::at_rate(sound, PLAIN_RATE), PLAIN_RATE);
-    let mut r = http.post(address);
+    // every recording stands for itself
+    let mut r = http.post(address).headers(Talk::begin().papers(address));
     if let Some(a) = auth {
         r = r.header("Authorization", a);
     }
@@ -232,6 +233,7 @@ impl Open {
     pub fn request(&self, auth: Option<&HeaderValue>) -> Result<Request> {
         let more = if self.way == Way::AliLine { format!("model={}", self.model.trim()) } else { "intent=transcription".into() };
         let mut r = format!("{}?{more}", self.address).into_client_request()?;
+        r.headers_mut().extend(Talk::begin().papers(&self.address));
         if let Some(a) = auth {
             r.headers_mut().insert("Authorization", a.clone());
         }
@@ -361,8 +363,9 @@ fn spoken(voice: &str, text: &str) -> Result<Vec<i16>> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn spoken(_voice: &str, _text: &str) -> Result<Vec<i16>> {
-    anyhow::bail!("Windows speech synthesis is unavailable on this platform")
+    anyhow::bail!("SpeechSynthesizer test helper is Windows-only")
 }
 
 /// At least half of what was said came back, in this order. Some write other characters for the same words.
@@ -396,6 +399,7 @@ async fn tried(http: &reqwest::Client, written: &str, model: &str, auth: Option<
     };
     let redact = |r: Refusal| match (r, auth) {
         (Refusal::Other(e), Some(a)) => Refusal::Other(a.redact(&e)),
+        (Refusal::Key(e), Some(a)) => Refusal::Key(a.redact(&e)),
         (r, _) => r,
     };
     let mut worst = Refusal::NotAnApi;
