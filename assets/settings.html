@@ -263,6 +263,23 @@ main.advanced>header{display:none}
 .sheet textarea{flex:1;min-width:0;padding:0 10px 0 0;border:0;background:none;resize:none;overflow-wrap:anywhere;user-select:text;cursor:text;scrollbar-width:thin;scrollbar-color:#c3c6cd transparent}
 .sheet textarea:focus{outline:none}
 .count{margin:12px 2px 0;font-size:13px;color:var(--sub);flex:none}
+/* usage & balance */
+.u-scroll{flex:1;min-height:0;overflow-y:auto;padding-right:2px;display:grid;gap:12px;align-content:start;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
+.u-card{padding:14px 16px;border-radius:16px;background:var(--soft);display:grid;gap:8px}
+.u-card h3{margin:0;font-size:13px;font-weight:500;color:var(--sub);display:flex;justify-content:space-between;align-items:center}
+.u-big{font-size:22px;font-weight:600;line-height:1.25;font-variant-numeric:tabular-nums}
+.u-big.low{color:var(--bad)}
+.u-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;font-size:13px;color:var(--sub)}
+.u-grid b{display:block;font-size:14px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+.u-m{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+.u-m:last-child{border-bottom:0;padding-bottom:0}
+.u-m .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.u-m .val{flex:none;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
+.u-link{color:var(--ink);text-decoration:underline;text-decoration-color:#c5c8cf;text-underline-offset:3px;font-size:13px}
+.u-act{display:flex;justify-content:space-between;align-items:center;gap:10px;flex:none;margin-top:8px}
+.row .bal-low{color:var(--bad);font-weight:600}
+.row .mini{min-height:28px;padding:0 10px;border-radius:8px;background:var(--track);font-size:12px;color:var(--ink);flex:none}
+.row .mini:hover{background:var(--down)}
 .count.no{color:var(--bad)}
 .sheet~.count{min-height:21px;margin-bottom:12px}
 .line.fresh{animation:fresh .42s var(--spring)}
@@ -310,6 +327,12 @@ const WORDS = {
     size: "指针大小",
     ask_first: "发送、删除、付款前确认", "about-ask_first": "执行无法撤销的操作前先询问你。",
     latency: "延迟测试", "about-latency": "发送一次简短请求，不含截图。实际操作耗时更长。", speak: "请说话", write: "正在识别…", first: "出声到首字", whole: "说完到整句",
+    dsBal: "DeepSeek 余额", dsLow: "偏低", dsGrant: "含赠送", refresh: "刷新", refreshing: "刷新中…", topup: "充值",
+    usageNav: "用量与费用", usageTitle: "用量与费用", pToday: "今日", p7d: "近 7 天", pAll: "累计",
+    uWork: "执行模型（操作）", uVoice: "语音模型（听写）", uModels: "按模型明细", uEmpty: "暂无记录",
+    uCalls: "调用次数", uIn: "输入 Token", uCache: "缓存命中", uOut: "输出 Token", uThought: "思考",
+    uSecs: "音频时长", uSecUnit: "秒", uApiSpend: "API 费用", uPlanEquiv: "订阅额度", uPlanNote: "约合 API",
+    uLogs: "打开日志目录", uUpdated: "更新于",
     // what can be added with one press: on the button, and as it is written down; … is for the user to fill in
     ideas: [["干活更积极", "干活更积极"], ["少说话", "少说话"], ["多等我确认", "多等我确认，动手前先问我"], ["主要教我怎么做", "主要教我怎么做，不要替我操作"], ["默认用…浏览器", "默认用 … 浏览器"]],
   },
@@ -338,6 +361,12 @@ const WORDS = {
     size: "Pointer size",
     ask_first: "Confirm send, delete, pay", "about-ask_first": "Asks you before it does something that can’t be undone.",
     latency: "Latency test", "about-latency": "Sends one short request without a screenshot. Real actions take longer.", speak: "Say something", write: "Transcribing…", first: "To the first word", whole: "To the full text",
+    dsBal: "DeepSeek balance", dsLow: "Low", dsGrant: "incl. grant", refresh: "Refresh", refreshing: "Refreshing…", topup: "Top up",
+    usageNav: "Usage & costs", usageTitle: "Usage & costs", pToday: "Today", p7d: "7 days", pAll: "All",
+    uWork: "Action model", uVoice: "Speech model", uModels: "By model", uEmpty: "No records yet",
+    uCalls: "Calls", uIn: "Input tokens", uCache: "Cache hit", uOut: "Output tokens", uThought: "Thought",
+    uSecs: "Audio duration", uSecUnit: "s", uApiSpend: "API spend", uPlanEquiv: "Plan allowance", uPlanNote: "API equiv.",
+    uLogs: "Open logs", uUpdated: "Updated",
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
   },
 };
@@ -376,7 +405,7 @@ let state = null;
 // Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref, advanced: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
 // was: the one that is open alone, as it stands in the list, null: a new one; text: as it is now; at: how far down the list was.
 // edit: another key is being typed although there is one. form, test: the user's own service, as typed and what came of trying it. names: the models it says it has, { of: which address and key, n: which question, all: [[id, full], …], null while it is asked }. pick: the list of microphones is open.
-let view = { page: "", from: "first", who: "deepseek", side: "work", tab: "gpt", id: "", up: "model", edit: false, form: {}, test: null, names: null, pick: false, setup: false, busy: false, wrong: "", sure: "", said: "", grab: false, grabbed: "", was: null, text: "", at: 0 };
+let view = { page: "", from: "first", who: "deepseek", side: "work", tab: "gpt", id: "", up: "model", edit: false, form: {}, test: null, names: null, pick: false, setup: false, busy: false, wrong: "", sure: "", said: "", grab: false, grabbed: "", was: null, text: "", at: 0, period: "today" };
 let heard = 0, fresh = "", hearing = false;
 const last = { work: "", hear: "" }; // the user's own service each side used while this window was open
 
@@ -935,11 +964,62 @@ const PAGES = {
         el("button", { class: "card" + (state[side] ? "" : " miss"), id: side, onclick: () => open(side) }, el("span", { class: "top" }, w(side), icon(side)), el("b", { class: big(side).length > 14 && "long" }, big(side)), el("small", {}, small(side) || "\u00a0")))),
       el("div", { class: "rows group" }, speaks(choice(ways())), speaks(hotkey()), speaks(micRow())),
       el("div", { class: "rows group" },
+        state.quota?.deepseek_balance_text && el("div", { class: "row", id: "ds-bal" },
+          el("span", {}, w("dsBal")),
+          el("span", { class: "note" + (state.quota.deepseek_balance_low ? " bal-low" : "") }, state.quota.deepseek_balance_text + (state.quota.deepseek_balance_low ? " · " + w("dsLow") : "")),
+          el("button", { class: "mini", onclick: () => tell("refresh_quota") }, state.quota.refreshing ? w("refreshing") : w("refresh"))),
+        el("button", { class: "row", id: "usage-nav", onclick: () => move({ page: "usage" }) },
+          el("span", {}, w("usageNav")),
+          el("span", { class: "note" }, usageSummary(state.quota)),
+          icon("more")),
         state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
         state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
         el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
       el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), text(w("advanced"), () => tell("advanced"), { id: "advanced" }), version(), text(w("agent"), () => { tell("agent"); say(w("copied")); draw(); }, { id: "agent" })]),
       micList(),
+    ];
+  },
+  usage: () => {
+    const q = state.quota || {};
+    const u = q.usage || { today: emptyPeriod(), days7: emptyPeriod(), all: emptyPeriod(), by_model: [] };
+    const pKey = view.period || "today";
+    const p = u[pKey] || emptyPeriod();
+    const work = p.work || {}, voice = p.voice || {};
+    const cachePct = work.input_tokens > 0 ? Math.round((work.cached_tokens || 0) * 100 / work.input_tokens) : 0;
+    const isPlanWork = (work.plan_worth_usd || 0) > 0 && (work.api_usd || 0) <= 0;
+    const models = u.by_model || [];
+    return [
+      el("h1", { style: "margin-bottom:12px" }, w("usageTitle")),
+      el("div", { style: "margin-bottom:12px;flex:none" }, segWide("period", pKey, [["today", w("pToday")], ["days7", w("p7d")], ["all", w("pAll")]], (v) => move({ period: v }))),
+      el("div", { class: "u-scroll" },
+        el("div", { class: "u-card" },
+          el("h3", {}, el("span", {}, w("uWork")), isPlanWork && text(w("usage"), () => tell("open", { what: "usage" }), { class: "u-link" })),
+          el("div", { class: "u-big" }, isPlanWork ? `${w("uPlanEquiv")} · ${w("uPlanNote")} ${fmtUsd(work.plan_worth_usd)}` : fmtUsd(work.api_usd || 0)),
+          el("div", { class: "u-grid" },
+            el("div", {}, w("uCalls"), el("b", {}, fmtNum(work.calls || 0))),
+            el("div", {}, w("uIn"), el("b", {}, `${fmtNum(work.input_tokens || 0)} (${w("uCache")} ${cachePct}%)`)),
+            el("div", {}, w("uOut"), el("b", {}, fmtNum(work.output_tokens || 0) + ((work.thought_tokens || 0) > 0 ? ` · ${w("uThought")} ${fmtNum(work.thought_tokens)}` : ""))),
+            el("div", {}, isPlanWork ? w("uApiSpend") : w("uPlanEquiv"), el("b", {}, isPlanWork ? fmtUsd(work.api_usd || 0) : fmtUsd(work.plan_worth_usd || 0))))),
+        el("div", { class: "u-card" },
+          el("h3", {}, el("span", {}, w("uVoice")), q.deepseek_balance_text && text(w("topup"), () => tell("open", { what: "pay-deepseek" }), { class: "u-link" })),
+          el("div", { class: "u-big" }, fmtUsd(voice.api_usd || 0)),
+          el("div", { class: "u-grid" },
+            el("div", {}, w("uCalls"), el("b", {}, fmtNum(voice.calls || 0))),
+            el("div", {}, w("uSecs"), el("b", {}, `${(voice.audio_seconds || 0).toFixed(1)} ${w("uSecUnit")}`))),
+          q.deepseek_balance_text && el("div", { class: "u-m", style: "border-top:1px solid var(--line);margin-top:4px;padding-top:8px" },
+            el("span", { class: "nm" }, w("dsBal") + (q.deepseek_granted_text ? `（${w("dsGrant")} ${q.deepseek_granted_text}）` : "")),
+            el("span", { class: "val" + (q.deepseek_balance_low ? " bal-low" : "") }, q.deepseek_balance_text))),
+        el("div", { class: "u-card" },
+          el("h3", {}, el("span", {}, w("uModels")), q.updated_at && el("span", {}, `${w("uUpdated")} ${q.updated_at}`)),
+          models.length ? models.map((m) => el("div", { class: "u-m" },
+            el("span", { class: "nm" }, m.model),
+            el("span", { class: "val" }, m.kind === "voice"
+              ? `${m.calls} · ${(m.audio_seconds || 0).toFixed(1)}${w("uSecUnit")} · ${fmtUsd(m.api_usd || 0)}`
+              : `${m.calls} · ${fmtNum((m.input_tokens || 0) + (m.output_tokens || 0))} tok · ${(m.plan_worth_usd || 0) > 0 && (m.api_usd || 0) <= 0 ? `≈${fmtUsd(m.plan_worth_usd)}` : fmtUsd(m.api_usd || 0)}`)))
+            : el("div", { class: "tiny" }, w("uEmpty")))),
+      el("div", { class: "u-act" },
+        text(q.refreshing ? w("refreshing") : w("refresh"), () => tell("refresh_quota"), { class: "txt" }),
+        text(w("uLogs"), () => tell("open_logs"), { class: "txt" })),
     ];
   },
   prefs: () => {
@@ -1093,7 +1173,24 @@ const PAGES = {
   },
 };
 
-const BACK = { first: () => "hello", hearing: () => (view.setup ? "hello" : "home"), mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => (state.hear ? "talk" : "hearing"), model: () => "home", prefs: () => "home", pref: () => "prefs", key: () => view.from, custom: () => view.from, service: () => view.up, login: () => view.from };
+const BACK = { first: () => "hello", hearing: () => (view.setup ? "hello" : "home"), mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => (state.hear ? "talk" : "hearing"), model: () => "home", prefs: () => "home", pref: () => "prefs", usage: () => "home", key: () => view.from, custom: () => view.from, service: () => view.up, login: () => view.from };
+const emptyPeriod = () => ({ work: {}, voice: {}, total_api_usd: 0, total_plan_worth_usd: 0 });
+const fmtUsd = (v) => { const n = Number(v || 0); return "$" + (n === 0 ? "0.00" : n < 0.01 ? n.toFixed(4) : n.toFixed(2)); };
+const fmtNum = (v) => Number(v || 0).toLocaleString("en-US");
+function usageSummary(q) {
+  const t = q?.usage?.today;
+  if (!t) return "";
+  const calls = (t.work?.calls || 0) + (t.voice?.calls || 0);
+  if (!calls) return "";
+  if ((t.total_plan_worth_usd || 0) > 0 && (t.total_api_usd || 0) <= 0.01) return `${w("pToday")} ${calls} · ≈${fmtUsd(t.total_plan_worth_usd)}`;
+  return `${w("pToday")} ${calls} · ${fmtUsd((t.total_api_usd || 0) + (t.total_plan_worth_usd || 0))}`;
+}
+function segWide(id, value, options, onPick) {
+  const i = Math.max(0, options.findIndex((o) => o[0] === value));
+  return el("div", { class: "seg wide", style: `--n:${options.length}` },
+    el("i", { class: "thumb", id: "t-" + id, style: `transform:translateX(${i * 100}%)` }),
+    options.map(([v, label]) => el("button", { "aria-pressed": v === value, onclick: () => onPick(v) }, label)));
+}
 const SKIP = { first: "mic", mic: "talk", talk: "ready" };
 
 // The first start is over: the ball goes to its place at the top of the screen, and the program takes over from there.
@@ -1331,6 +1428,11 @@ const SAYS = {
   full(m) {
     for (const x of m.services) Object.assign(state.services.find((y) => y.id === x.id) || {}, { full: x.full });
     if (["home", "model", "custom"].includes(view.page) && document.activeElement?.tagName !== "INPUT") draw();
+  },
+  quota(m) {
+    if (!state) return;
+    state.quota = m.quota;
+    if (["home", "usage"].includes(view.page) && document.activeElement?.tagName !== "INPUT") draw();
   },
   pasted(m) {
     if (document.getElementById("key") && !view.busy) move({ key: m.text, wrong: "" });

@@ -297,8 +297,20 @@ impl State {
         if let Some((text, _)) = self.note.as_ref().filter(|n| look.note.is_empty() && fresh(n.1, NOTE_STAYS)) {
             look.note = text.clone();
         }
+        let bare = look.bare();
+        // Attach passive compact quota badge only when idle and unobstructed.
+        if bare
+            && !self.hidden
+            && !f.mic
+            && look.note.is_empty()
+            && self.typing.is_none()
+            && let Some(q) = &self.quota
+            && !q.text.is_empty()
+        {
+            look.text = q.text.clone();
+        }
         // whoever is listened to can see it, always
-        (!self.hidden || !look.bare() || f.mic).then_some(look)
+        (!self.hidden || !bare || f.mic).then_some(look)
     }
 
     fn at_work(&self, now: Instant) -> Look {

@@ -2036,7 +2036,7 @@ mod tests {
                 match then {
                     Then::Window => {
                         s.fg.store(5, Ordering::Relaxed);
-                        nap(15);
+                        nap(5);
                         store.push(flat(800, 600, 20));
                     }
                     Then::NewWords => gen_.store(2, Ordering::Relaxed),

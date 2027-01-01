@@ -2,8 +2,9 @@
 use crate::config::{Budget, Price};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(windows)]
@@ -285,6 +286,160 @@ pub fn summary(path: &Path, since: Option<&str>, today: &str) -> Summary {
     out
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UsageBucket {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub audio_seconds: f64,
+    pub api_usd: f64,
+    pub plan_worth_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ModelUsage {
+    pub model: String,
+    pub kind: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub audio_seconds: f64,
+    pub api_usd: f64,
+    pub plan_worth_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UsagePeriod {
+    pub work: UsageBucket,
+    pub voice: UsageBucket,
+    pub total_api_usd: f64,
+    pub total_plan_worth_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UsageBreakdown {
+    pub today: UsagePeriod,
+    pub days7: UsagePeriod,
+    pub all: UsagePeriod,
+    pub by_model: Vec<ModelUsage>,
+}
+
+fn add_finite(dst: &mut f64, v: f64) {
+    if v.is_finite() && v > 0.0 {
+        *dst += v;
+    }
+}
+
+fn record_period(p: &mut UsagePeriod, voice: bool, tokens: (u64, u64, u64, u64), secs: f64, api_usd: f64, worth: f64) {
+    let b = if voice { &mut p.voice } else { &mut p.work };
+    b.calls += 1;
+    b.input_tokens += tokens.0;
+    b.cached_tokens += tokens.1;
+    b.output_tokens += tokens.2;
+    b.thought_tokens += tokens.3;
+    add_finite(&mut b.audio_seconds, secs);
+    add_finite(&mut b.api_usd, api_usd);
+    add_finite(&mut b.plan_worth_usd, worth);
+    add_finite(&mut p.total_api_usd, api_usd);
+    add_finite(&mut p.total_plan_worth_usd, worth);
+}
+
+pub fn summarize_usage(costs_path: &Path) -> UsageBreakdown {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    summarize_usage_for_today(costs_path, &today)
+}
+
+pub fn summarize_usage_for_today(costs_path: &Path, today: &str) -> UsageBreakdown {
+    let Ok(text) = std::fs::read_to_string(costs_path) else {
+        return UsageBreakdown::default();
+    };
+    let since_7d = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.checked_sub_days(chrono::Days::new(6)))
+        .map(|d| d.format("%Y-%m-%d").to_string());
+
+    let mut out = UsageBreakdown::default();
+    let mut models: BTreeMap<(String, String), ModelUsage> = BTreeMap::new();
+
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let kind_raw = v["kind"].as_str().unwrap_or("model");
+        if kind_raw == "day" {
+            continue;
+        }
+        let is_voice = matches!(kind_raw, "transcribe" | "listener" | "live");
+        let day = v["at"].as_str().and_then(|a| a.get(..10)).unwrap_or("");
+        let info = &v["info"];
+        let usd = v["usd"].as_f64().unwrap_or(0.0);
+        let worth = info["worth"].as_f64().or_else(|| v["worth"].as_f64()).unwrap_or(0.0);
+        // Strictly separate API spend from ChatGPT subscription equivalent worth.
+        let (api_usd, plan_worth_usd) = if worth > 0.0 && usd <= 0.0 { (0.0, worth) } else { (usd, worth) };
+
+        let usage = if info["usage"].is_object() { &info["usage"] } else { &v["usage"] };
+        let in_tok = usage["in"].as_u64().or_else(|| usage["input_tokens"].as_u64()).unwrap_or(0);
+        let cached_tok = usage["cached"]
+            .as_u64()
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or(0);
+        let out_tok = usage["out"].as_u64().or_else(|| usage["output_tokens"].as_u64()).unwrap_or(0);
+        let thought_tok = usage["thought"]
+            .as_u64()
+            .or_else(|| usage["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .unwrap_or(0);
+        let secs = info["seconds"]
+            .as_f64()
+            .or_else(|| info["session_seconds"].as_f64())
+            .or_else(|| v["seconds"].as_f64())
+            .unwrap_or(0.0);
+        let model = info["model"]
+            .as_str()
+            .or_else(|| v["model"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if is_voice { "voice" } else { "unknown" })
+            .to_string();
+
+        record_period(&mut out.all, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+        if day == today {
+            record_period(&mut out.today, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+        }
+        if let Some(s) = &since_7d
+            && day >= s.as_str()
+            && day <= today
+        {
+            record_period(&mut out.days7, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+        }
+
+        let bucket_kind = if is_voice { "voice" } else { "work" }.to_string();
+        let entry = models.entry((model.clone(), bucket_kind.clone())).or_insert_with(|| ModelUsage {
+            model,
+            kind: bucket_kind,
+            ..Default::default()
+        });
+        entry.calls += 1;
+        entry.input_tokens += in_tok;
+        entry.cached_tokens += cached_tok;
+        entry.output_tokens += out_tok;
+        entry.thought_tokens += thought_tok;
+        add_finite(&mut entry.audio_seconds, secs);
+        add_finite(&mut entry.api_usd, api_usd);
+        add_finite(&mut entry.plan_worth_usd, plan_worth_usd);
+    }
+
+    let mut by_model: Vec<ModelUsage> = models.into_values().collect();
+    by_model.sort_by(|a, b| {
+        (b.api_usd + b.plan_worth_usd)
+            .total_cmp(&(a.api_usd + a.plan_worth_usd))
+            .then_with(|| b.calls.cmp(&a.calls))
+    });
+    by_model.truncate(12);
+    out.by_model = by_model;
+    out
+}
+
 #[cfg(test)]
 pub fn sum_up_for_test(path: &Path, today: &str) -> Result<()> {
     sum_up(path, today)
@@ -421,5 +576,88 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"entries\":2"));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn summarize_usage_splits_work_voice_api_and_plan_worth() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-usage-{}.jsonl", std::process::id()));
+        let rows = [
+            // ChatGPT subscription Responses API usage format (with worth, usd=0)
+            json!({
+                "at": "2027-01-01T18:17:50.707",
+                "kind": "model",
+                "usd": 0.0,
+                "info": {
+                    "model": "gpt-6.1-terra",
+                    "usage": { "in": 7387, "cached": 5504, "out": 41, "thought": 12 },
+                    "worth": 0.0047
+                }
+            }).to_string(),
+            // OpenAI Attribution/Responses token names on same day
+            json!({
+                "at": "2027-01-01T18:18:25.716",
+                "kind": "model",
+                "usd": 0.0,
+                "info": {
+                    "model": "gpt-6.1-terra",
+                    "usage": {
+                        "input_tokens": 208,
+                        "input_tokens_details": { "cached_tokens": 100 },
+                        "output_tokens": 15,
+                        "output_tokens_details": { "reasoning_tokens": 3 }
+                    },
+                    "worth": 0.0003
+                }
+            }).to_string(),
+            // DeepSeek ASR transcribe row today
+            json!({
+                "at": "2027-01-01T19:00:00.000",
+                "kind": "transcribe",
+                "usd": 0.0009,
+                "info": { "model": "deepseek-asr", "seconds": 5.5 }
+            }).to_string(),
+            // Previous day within 7 days: API billed execution
+            json!({
+                "at": "2026-12-28T10:00:00.000",
+                "kind": "model",
+                "usd": 0.12,
+                "info": { "model": "deepseek-chat", "usage": { "in": 1000, "cached": 200, "out": 80 } }
+            }).to_string(),
+            // Older than 7 days: listener row
+            json!({
+                "at": "2026-12-20T10:00:00.000",
+                "kind": "listener",
+                "usd": 0.05,
+                "info": { "model": "gpt-live-1.2", "seconds": 10.0 }
+            }).to_string(),
+            // Malformed & day summary rows must be ignored safely
+            "{not-json".to_string(),
+            json!({ "at": "2026-12-20", "kind": "day", "usd": 99.0, "info": { "entries": 5 } }).to_string(),
+        ];
+        std::fs::write(&p, rows.join("\n")).unwrap();
+        let u = summarize_usage_for_today(&p, "2027-01-01");
+        let _ = std::fs::remove_file(&p);
+
+        assert_eq!(u.today.work.calls, 2);
+        assert_eq!(u.today.work.input_tokens, 7595);
+        assert_eq!(u.today.work.cached_tokens, 5604);
+        assert_eq!(u.today.work.output_tokens, 56);
+        assert_eq!(u.today.work.thought_tokens, 15);
+        assert_eq!(u.today.work.api_usd, 0.0);
+        assert!((u.today.work.plan_worth_usd - 0.005).abs() < 1e-9);
+
+        assert_eq!(u.today.voice.calls, 1);
+        assert!((u.today.voice.audio_seconds - 5.5).abs() < 1e-9);
+        assert!((u.today.voice.api_usd - 0.0009).abs() < 1e-9);
+        assert_eq!(u.today.voice.plan_worth_usd, 0.0);
+
+        assert_eq!(u.days7.work.calls, 3);
+        assert!((u.days7.total_api_usd - 0.1209).abs() < 1e-9);
+        assert!((u.days7.total_plan_worth_usd - 0.005).abs() < 1e-9);
+
+        assert_eq!(u.all.voice.calls, 2);
+        assert!((u.all.voice.audio_seconds - 15.5).abs() < 1e-9);
+        assert!((u.all.total_api_usd - 0.1709).abs() < 1e-9);
+        assert_eq!(u.by_model.len(), 4);
     }
 }
