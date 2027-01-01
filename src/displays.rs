@@ -2,11 +2,17 @@
 //! Only one display is captured and shown to the model at a time; it follows the window in front unless the model chose one itself.
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+#[cfg(windows)]
 use windows::core::BOOL;
 
 /// One display, in physical pixels of the virtual desktop. The primary one starts at (0, 0); others may start at negative values.
@@ -35,6 +41,7 @@ pub fn sorted(mut v: Vec<Display>) -> Vec<Display> {
     v
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
     let out = unsafe { &mut *(out.0 as *mut Vec<Display>) };
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -54,10 +61,21 @@ unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -
     true.into()
 }
 
+#[cfg(windows)]
 pub fn list() -> Vec<Display> {
     let mut v: Vec<Display> = vec![];
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut v as isize)) };
     sorted(v)
+}
+
+#[cfg(target_os = "macos")]
+pub fn list() -> Vec<Display> {
+    crate::macos::displays::list()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn list() -> Vec<Display> {
+    vec![]
 }
 
 /// Windows that belong to no display in particular: the desktop itself and the taskbars.
@@ -87,6 +105,7 @@ pub struct Front {
     pub mouse: Option<usize>,
 }
 
+#[cfg(windows)]
 pub fn front(displays: &[Display]) -> Front {
     unsafe {
         let h = GetForegroundWindow();
@@ -102,8 +121,19 @@ pub fn front(displays: &[Display]) -> Front {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn front(displays: &[Display]) -> Front {
+    crate::macos::displays::front(displays)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn front(_displays: &[Display]) -> Front {
+    Front::default()
+}
+
 /// Left, top, right and bottom of what the taskbar takes of the display with this point. None if it hides itself, or if others keep a part
 /// of that display free as well, so that nobody can tell which one it is.
+#[cfg(windows)]
 pub fn taskbar(at: (i32, i32)) -> Option<[i32; 4]> {
     let m = unsafe { MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONULL) };
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -112,8 +142,19 @@ pub fn taskbar(at: (i32, i32)) -> Option<[i32; 4]> {
     known.then(|| taken(of(info.rcMonitor), of(info.rcWork))).flatten()
 }
 
+#[cfg(target_os = "macos")]
+pub fn taskbar(at: (i32, i32)) -> Option<[i32; 4]> {
+    crate::macos::displays::taskbar(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn taskbar(_at: (i32, i32)) -> Option<[i32; 4]> {
+    None
+}
+
 /// The strip along one side that is left out of the part for windows.
-fn taken(all: [i32; 4], free: [i32; 4]) -> Option<[i32; 4]> {
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn taken(all: [i32; 4], free: [i32; 4]) -> Option<[i32; 4]> {
     let mut sides = (0..4).filter(|&i| all[i] != free[i]);
     let (Some(i), None) = (sides.next(), sides.next()) else { return None };
     let mut strip = all;
@@ -127,8 +168,19 @@ pub fn beside([x0, y0, x1, y1]: [i32; 4], (x, y): (i32, i32)) -> Option<&'static
 }
 
 /// It has been closed, or is only hidden.
+#[cfg(windows)]
 fn closed(window: u64) -> bool {
     !unsafe { IsWindowVisible(HWND(window as *mut _)) }.as_bool()
+}
+
+#[cfg(target_os = "macos")]
+fn closed(window: u64) -> bool {
+    crate::macos::displays::window_closed(window)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn closed(_window: u64) -> bool {
+    false
 }
 
 pub fn name_zh(displays: &[Display], i: usize) -> String {

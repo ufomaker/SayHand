@@ -55,6 +55,7 @@ impl Agent {
             self.ink.post(Cmd::Put { id: QUESTION.into(), shape, text, more: false, look, stay: Stay::Keep, answer: true, with: None, place });
         }
         if self.opts.execute {
+            #[cfg(windows)]
             let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK) };
         }
     }

@@ -97,6 +97,7 @@ pub enum Lang {
 
 impl Lang {
     /// What Windows shows its own windows in. Whoever does not read Chinese gets English.
+    #[cfg(windows)]
     fn of_windows() -> Self {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -105,6 +106,23 @@ impl Lang {
         const CHINESE: u16 = 4;
         // tests must not depend on where they run
         if cfg!(test) || unsafe { GetUserDefaultUILanguage() } & 0x3FF == CHINESE { Self::Zh } else { Self::En }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn of_windows() -> Self {
+        if cfg!(test) {
+            return Self::Zh;
+        }
+        if crate::macos::crypto_bridge::locale_is_chinese() { Self::Zh } else { Self::En }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn of_windows() -> Self {
+        if cfg!(test) {
+            return Self::Zh;
+        }
+        let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
+        if lang.is_empty() || lang.to_lowercase().starts_with("zh") { Self::Zh } else { Self::En }
     }
 
     pub fn name(self) -> &'static str {
@@ -418,12 +436,20 @@ pub struct Transcribe {
     pub streaming_usd_per_hour: f64,
 }
 
-section!(Budget { daily_usd: f64 = 0.0, total_usd: f64 = 0.0 });
+section!(Budget { daily_usd: f64 = 0.0, total_usd: f64 = 0.0, refresh_s: u64 = 300, since: String = String::new(), show_on_ball: bool = true });
 
 impl Budget {
     /// The user's own runs only count. Runs with test material, which nobody may be watching, stop at 3 USD a day unless the config names a limit.
     pub fn for_tests(&self) -> Self {
-        if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
+        if self.daily_usd > 0.0 || self.total_usd > 0.0 {
+            self.clone()
+        } else {
+            Self { daily_usd: 3.0, ..self.clone() }
+        }
+    }
+
+    pub fn effective_refresh_s(&self) -> u64 {
+        if self.refresh_s == 0 { 0 } else { self.refresh_s.clamp(30, 3600) }
     }
 }
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 100, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
@@ -841,6 +867,16 @@ impl Config {
         if crate::keys::to_hold(&k.talk).is_none() {
             return Err(format!("[hotkeys] talk = \"{}\" 不可用：需为不产生输入的单个键，例如 \"f8\"、\"right_ctrl\"、\"mouse4\"", k.talk));
         }
+        if !self.budget.daily_usd.is_finite() || self.budget.daily_usd < 0.0 {
+            return Err(format!("[budget] daily_usd 不能为负数，当前为 {}", self.budget.daily_usd));
+        }
+        if !self.budget.total_usd.is_finite() || self.budget.total_usd < 0.0 {
+            return Err(format!("[budget] total_usd 不能为负数，当前为 {}", self.budget.total_usd));
+        }
+        let since = self.budget.since.trim();
+        if !since.is_empty() && chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").is_err() {
+            return Err(format!("[budget] since = \"{since}\" 格式应为 YYYY-MM-DD 或留空"));
+        }
         Ok(())
     }
 }
@@ -1241,7 +1277,10 @@ mod tests {
         let b = Budget::default();
         assert_eq!((b.daily_usd, b.total_usd), (0.0, 0.0));
         assert_eq!(b.for_tests().daily_usd, 3.0);
-        assert_eq!(Budget { daily_usd: 0.0, total_usd: 10.0 }.for_tests().daily_usd, 0.0, "a named limit stays as it is");
+        assert_eq!(Budget { daily_usd: 0.0, total_usd: 10.0, ..Default::default() }.for_tests().daily_usd, 0.0, "a named limit stays as it is");
+        assert_eq!(Budget { refresh_s: 5, ..Default::default() }.effective_refresh_s(), 30);
+        assert_eq!(Budget { refresh_s: 99_999, ..Default::default() }.effective_refresh_s(), 3600);
+        assert_eq!(Budget { refresh_s: 0, ..Default::default() }.effective_refresh_s(), 0);
     }
 
     #[test]
@@ -1291,6 +1330,9 @@ mod tests {
             ("[mouse]\nslow_ms = [380, 800, 100]", "slow_ms"),
             ("[keyboard]\nletter_ms = 0", "1–200"),
             ("[hotkeys]\ntoggle = \"ctrl+banana\"", "banana"),
+            ("[budget]\ntotal_usd = -1.0", "total_usd"),
+            ("[budget]\ndaily_usd = -0.5", "daily_usd"),
+            ("[budget]\nsince = \"2026/01/01\"", "YYYY-MM-DD"),
         ] {
             assert!(wrong(text).contains(part), "{text}");
         }

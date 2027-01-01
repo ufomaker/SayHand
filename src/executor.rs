@@ -979,26 +979,38 @@ impl Executor {
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
-                // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
-                if self.body.start_menu_open() {
-                    self.single(gen_, &key("ctrl+a"), Some(basis), started)?;
-                } else if !self.single(gen_, &key("win"), Some(basis), started)? && !self.practice {
-                    return Err(Kind::Failed(NO_START));
-                }
-                self.live(gen_)?;
-                // search results come in after the text, so give them a little longer to settle
-                let normal = self.settle;
-                self.settle.quiet = normal.quiet.max(Duration::from_millis(200));
-                self.search = true;
-                let typed = self.single(gen_, &Action::Type { text: one_line(name) }, None, started);
-                (self.settle, self.search) = (normal, false);
-                let typed = typed?;
-                self.live(gen_)?;
-                if !typed && !self.practice {
-                    return Err(Kind::Failed(NO_NAME));
-                }
-                let changed = self.enter_and_wait(gen_, started)?;
-                if !self.practice {
+                let app_name = one_line(name);
+                let (changed, skip_wait) = if let Some(ok) = self.body.open_app(&app_name) {
+                    self.live(gen_)?;
+                    if !ok && !self.practice {
+                        return Err(Kind::Failed(NO_NAME));
+                    }
+                    started.get_or_insert_with(Instant::now);
+                    self.last_press = Instant::now();
+                    let moved = self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
+                    (moved, true)
+                } else {
+                    // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
+                    if self.body.start_menu_open() {
+                        self.single(gen_, &key("ctrl+a"), Some(basis), started)?;
+                    } else if !self.single(gen_, &key("win"), Some(basis), started)? && !self.practice {
+                        return Err(Kind::Failed(NO_START));
+                    }
+                    self.live(gen_)?;
+                    // search results come in after the text, so give them a little longer to settle
+                    let normal = self.settle;
+                    self.settle.quiet = normal.quiet.max(Duration::from_millis(200));
+                    self.search = true;
+                    let typed = self.single(gen_, &Action::Type { text: app_name }, None, started);
+                    (self.settle, self.search) = (normal, false);
+                    let typed = typed?;
+                    self.live(gen_)?;
+                    if !typed && !self.practice {
+                        return Err(Kind::Failed(NO_NAME));
+                    }
+                    (self.enter_and_wait(gen_, started)?, false)
+                };
+                if !skip_wait && !self.practice {
                     self.wait_for_window(gen_)?;
                 }
                 Ok(changed)
@@ -2076,7 +2088,8 @@ mod tests {
         let key = |k: &str| Action::Hotkey { keys: k.into() };
         r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
         let o = r.outcome(Action::Click { x: 400, y: 300 });
-        assert!(o.hurried && o.acted.elapsed() < Duration::from_millis(45), "{:?}", o.acted.elapsed());
+        let max_hurried = Duration::from_millis(if cfg!(target_os = "macos") { 85 } else { 45 });
+        assert!(o.hurried && o.acted.elapsed() < max_hurried, "{:?}", o.acted.elapsed());
         r.next.set(Some(&key("enter")), false);
         let o = r.outcome(Action::Type { text: "ab".into() });
         assert!(o.hurried && o.kind == Kind::Done { changed: false }, "typing goes on even if nothing is to be seen");

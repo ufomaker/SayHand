@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -115,9 +116,22 @@ const LARGE: u64 = 1 << 20;
 /// Replace the entries of each past day by one line with their sum. The totals the limits rely on stay the same. Left alone while another
 /// process has the ledger open.
 fn sum_up(path: &Path, today: &str) -> Result<()> {
-    const SHARE_READ: u32 = 1;
     let mut text = String::new();
-    let mut file = OpenOptions::new().read(true).share_mode(SHARE_READ).open(path)?;
+    #[cfg(windows)]
+    let mut file = {
+        const SHARE_READ: u32 = 1;
+        OpenOptions::new().read(true).share_mode(SHARE_READ).open(path)?
+    };
+    #[cfg(target_os = "macos")]
+    let mut file = {
+        let f = OpenOptions::new().read(true).open(path)?;
+        if !crate::macos::crypto_bridge::try_flock(&f, true)? {
+            anyhow::bail!("ledger is open in another process");
+        }
+        f
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut file = OpenOptions::new().read(true).open(path)?;
     file.read_to_string(&mut text)?;
     let (mut days, mut rest) = (std::collections::BTreeMap::<String, (f64, u64)>::new(), String::new());
     for l in text.lines() {
@@ -157,6 +171,8 @@ impl Ledger {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(target_os = "macos")]
+        let _ = crate::macos::crypto_bridge::try_flock(&file, false);
         let inner = Inner { file, total, today: spent_today, day, held: 0.0, run: 0.0, by: HashMap::new(), worth: 0.0 };
         Ok(Self { inner: Arc::new(Mutex::new(inner)), budget, price, plan: false })
     }
@@ -215,6 +231,63 @@ impl Ledger {
         i.new_day();
         (i.run, i.today, i.total)
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub total_usd: f64,
+    pub openai_usd: f64,
+    pub deepseek_usd: f64,
+    pub today_usd: f64,
+    pub openai_today_usd: f64,
+    pub deepseek_today_usd: f64,
+    pub has_compacted_days: bool,
+}
+
+pub fn summary(path: &Path, since: Option<&str>, today: &str) -> Summary {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Summary::default();
+    };
+    let since = since.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Summary::default();
+    for l in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let day = v["at"].as_str().and_then(|a| a.get(..10)).unwrap_or("");
+        if let Some(s) = since
+            && day < s
+        {
+            continue;
+        }
+        let usd = v["usd"].as_f64().unwrap_or(0.0);
+        if !usd.is_finite() {
+            continue;
+        }
+        let is_day = v["kind"].as_str() == Some("day");
+        if is_day {
+            out.has_compacted_days = true;
+        }
+        let is_deepseek = v["info"]["model"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("deepseek"));
+        out.total_usd += usd;
+        if is_deepseek {
+            out.deepseek_usd += usd;
+        } else {
+            out.openai_usd += usd;
+        }
+        if day == today {
+            out.today_usd += usd;
+            if is_deepseek {
+                out.deepseek_today_usd += usd;
+            } else {
+                out.openai_today_usd += usd;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn sum_up_for_test(path: &Path, today: &str) -> Result<()> {
+    sum_up(path, today)
 }
 
 /// Dropping an unsettled hold (request cancelled midway) books the estimate, so cancelled calls are never free.
@@ -279,7 +352,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let one = estimate("gpt-6.1-terra", &Price::default(), "fast", 1);
-        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0 }, Price::default()).unwrap();
+        let l = Ledger::open(&p, Budget { daily_usd: one * 2.5, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         let a = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         let b = l.hold("gpt-6.1-terra", "fast", 1).unwrap();
         assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
@@ -288,7 +361,7 @@ mod tests {
         assert!((l.spent().0 - one).abs() < 1e-12);
         l.charge("transcribe", 1.0, json!({}));
         assert!((l.model() - one).abs() < 1e-12, "without what the listener cost");
-        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0 }, Price::default()).unwrap();
+        let again = Ledger::open(&p, Budget { daily_usd: one, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         assert!(again.exhausted());
         std::fs::remove_file(&p).unwrap();
     }
@@ -297,7 +370,7 @@ mod tests {
     fn the_limit_of_a_day_ends_with_the_day() {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-midnight-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0 }, Price::default()).unwrap();
+        let l = Ledger::open(&p, Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap();
         l.charge("model", 2.0, json!({}));
         let yesterday = || l.inner.lock().unwrap().day = "2026-01-01".into();
         assert!(l.exhausted() && l.hold("gpt-6.1-terra", "fast", 1).is_none());
@@ -317,7 +390,7 @@ mod tests {
     fn requests_on_the_plan_cost_nothing_but_are_written_down() {
         let p = std::env::temp_dir().join(format!("sayhand-ledger-plan-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0 }, Price::default()).unwrap().on_plan(true);
+        let l = Ledger::open(&p, Budget { daily_usd: 0.001, total_usd: 0.0, ..Default::default() }, Price::default()).unwrap().on_plan(true);
         let (a, b) = (l.hold("gpt-6.1-terra", "fast", 1).unwrap(), l.hold("gpt-6.1-terra", "fast", 1).unwrap());
         a.settle(0.0, json!({"worth": 0.007}));
         drop(b);

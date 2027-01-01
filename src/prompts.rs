@@ -272,11 +272,28 @@ impl Prompts {
 /// The folder with the user's files.
 pub struct Home(pub PathBuf);
 
+fn dir_for_exe(exe: &Path, home: Option<&Path>) -> PathBuf {
+    let parent = exe.parent().unwrap_or(Path::new(""));
+    #[cfg(target_os = "macos")]
+    if parent.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents) = parent.parent()
+        && contents.file_name().is_some_and(|n| n == "Contents")
+        && let Some(bundle) = contents.parent()
+        && bundle.extension().is_some_and(|e| e == "app")
+        && let Some(h) = home
+    {
+        return h.join("Library").join("Application Support").join("SayHand");
+    }
+    let _ = home;
+    parent.to_path_buf()
+}
+
 impl Home {
-    /// The one the program lies in.
+    /// The one the program lies in (or `~/Library/Application Support/SayHand` when running from a macOS `.app` bundle).
     pub fn of_the_program() -> Result<Self> {
         let exe = std::env::current_exe().context("无法确定程序所在目录")?;
-        Ok(Self(exe.parent().context("无法确定程序所在目录")?.into()))
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Ok(Self(dir_for_exe(&exe, home.as_deref())))
     }
 
     pub fn settings(&self) -> PathBuf {
@@ -658,5 +675,15 @@ mod tests {
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
         assert!(format!("{:#}", h.prompts_of("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundle_uses_application_support() {
+        let home = Path::new("/Users/tester");
+        let app_exe = Path::new("/Applications/SayHand.app/Contents/MacOS/sayhand");
+        assert_eq!(dir_for_exe(app_exe, Some(home)), home.join("Library/Application Support/SayHand"));
+        let cli_exe = Path::new("/usr/local/bin/sayhand");
+        assert_eq!(dir_for_exe(cli_exe, Some(home)), Path::new("/usr/local/bin"));
     }
 }

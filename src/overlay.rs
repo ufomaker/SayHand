@@ -3,14 +3,22 @@
 //! to do, and goes to the top of the screen when that is over. There a bar says what is going on, with a button that stops it.
 use crate::annotate_window::Pill;
 use anyhow::{Context, Result};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+#[cfg(windows)]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(windows)]
 use windows::core::w;
 
 pub trait Pointer: Send + Sync {
@@ -109,6 +117,11 @@ impl StopButton {
 
     pub fn at(&self, x: i32, y: i32) -> Option<Press> {
         self.0.lock().unwrap().iter().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)).map(|b| b.0)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn snapshot(&self) -> Vec<(Press, [i32; 4])> {
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -329,10 +342,12 @@ fn draw(size: f32, ripple: Option<f32>) -> Vec<u8> {
     out
 }
 
+#[cfg(windows)]
 extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
 }
 
+#[cfg(windows)]
 struct Window {
     hwnd: HWND,
     dc: HDC,
@@ -348,6 +363,7 @@ struct Window {
     at: (i32, i32),
 }
 
+#[cfg(windows)]
 impl Window {
     fn new(base: u32, scale: f32) -> Result<Self> {
         unsafe {
@@ -404,6 +420,7 @@ impl Window {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
@@ -414,6 +431,7 @@ impl Drop for Window {
     }
 }
 
+#[cfg(windows)]
 fn monitor(at: (i32, i32)) -> MONITORINFO {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
@@ -421,22 +439,55 @@ fn monitor(at: (i32, i32)) -> MONITORINFO {
 }
 
 /// The display with this point on it.
+#[cfg(windows)]
 pub fn display(at: (i32, i32)) -> [i32; 4] {
     let r = monitor(at).rcMonitor;
     [r.left, r.top, r.right, r.bottom]
 }
 
+#[cfg(target_os = "macos")]
+pub fn display(at: (i32, i32)) -> [i32; 4] {
+    crate::macos::displays::display_bounds(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn display(_at: (i32, i32)) -> [i32; 4] {
+    [0, 0, 1920, 1080]
+}
+
 /// What the taskbar leaves of it: x, y, width, height.
+#[cfg(windows)]
 pub fn free_part(at: (i32, i32)) -> [i32; 4] {
     let r = monitor(at).rcWork;
     [r.left, r.top, r.right - r.left, r.bottom - r.top]
 }
 
+#[cfg(target_os = "macos")]
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    crate::macos::displays::free_part(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn free_part(_at: (i32, i32)) -> [i32; 4] {
+    [0, 0, 1920, 1080]
+}
+
 /// The scaling of the display with this point on it.
+#[cfg(windows)]
 pub fn scaling(at: (i32, i32)) -> f32 {
     let (mut x, mut y) = (96, 96);
     let _ = unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
     x as f32 / 96.0
+}
+
+#[cfg(target_os = "macos")]
+pub fn scaling(at: (i32, i32)) -> f32 {
+    crate::macos::displays::scaling(at)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn scaling(_at: (i32, i32)) -> f32 {
+    1.0
 }
 
 /// On its way out: since when, from where, and to where.
@@ -455,6 +506,7 @@ impl Leaving {
     }
 }
 
+#[cfg(windows)]
 fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration, rx: Receiver<Cmd>) {
     let (mut shown, mut busy, mut ripple, mut leaving, mut stays) = (false, Instant::now(), None::<Instant>, None::<Leaving>, false);
     let (mut bar, mut drawn) = (None::<Bar>, Instant::now());
@@ -534,6 +586,7 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
     }
 }
 
+#[cfg(windows)]
 impl Overlay {
     /// The window lives on its own thread until this value is dropped.
     /// `size`: of the pointer in pixels at 100 % scaling. `rest`: so long after the last thing it did it goes by itself, unless a task is going on.
@@ -551,7 +604,106 @@ impl Overlay {
     }
 }
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
+impl Overlay {
+    pub fn start(stop: StopButton, size: u32, rest: Duration) -> Result<Self> {
+        let ((tx, rx), (up_tx, up)) = (channel(), channel());
+        std::thread::spawn(move || {
+            let mut glass = match crate::macos::ball::Glass::new("sayhand pointer") {
+                Ok(g) => g,
+                Err(e) => return drop(up_tx.send(Err(e))),
+            };
+            let mut pill = Pill::new().ok();
+            let _ = up_tx.send(Ok(()));
+            let base = size as f32;
+            let scale = scaling((0, 0));
+            let arrow_size = base * scale;
+            let (side, tip) = sides(arrow_size);
+            let (mut at, mut shown, mut busy, mut ripple, mut leaving, mut stays) = ((0, 0), false, Instant::now(), None::<Instant>, None::<Leaving>, false);
+            let (mut bar, mut drawn) = (None::<Bar>, Instant::now());
+            let born = drawn;
+            loop {
+                let moves = bar.as_ref().is_some_and(|b| b.moves);
+                let wait = if ripple.is_some() || leaving.is_some() { 16 } else if moves { BAR_STEP.as_millis() as u64 } else if shown { 100 } else { 400 };
+                let mut next = match rx.recv_timeout(Duration::from_millis(wait)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                let (mut moved, mut leave) = (false, false);
+                while let Some(c) = next {
+                    match c {
+                        Cmd::At(x, y) => {
+                            busy = Instant::now();
+                            if leaving.take().is_some() {
+                                shown = false;
+                            }
+                            (at, moved, leave) = ((x, y), true, false);
+                        }
+                        Cmd::Press => {
+                            busy = Instant::now();
+                            ripple = Some(busy);
+                        }
+                        Cmd::Stay => (stays, leave) = (true, false),
+                        Cmd::Leave => (stays, leave) = (false, true),
+                        Cmd::Bar(b) => {
+                            if let Some(p) = &mut pill {
+                                stop.set(p.put(b.as_ref(), born.elapsed()));
+                            }
+                            (bar, drawn) = (b, Instant::now());
+                        }
+                    }
+                    next = rx.try_recv().ok();
+                }
+                if let (Some(b), Some(p)) = (bar.as_ref().filter(|b| b.moves && drawn.elapsed() >= BAR_STEP), &mut pill) {
+                    stop.set(p.put(Some(b), born.elapsed()));
+                    drawn = Instant::now();
+                }
+                let corner = |p: (i32, i32)| (p.0 - tip as i32, p.1 - tip as i32);
+                if moved {
+                    if !shown {
+                        let px = draw(arrow_size, None);
+                        let _ = glass.show(&px, side, side, corner(at), 1.0);
+                        shown = true;
+                    } else {
+                        glass.shift(corner(at));
+                    }
+                }
+                let r = ripple.map(|t| t.elapsed().as_secs_f32() / RIPPLE.as_secs_f32());
+                if let Some(rv) = r {
+                    ripple = ripple.filter(|_| rv < 1.0);
+                }
+                if shown && leaving.is_none() && (leave || !stays && busy.elapsed() > rest) {
+                    leaving = Some(Leaving::new(at));
+                }
+                if let Some(l) = &leaving {
+                    let (t, pos) = l.now();
+                    at = pos;
+                    let px = draw(arrow_size, r.filter(|v| *v < 1.0));
+                    let _ = glass.show(&px, side, side, corner(at), ((1.0 - t) * 4.0).clamp(0.0, 1.0));
+                    if t >= 1.0 {
+                        glass.hide();
+                        (shown, leaving) = (false, None);
+                    }
+                } else if let Some(rv) = r {
+                    let px = draw(arrow_size, (rv < 1.0).then_some(rv));
+                    let _ = glass.show(&px, side, side, corner(at), 1.0);
+                }
+            }
+        });
+        up.recv().context("光标窗口线程退出")??;
+        Ok(Self(tx))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl Overlay {
+    pub fn start(_stop: StopButton, _size: u32, _rest: Duration) -> Result<Self> {
+        anyhow::bail!("当前平台暂不支持光标叠加层")
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use windows::Win32::System::StationsAndDesktops::*;

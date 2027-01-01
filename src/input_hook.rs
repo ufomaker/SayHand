@@ -2,17 +2,28 @@
 //! A real click, a turn of the wheel or a key press means the user takes over: the executor stops before the next event.
 use crate::annotate::Watch;
 use crate::chord::Chord;
-use crate::keys::{ALT, CTRL, Combo, Hold, ESC, MOUSE4, MOUSE5, RIGHT_ALT, SHIFT, modifier};
+#[cfg(windows)]
+use crate::keys::{ALT, CTRL, SHIFT};
+use crate::keys::{Combo, Hold, ESC, MOUSE4, MOUSE5, RIGHT_ALT, modifier};
 use crate::pointer_lease::{Lease, Verdict};
 use crate::overlay::{Press, StopButton};
-use anyhow::{Result, anyhow};
+#[cfg(windows)]
+use anyhow::anyhow;
+#[cfg(windows)]
+use anyhow::Result;
+#[cfg(windows)]
 use std::cell::RefCell;
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentThreadId;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Windows repeats a key that is held at least this often, whatever the user has set.
@@ -232,7 +243,7 @@ impl Core {
     }
 
     /// What a press on the mouse means for the keys that are held: `mouse` says what it means for everything else.
-    fn clicked(&mut self, m: Mouse, injected: bool, now: Instant) -> Vec<GuardEv> {
+    pub(crate) fn clicked(&mut self, m: Mouse, injected: bool, now: Instant) -> Vec<GuardEv> {
         match &mut self.chord {
             Some(c) if !injected && matches!(m, Mouse::Button(_, true) | Mouse::Wheel) => c.clicked(now),
             _ => vec![],
@@ -319,17 +330,21 @@ impl Core {
     }
 }
 
+#[cfg(windows)]
 fn held() -> u8 {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     [CTRL, ALT, SHIFT, 0x5B, 0x5C].into_iter().filter(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0).fold(0, |m, k| m | modifier(k))
 }
 
+#[cfg(windows)]
 type Sink = Box<dyn Fn(GuardEv)>;
 
+#[cfg(windows)]
 thread_local! {
     static STATE: RefCell<Option<(Core, Sink)>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
@@ -355,10 +370,12 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// The number of the button at the side: the back one comes first.
+#[cfg(windows)]
 fn side(m: &MSLLHOOKSTRUCT) -> u8 {
     if m.mouseData >> 16 == 2 { 4 } else { 3 }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
@@ -404,8 +421,10 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 /// The hooks are there as long as this is.
+#[cfg(windows)]
 pub struct Hooks(u32);
 
+#[cfg(windows)]
 impl Drop for Hooks {
     fn drop(&mut self) {
         let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -414,6 +433,7 @@ impl Drop for Hooks {
 
 /// Install the hooks on a dedicated thread. `generation` is bumped right inside the hook, so the executor stops without
 /// waiting for any other thread.
+#[cfg(windows)]
 pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
@@ -435,6 +455,17 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
         let _ = (UnhookWindowsHookEx(keys), UnhookWindowsHookEx(mouse));
     });
     rx.recv()?
+}
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::input_hook::start;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub struct Hooks;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn start(_core: Core, _generation: Arc<AtomicU64>, _on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
+    anyhow::bail!("输入钩子暂不支持当前平台")
 }
 
 #[cfg(test)]

@@ -1377,8 +1377,10 @@ impl Agent {
         self.write_up();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
-        // Windows allows a few seconds for this, enough to let go of everything and book the costs
+        #[cfg(windows)]
         let mut closing = tokio::signal::windows::ctrl_close().ok();
+        #[cfg(not(windows))]
+        let mut closing: Option<()> = None;
         loop {
             tokio::select! {
                 Some(ev) = rx.recv() => {
@@ -1401,9 +1403,15 @@ impl Agent {
                 }
                 _ = &mut ctrl_c => break,
                 _ = async {
+                    #[cfg(windows)]
                     match &mut closing {
                         Some(c) => drop(c.recv().await),
                         None => std::future::pending().await,
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = &mut closing;
+                        std::future::pending::<()>().await;
                     }
                 } => break,
             }

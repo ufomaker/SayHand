@@ -1429,6 +1429,7 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "cc",
  "chrono",
  "cpal",
  "fast_image_resize",

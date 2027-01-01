@@ -1,15 +1,21 @@
 //! The names of the programs in the start menu, so that a model that only hears the user can say which of them to open.
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
+#[cfg(windows)]
 use windows::core::PWSTR;
 
 /// A question with choices takes 255 of them at most, and one of them is "none".
 pub const MOST: usize = 254;
 
 /// Read once at the start. It takes a few milliseconds up to a second, depending on how much is installed.
+#[cfg(windows)]
 pub fn programs() -> Result<Vec<String>> {
     // the shell wants a thread of its own kind, and ours are of another one
     let all = std::thread::spawn(|| unsafe {
@@ -21,7 +27,18 @@ pub fn programs() -> Result<Vec<String>> {
     Ok(only_programs(all.join().ok().context("读取开始菜单失败")??))
 }
 
+#[cfg(target_os = "macos")]
+pub fn programs() -> Result<Vec<String>> {
+    crate::macos::start_menu::programs()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn programs() -> Result<Vec<String>> {
+    Ok(vec![])
+}
+
 /// Everything in the start menu: what it is called, and what it stands for.
+#[cfg(windows)]
 unsafe fn entries() -> Result<Vec<(String, String)>> {
     unsafe {
         let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
@@ -36,6 +53,7 @@ unsafe fn entries() -> Result<Vec<(String, String)>> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn name(item: &IShellItem, kind: SIGDN) -> Result<String> {
     unsafe {
         let p: PWSTR = item.GetDisplayName(kind)?;
@@ -46,7 +64,8 @@ unsafe fn name(item: &IShellItem, kind: SIGDN) -> Result<String> {
 }
 
 /// Without what nobody asks for by voice: web pages, papers, and what removes a program. Each name once, for one has to be enough to find it.
-fn only_programs(all: Vec<(String, String)>) -> Vec<String> {
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn only_programs(all: Vec<(String, String)>) -> Vec<String> {
     const PAPERS: [&str; 9] = [".html", ".htm", ".pdf", ".txt", ".chm", ".url", ".rtf", ".md", ".hlp"];
     const WORDS: [&str; 11] = ["uninstall", "卸载", "documentation", " docs", "manual", "readme", "release notes", "faq", " website", "用户手册", "帮助文档"];
     let mut out: Vec<String> = vec![];

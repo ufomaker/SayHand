@@ -1,14 +1,23 @@
 //! The lowest layer: single mouse and keyboard events. `RealInput` is the only place in the program that calls SendInput.
 use crate::action::Action;
+#[cfg(windows)]
 use crate::keys::{ALT, CTRL, SHIFT, WIN, extended};
 use crate::sim::Sim;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
+#[cfg(windows)]
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetTickCount;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
@@ -59,9 +68,19 @@ pub trait InputSink: Send {
     fn nothing_in_front(&self) -> bool {
         false
     }
+    /// macOS optional fast path: launch/activate an app directly.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn open_app(&mut self, _name: &str) -> Option<bool> {
+        None
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn is_front_app(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Lower-case path of the program that owns a window, or "".
+#[cfg(windows)]
 fn program_of(w: HWND) -> String {
     unsafe {
         let mut pid = 0;
@@ -75,12 +94,24 @@ fn program_of(w: HWND) -> String {
 }
 
 /// Start and its search belong to these programs in Windows 10 and 11.
+#[cfg(windows)]
 pub fn real_start_menu_open() -> bool {
     let path = program_of(unsafe { GetForegroundWindow() });
     ["\\searchhost.exe", "\\startmenuexperiencehost.exe", "\\searchapp.exe"].iter().any(|e| path.ends_with(e))
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_start_menu_open() -> bool {
+    crate::macos::input::real_start_menu_open()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_start_menu_open() -> bool {
+    false
+}
+
 /// Between two windows Windows gives the keyboard to one of these for a moment.
+#[cfg(windows)]
 fn real_nothing_in_front() -> bool {
     let mut name = [0u16; 64];
     let w = unsafe { GetForegroundWindow() };
@@ -89,18 +120,51 @@ fn real_nothing_in_front() -> bool {
     w == HWND::default() || class == "ForegroundStaging" || crate::displays::spans_all(&class)
 }
 
+#[cfg(target_os = "macos")]
+fn real_nothing_in_front() -> bool {
+    crate::macos::input::real_foreground() == 0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn real_nothing_in_front() -> bool {
+    false
+}
+
 /// The window in front runs as administrator and we do not.
+#[cfg(windows)]
 pub fn real_admin_in_front() -> bool {
     !we_are_elevated() && window_elevated(unsafe { GetForegroundWindow() })
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_admin_in_front() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_admin_in_front() -> bool {
+    false
+}
+
 /// File name of the program in front, for messages to the user.
+#[cfg(windows)]
 pub fn real_front_title() -> String {
     let mut t = [0u16; 256];
     let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(GetForegroundWindow(), &mut t) };
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_front_title() -> String {
+    crate::macos::input::real_front_title()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_front_title() -> String {
+    String::new()
+}
+
+#[cfg(windows)]
 fn window_elevated(w: HWND) -> bool {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
@@ -108,6 +172,7 @@ fn window_elevated(w: HWND) -> bool {
 }
 
 /// Where the user's mouse pointer is, and which mouse buttons and modifier keys are down.
+#[cfg(windows)]
 pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
@@ -123,13 +188,35 @@ pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
     ((p.x, p.y), keys.iter().filter(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0).map(|k| k.1).collect())
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
+    crate::macos::input::real_pointer()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
+    ((0, 0), vec![])
+}
+
 /// Whether a button of the mouse is down, other than these.
+#[cfg(windows)]
 pub fn real_buttons_held(but: &[Button]) -> bool {
     let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
     all.iter().any(|(b, k)| !but.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_buttons_held(but: &[Button]) -> bool {
+    crate::macos::input::real_buttons_held(but)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_buttons_held(_but: &[Button]) -> bool {
+    false
+}
+
 /// How long neither mouse nor keyboard has been touched. A movement of the mouse counts, too.
+#[cfg(windows)]
 pub fn real_untouched() -> Duration {
     let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     match unsafe { GetLastInputInfo(&mut i) }.as_bool() {
@@ -139,10 +226,32 @@ pub fn real_untouched() -> Duration {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_untouched() -> Duration {
+    crate::macos::input::real_untouched()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_untouched() -> Duration {
+    Duration::ZERO
+}
+
+#[cfg(windows)]
 pub fn real_foreground() -> u64 {
     unsafe { GetForegroundWindow().0 as u64 }
 }
 
+#[cfg(target_os = "macos")]
+pub fn real_foreground() -> u64 {
+    crate::macos::input::real_foreground()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn real_foreground() -> u64 {
+    0
+}
+
+#[cfg(windows)]
 fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
     unsafe {
         let mut token = HANDLE::default();
@@ -154,11 +263,18 @@ fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
     }
 }
 
+#[cfg(windows)]
 pub fn we_are_elevated() -> bool {
     token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
 }
 
+#[cfg(not(windows))]
+pub fn we_are_elevated() -> bool {
+    false
+}
+
 /// Being refused the answer is an answer too: only a more privileged process can refuse.
+#[cfg(windows)]
 fn process_elevated(pid: u32) -> bool {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
@@ -170,24 +286,32 @@ fn process_elevated(pid: u32) -> bool {
 
 #[derive(Default)]
 pub struct RealInput {
+    #[cfg(windows)]
     held: Vec<u16>,
+    #[cfg(windows)]
     buttons: Vec<Button>,
+    #[cfg(target_os = "macos")]
+    mac: crate::macos::input::MacInput,
 }
 
+#[cfg(windows)]
 fn send(inputs: &[INPUT]) -> bool {
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
+#[cfg(windows)]
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> bool {
     let mi = MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 };
     send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }])
 }
 
+#[cfg(windows)]
 fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
     let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: mark };
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
 }
 
+#[cfg(windows)]
 fn pressed(vk: u16, down: bool, mark: usize) -> INPUT {
     let mut f = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
     if extended(vk) {
@@ -200,15 +324,28 @@ fn pressed(vk: u16, down: bool, mark: usize) -> INPUT {
 pub const USERS: usize = 0x5341_5948;
 
 /// Tell the program in front of keys that the user really pressed or let go, see `chord`.
+#[cfg(windows)]
 pub fn tell(keys: &[(u16, bool)]) -> bool {
     send(&keys.iter().map(|&(vk, down)| pressed(vk, down, USERS)).collect::<Vec<_>>())
 }
 
+#[cfg(target_os = "macos")]
+pub fn tell(keys: &[(u16, bool)]) -> bool {
+    crate::macos::input::tell(keys)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn tell(_keys: &[(u16, bool)]) -> bool {
+    false
+}
+
 /// Absolute coordinates run from 0 to 65535 over the whole virtual desktop.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalized(v: i32, origin: i32, size: i32) -> i32 {
     (((v - origin) as f64 + 0.5) * 65536.0 / size.max(1) as f64) as i32
 }
 
+#[cfg(windows)]
 impl InputSink for RealInput {
     fn cursor(&self) -> (i32, i32) {
         let mut p = POINT::default();
@@ -305,6 +442,68 @@ impl InputSink for RealInput {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl InputSink for RealInput {
+    fn cursor(&self) -> (i32, i32) {
+        self.mac.cursor()
+    }
+    fn move_to(&mut self, x: i32, y: i32) -> bool {
+        self.mac.move_to(x, y)
+    }
+    fn button(&mut self, b: Button, down: bool) -> bool {
+        self.mac.button(b, down)
+    }
+    fn key(&mut self, vk: u16, down: bool) -> bool {
+        self.mac.key(vk, down)
+    }
+    fn unicode(&mut self, unit: u16) -> bool {
+        self.mac.unicode(unit)
+    }
+    fn wheel(&mut self, delta: i32) -> bool {
+        self.mac.wheel(delta)
+    }
+    fn foreground(&self) -> u64 {
+        self.mac.foreground()
+    }
+    fn out_of_reach(&self) -> bool {
+        self.mac.out_of_reach()
+    }
+    fn modifiers_held(&self) -> bool {
+        self.mac.modifiers_held()
+    }
+    fn buttons_held(&self) -> bool {
+        self.mac.buttons_held()
+    }
+    fn start_menu_open(&self) -> bool {
+        self.mac.start_menu_open()
+    }
+    fn nothing_in_front(&self) -> bool {
+        real_nothing_in_front()
+    }
+    fn release_but(&mut self, keys: &[u16], button: Option<Button>) {
+        self.mac.release_but(keys, button);
+    }
+    fn open_app(&mut self, name: &str) -> Option<bool> {
+        self.mac.open_app(name)
+    }
+    fn is_front_app(&self, name: &str) -> bool {
+        self.mac.is_front_app(name)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl InputSink for RealInput {
+    fn cursor(&self) -> (i32, i32) { (0, 0) }
+    fn move_to(&mut self, _x: i32, _y: i32) -> bool { false }
+    fn button(&mut self, _b: Button, _down: bool) -> bool { false }
+    fn key(&mut self, _vk: u16, _down: bool) -> bool { false }
+    fn unicode(&mut self, _unit: u16) -> bool { false }
+    fn wheel(&mut self, _delta: i32) -> bool { false }
+    fn foreground(&self) -> u64 { 0 }
+    fn release_but(&mut self, _keys: &[u16], _button: Option<Button>) {}
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for RealInput {
     fn drop(&mut self) {
         self.release_but(&[], None);
@@ -360,6 +559,7 @@ impl InputSink for DryInput {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn elevation_of_known_processes() {
         assert_eq!(process_elevated(std::process::id()), we_are_elevated());

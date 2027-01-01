@@ -1,7 +1,9 @@
 //! What the user types into the terminal instead of saying it. The terminal delivers every key, and the line shows up in the one at the
 //! bottom, where our own output cannot tear it apart.
 use std::io::BufRead;
+#[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows::Win32::System::Console::*;
 
 #[derive(Debug, PartialEq)]
@@ -49,15 +51,21 @@ impl Editor {
 }
 
 /// The terminal as it was, put back when this goes.
+#[cfg(windows)]
 pub struct Terminal(HANDLE, CONSOLE_MODE);
 
+#[cfg(windows)]
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = unsafe { SetConsoleMode(self.0, self.1) };
     }
 }
 
+#[cfg(not(windows))]
+pub struct Terminal;
+
 /// Read what is typed until the program ends. Without a terminal, the lines that are sent to the program.
+#[cfg(windows)]
 pub fn start(on: impl Fn(Typed) + Send + 'static) -> Option<Terminal> {
     let mut old = CONSOLE_MODE::default();
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.ok().filter(|h| unsafe { GetConsoleMode(*h, &mut old) }.is_ok());
@@ -94,6 +102,21 @@ pub fn start(on: impl Fn(Typed) + Send + 'static) -> Option<Terminal> {
         }
     });
     Some(Terminal(h, old))
+}
+
+#[cfg(not(windows))]
+pub fn start(on: impl Fn(Typed) + Send + 'static) -> Option<Terminal> {
+    std::thread::spawn(move || {
+        let mut all = std::io::stdin().lock();
+        let mut b = vec![];
+        while all.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) {
+            let line = String::from_utf8_lossy(&std::mem::take(&mut b)).trim().trim_start_matches('\u{feff}').to_string();
+            if !line.is_empty() {
+                on(Typed::Line(line));
+            }
+        }
+    });
+    None
 }
 
 #[cfg(test)]

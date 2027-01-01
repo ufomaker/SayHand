@@ -186,7 +186,11 @@ pub struct MicInfo {
 
 impl std::fmt::Display for MicInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let d = if self.default { "，Windows 默认" } else { "" };
+        let d = if self.default {
+            if cfg!(windows) { "，Windows 默认" } else { "，系统默认" }
+        } else {
+            ""
+        };
         write!(f, "{}（{} Hz，{} 声道，{}{d}）", self.name, self.rate, self.channels, self.format)
     }
 }
@@ -197,7 +201,12 @@ enum Raw {
 }
 
 fn mic_info(dev: &cpal::Device) -> Result<(MicInfo, cpal::SupportedStreamConfig)> {
-    let cfg = dev.default_input_config().context("麦克风不可用，请检查 Windows 麦克风权限")?;
+    let hint = if cfg!(windows) {
+        "麦克风不可用，请检查 Windows 麦克风权限"
+    } else {
+        "麦克风不可用，请检查系统麦克风权限（系统设置 → 隐私与安全性 → 麦克风）"
+    };
+    let cfg = dev.default_input_config().context(hint)?;
     let default = cpal::default_host().default_input_device().is_some_and(|d| matches!((d.id(), dev.id()), (Ok(a), Ok(b)) if a == b));
     let name = dev.description().map_or_else(|_| dev.to_string(), |d| d.name().to_string());
     Ok((MicInfo { name, default, rate: cfg.sample_rate(), channels: cfg.channels() as usize, format: cfg.sample_format().to_string() }, cfg))

@@ -133,6 +133,7 @@ impl Trouble {
 }
 
 /// Whether Windows has a connection to anywhere.
+#[cfg(windows)]
 fn online() -> bool {
     #[link(name = "wininet")]
     unsafe extern "system" {
@@ -140,6 +141,16 @@ fn online() -> bool {
     }
     // tests must not depend on where they run
     cfg!(test) || unsafe { InternetGetConnectedState(&mut 0, 0) } != 0
+}
+
+#[cfg(target_os = "macos")]
+fn online() -> bool {
+    cfg!(test) || crate::macos::crypto_bridge::network_online()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn online() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -183,5 +194,13 @@ mod tests {
             assert!(w.text().chars().count() < 40 && !w.text().contains(['。', '，']));
             assert_eq!(w.cure().is_none(), w.button().is_empty());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_nw_path_monitor_answers_without_hanging() {
+        let t0 = std::time::Instant::now();
+        let _is_online = crate::macos::crypto_bridge::network_online();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -45,7 +45,7 @@ fn rig(name: &str) -> Rig {
     // these were written when several questions could be on their way; the tests about one at a time say so themselves
     cfg.model.max_parallel = 3;
     let log = Log::open(&dir, true).unwrap();
-    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
+    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
     let key = Key::fake("test");
     let vision = Vision { http: crate::vision::client().unwrap(), auth: Auth::Key(key.clone()), provider: cfg.provider.clone(), quality: 85, prompts: Default::default(), case: Case { screens: true, ask_first: true, ..Case::default() }, line: None };
     let vision = Vision { provider: crate::config::Provider { url: "http://127.0.0.1:9/".into(), ..vision.provider.clone() }, ..vision };
@@ -2850,6 +2850,8 @@ async fn a_question_brings_only_what_is_new() {
     ]))
     .await;
     r.a.cfg.model.max_parallel = 1;
+    // Upstream c346602 removed `ultra()`, making default `stay_large = 2` stay sharp past `third`.
+    r.a.cfg.model.stay_large = 0;
     r.hear("点一下左边");
     r.until("the first step", |r| r.a.task.acts() == 1).await;
     r.a.store.push(flat(1920, 1080, 90));
@@ -3265,7 +3267,7 @@ impl Rig {
     /// People talk for so long, and the model finds every time that it is not meant.
     fn chat(&mut self, s: u64) {
         // so many questions reach the limit of the rig
-        self.a.ledger = Ledger::open(&self.dir.join("costs.jsonl"), Budget { daily_usd: 0.0, total_usd: 0.0 }, Default::default()).unwrap();
+        self.a.ledger = Ledger::open(&self.dir.join("costs.jsonl"), Budget { daily_usd: 0.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
         for _ in 0..s / 2 {
             self.talk("他们家的面还不错");
             self.a.task.last_heard -= Duration::from_millis(10);

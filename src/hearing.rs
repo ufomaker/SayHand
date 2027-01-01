@@ -344,6 +344,7 @@ fn sentence(lang: Lang) -> Sentence {
     read.unwrap_or_else(|| Sentence { sound: (0..RATE).map(|i| ((i as f64 * 0.05).sin() * 6000.0) as i16).collect(), text: "" })
 }
 
+#[cfg(windows)]
 fn spoken(voice: &str, text: &str) -> Result<Vec<i16>> {
     use windows::Media::SpeechSynthesis::SpeechSynthesizer;
     use windows::Storage::Streams::DataReader;
@@ -359,6 +360,12 @@ fn spoken(voice: &str, text: &str) -> Result<Vec<i16>> {
     let mut bytes = vec![0; n as usize];
     data.ReadBytes(&mut bytes)?;
     Ok(audio::wav_chunks(&bytes)?.concat())
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn spoken(_voice: &str, _text: &str) -> Result<Vec<i16>> {
+    anyhow::bail!("SpeechSynthesizer test helper is Windows-only")
 }
 
 /// At least half of what was said came back, in this order. Some write other characters for the same words.

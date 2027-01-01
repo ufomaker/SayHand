@@ -5,6 +5,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,7 +94,11 @@ impl Out {
         if self.written > 0 && self.written + line.len() as u64 > self.most {
             self.part += 1;
             match File::create(self.dir.join(self.name())) {
-                Ok(f) => (self.file, self.written) = (Some(f), 0),
+                Ok(f) => {
+                    #[cfg(target_os = "macos")]
+                    let _ = crate::macos::crypto_bridge::try_flock(&f, false);
+                    (self.file, self.written) = (Some(f), 0);
+                }
                 Err(_) => self.part -= 1,
             }
             self.tidy();
@@ -120,6 +125,8 @@ impl Log {
         std::fs::create_dir_all(dir)?;
         let stem = format!("run-{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id());
         let file = File::create(dir.join(format!("{stem}.jsonl")))?;
+        #[cfg(target_os = "macos")]
+        let _ = crate::macos::crypto_bridge::try_flock(&file, false);
         Ok(Self::to(Some(file), dir, stem, text))
     }
 
@@ -194,9 +201,26 @@ fn is_run_log(name: &str) -> bool {
 }
 
 /// Some process has it open for writing.
+#[cfg(windows)]
 fn in_use(path: &Path) -> bool {
     const SHARE_READ_AND_DELETE: u32 = 1 | 4;
     OpenOptions::new().read(true).share_mode(SHARE_READ_AND_DELETE).open(path).is_err()
+}
+
+#[cfg(target_os = "macos")]
+fn in_use(path: &Path) -> bool {
+    let Ok(f) = OpenOptions::new().read(true).open(path) else { return false };
+    !matches!(crate::macos::crypto_bridge::try_flock(&f, true), Ok(true))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn in_use(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn in_use_for_test(path: &Path) -> bool {
+    in_use(path)
 }
 
 /// Delete run logs older than `keep_days`, then the oldest until the rest is no larger than `max_total` bytes. 0: no limit.
@@ -307,6 +331,8 @@ mod tests {
         let d = folder("busy");
         file(&d, "run-20261201-000001-7.jsonl", 1000, 30);
         let open = OpenOptions::new().append(true).open(d.join("run-20261201-000001-7.jsonl")).unwrap();
+        #[cfg(target_os = "macos")]
+        let _ = crate::macos::crypto_bridge::try_flock(&open, false);
         tidy(&d, 14, 1);
         assert_eq!(names(&d).len(), 1);
         drop(open);

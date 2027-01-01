@@ -5,25 +5,36 @@
 //! only while no work can go on, and there is no hook, the ball takes the clicks itself.
 //! All sizes are in units: pixels at 100 % scaling.
 use crate::annotate::{COMES, Draw, Measure, Rgb};
-use crate::annotate_window::{D2, Dib};
+#[cfg(windows)]
+use crate::annotate_window::Dib;
+use crate::annotate_window::D2;
 use crate::ease::curve;
 use crate::key::Safe;
 use crate::overlay::{Bar, Pointer, Press, StopButton, free_part, scaling};
+use crate::quota::BallQuota;
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Size, Sizes, TypeBox};
 use crate::ui::{Face, Front, TO_CONFIRM, t};
 use anyhow::{Context, Result};
+#[cfg(windows)]
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::DwmFlush;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+#[cfg(windows)]
+use windows::core::{HSTRING, w};
 
 /// Height of the white strip, and how far below the edge it is.
 const HIGH: f32 = 44.0;
@@ -265,6 +276,8 @@ struct State {
     stopped: Option<(Instant, Look)>,
     /// The user does not want to see it as long as nothing goes on.
     hidden: bool,
+    /// Optional compact quota/budget readout shown beside or below status.
+    quota: Option<BallQuota>,
 }
 
 impl State {
@@ -767,11 +780,13 @@ fn words(d2: &mut D2, text: &str, w: f32, h: f32, color: Rgb, k: f32, center: bo
 
 // ---- windows ----
 
+#[cfg(windows)]
 thread_local! {
     /// Where the user has pressed, while the ball takes clicks itself, and whether with the right button.
     static PRESSED: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
 }
 
+#[cfg(windows)]
 extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_LBUTTONDOWN | WM_RBUTTONUP => {
@@ -787,6 +802,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// A window that shows a picture of ours, and nothing where that is clear.
+#[cfg(windows)]
 struct Glass {
     hwnd: HWND,
     dib: Option<Dib>,
@@ -794,14 +810,16 @@ struct Glass {
     takes: bool,
 }
 
+#[cfg(windows)]
 impl Glass {
-    fn new(class: PCWSTR) -> Result<Self> {
+    fn new(name: &str) -> Result<Self> {
         unsafe {
+            let class = HSTRING::from(name);
             let module = GetModuleHandleW(None)?;
             // registering twice is harmless
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: windows::core::PCWSTR(class.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
             let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-            let hwnd = CreateWindowExW(ex, class, w!("SayHand"), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None)?;
+            let hwnd = CreateWindowExW(ex, &class, w!("SayHand"), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None)?;
             // refused on old versions of Windows; then it would only be a small thing in our screenshots
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             Ok(Self { hwnd, dib: None, shown: false, takes: false })
@@ -816,6 +834,10 @@ impl Glass {
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, if yes { ex & !(WS_EX_TRANSPARENT.0 as i32) } else { ex | WS_EX_TRANSPARENT.0 as i32 });
             }
         }
+    }
+
+    fn take_pressed(&self) -> Option<(i32, i32, bool)> {
+        PRESSED.take()
     }
 
     fn show(&mut self, p: &Picture, at: (i32, i32), alpha: f32) -> Result<()> {
@@ -849,9 +871,44 @@ impl Glass {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Glass {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Glass {
+    inner: crate::macos::ball::Glass,
+    shown: bool,
+    takes: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Glass {
+    fn new(name: &str) -> Result<Self> {
+        Ok(Self { inner: crate::macos::ball::Glass::new(name)?, shown: false, takes: false })
+    }
+
+    fn take_clicks(&mut self, yes: bool) {
+        self.takes = yes;
+        self.inner.take_clicks(yes);
+    }
+
+    fn take_pressed(&self) -> Option<(i32, i32, bool)> {
+        self.inner.take_pressed()
+    }
+
+    fn show(&mut self, p: &Picture, at: (i32, i32), alpha: f32) -> Result<()> {
+        let r = self.inner.show(&p.px, p.w, p.h, at, alpha);
+        self.shown = self.inner.shown;
+        r
+    }
+
+    fn hide(&mut self) {
+        self.inner.hide();
+        self.shown = self.inner.shown;
     }
 }
 
@@ -951,7 +1008,7 @@ impl Flight {
     fn new(high: f32, rest: Duration) -> Result<Self> {
         let now = Instant::now();
         // the window with our marks goes right under the one of this class
-        let glass = Glass::new(w!("sayhand pointer"))?;
+        let glass = Glass::new("sayhand pointer")?;
         let gloss = Picture::read(include_bytes!("../assets/pen.png"), (2.0 * (FRAME + 2.0 * ROOM)) as usize)?;
         Ok(Self { glass, at: None, way: VecDeque::new(), off: (now, (0.0, 0.0), 0.0, CATCH_UP), lent: None, leaving: None, tapped: None, busy: now, stays: false, rest, high, k: 1.0, gloss, dot: Glide::new(0.0, OPENS, SOFTLY), plain: None })
     }
@@ -1189,6 +1246,8 @@ enum Cmd {
     Hide(bool),
     /// It comes from here on the desktop, so large: middle and side of its picture.
     From((f32, f32), f32),
+    /// Compact quota readout shown on the pill.
+    Quota(Option<BallQuota>),
     Quit,
 }
 
@@ -1265,6 +1324,11 @@ impl Ball {
     /// Fly to the place at the top from a window that shows it large: middle and side of the picture there, in pixels.
     pub fn from(&self, mid: (f32, f32), side: f32) {
         let _ = self.0.send(Cmd::From(mid, side));
+    }
+
+    /// Update the compact quota/budget readout displayed on the floating ball.
+    pub fn quota(&self, q: Option<BallQuota>) {
+        let _ = self.0.send(Cmd::Quota(q));
     }
 
     pub fn quit(&self) {
@@ -1374,7 +1438,7 @@ impl Stage {
     fn new(buttons: StopButton, slot: Slot, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let (screen, k) = at_home(cursor());
         let glide = || Glide { by: By::Thrown(0.0), ..Glide::new(0.0, GLIDES, PLAIN) };
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false, quota: None };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1382,9 +1446,9 @@ impl Stage {
             wish,
             buttons,
             d2,
-            glass: Glass::new(w!("sayhand ball"))?,
+            glass: Glass::new("sayhand ball")?,
             flight: Flight::new(18.0, Duration::from_secs(4))?,
-            beside: Glass::new(w!("sayhand question"))?,
+            beside: Glass::new("sayhand question")?,
             asking: None,
             state,
             screen,
@@ -1438,11 +1502,14 @@ impl Stage {
                 self.on(c);
                 next = rx.try_recv().ok();
             }
-            let mut m = MSG::default();
-            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
-                unsafe { DispatchMessageW(&m) };
+            #[cfg(windows)]
+            {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
             }
-            if let Some((x, y, right)) = PRESSED.take() {
+            if let Some((x, y, right)) = self.glass.take_pressed() {
                 match self.buttons.at(x, y) {
                     Some(Press::Ball) if !right => self.grab(true),
                     Some(p) => self.on(Cmd::Pressed(if right { Press::Menu } else { p })),
@@ -1459,9 +1526,12 @@ impl Stage {
             self.asks();
             if quick {
                 // one picture for each the screen shows
+                #[cfg(windows)]
                 if unsafe { DwmFlush() }.is_err() {
                     std::thread::sleep(Duration::from_millis(16));
                 }
+                #[cfg(not(windows))]
+                std::thread::sleep(Duration::from_millis(16));
             }
         }
     }
@@ -1593,6 +1663,9 @@ impl Stage {
                     (self.wish)(Wish::Line(line));
                 }
             }
+            Cmd::Quota(q) => {
+                self.state.quota = q;
+            }
             Cmd::Quit => {}
         }
     }
@@ -1687,7 +1760,12 @@ impl Stage {
                 self.away.1.jump(d.off.1 + dy as f32);
             }
             // whichever of the two it is for this user
+            #[cfg(windows)]
             if d.alone && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 } {
+                self.let_go();
+            }
+            #[cfg(target_os = "macos")]
+            if d.alone && !crate::macos::input::real_buttons_held(&[]) {
                 self.let_go();
             }
             return;
@@ -2076,10 +2154,16 @@ fn beside(tip: (f32, f32), side: f32, (w, h): (f32, f32), screen: [i32; 4], k: f
     }
 }
 
+#[cfg(windows)]
 fn cursor() -> (i32, i32) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
     (p.x, p.y)
+}
+
+#[cfg(target_os = "macos")]
+fn cursor() -> (i32, i32) {
+    crate::macos::input::real_pointer().0
 }
 
 /// The part of the screen with this point on it where the ball may be, and its scaling.
@@ -2118,7 +2202,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false, quota: None }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -2356,6 +2440,7 @@ mod tests {
     }
 
     /// The whole way of it: the hand takes it along, and lets it go somewhere at the right.
+    #[cfg(windows)]
     #[test]
     fn the_ball_goes_with_the_hand_and_then_to_its_place() {
         std::thread::spawn(|| {
@@ -2458,6 +2543,7 @@ mod tests {
     }
 
     /// Every state on a light and a dark desktop, to look at: target/ball-<scaling>.png
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn every_state_as_a_picture() {
@@ -2556,6 +2642,7 @@ mod tests {
     type Shot = (Instant, isize, (i32, i32), (usize, usize), f32, Vec<u8>);
     static FILM: std::sync::Mutex<Option<Vec<Shot>>> = std::sync::Mutex::new(None);
 
+    #[cfg(windows)]
     pub fn film(h: HWND, s: Seen) {
         if let Some(f) = FILM.lock().unwrap().as_mut() {
             f.push(match s {
@@ -2566,8 +2653,10 @@ mod tests {
     }
 
     /// The marks, in the same film.
+    #[cfg(windows)]
     struct Camera(D2);
 
+    #[cfg(windows)]
     impl Measure for Camera {
         fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
             self.0.text(text, font, max_w)
@@ -2577,6 +2666,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     impl crate::annotate::Painter for Camera {
         fn show(&mut self, draws: &[crate::annotate::Draw], area: Option<crate::annotate::Rf>) -> Result<()> {
             let Some(area) = area.filter(|_| !draws.is_empty()) else {
@@ -2591,6 +2681,7 @@ mod tests {
 
     /// The ball, the pointer, a question and an answer the way they are seen, written to target/film for whoever puts it together. It has to be
     /// started on a desktop of its own.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn a_film_of_it() {
@@ -2679,6 +2770,7 @@ mod tests {
 
     /// With real windows, so it has to be started on a desktop of its own; it does nothing on the one the user sees. There Windows refuses the
     /// focus, and takes two seconds each time.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn what_is_typed_beside_the_ball_arrives() {
@@ -2765,6 +2857,7 @@ mod tests {
     }
 
     /// Also with real windows on a desktop of its own: once what was typed is over, the next line can be typed at once.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn whoever_types_goes_on_typing() {
@@ -2833,6 +2926,7 @@ mod tests {
 
     /// While the user types, a press on the ball or the edge of the strip went through to the window behind: the menu of the desktop opened, and
     /// the line was gone. Also with real windows on a desktop of its own.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn what_is_pressed_beside_the_line_stays_with_us() {
@@ -2924,6 +3018,7 @@ mod tests {
         ball.quit();
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_pointer_leaves_the_ball_and_comes_back() {
         std::thread::spawn(|| unsafe {

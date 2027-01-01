@@ -1267,14 +1267,16 @@ pub mod tests {
             f
         };
         for i in 0..20 {
+            let step = Instant::now();
             st.push(snow(i, false));
-            std::thread::sleep(ms(40));
+            std::thread::sleep(ms(40).saturating_sub(step.elapsed()));
         }
         let (t, s) = (Instant::now(), Settle { first: ms(150), quiet: ms(80), max: ms(1000) });
         let before = st.latest().unwrap();
         for i in 20..24 {
+            let step = Instant::now();
             st.push(snow(i, false));
-            std::thread::sleep(ms(40));
+            std::thread::sleep(ms(40).saturating_sub(step.elapsed()));
         }
         assert!(!st.differs(&before, &st.latest().unwrap(), t), "only snow");
         assert!(!st.settle(t, s, || false));

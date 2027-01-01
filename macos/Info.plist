@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>SayHand</string>
+    <key>CFBundleDisplayName</key>
+    <string>SayHand</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.sayhand.app</string>
+    <key>CFBundleExecutable</key>
+    <string>sayhand</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.3.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.3.0</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>SayHand 需要访问麦克风以接收你的语音指令。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>SayHand 需要屏幕录制权限以理解当前桌面画面并辅助操作。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>SayHand 需要自动化权限以打开和切换你指定的应用。</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>SayHand 需要辅助功能（无障碍）权限以监听全局快捷键并执行点击、输入等桌面操作。</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>SayHand 需要输入监控权限以响应按键说话热键并在你操作键鼠时立即交还控制权。</string>
+</dict>
+</plist>

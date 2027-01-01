@@ -3,7 +3,9 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::HeaderValue;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+#[cfg(windows)]
 use windows::core::{HSTRING, w};
 
 #[derive(Clone)]
@@ -72,7 +74,11 @@ impl Safe {
             // what is really there belongs to whoever runs the tests
             return Some(Self(std::env::temp_dir().join(format!("sayhand-test-user-{}", std::process::id()))));
         }
-        Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(concat!(".", env!("CARGO_PKG_NAME")))))
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE")?;
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME")?;
+        Some(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME")))))
     }
 
     #[cfg(test)]
@@ -146,12 +152,18 @@ impl Safe {
 }
 
 /// The user's environment as it is now, even if this process started before the variable was set.
+#[cfg(windows)]
 fn from_registry(name: &str) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = std::mem::size_of_val(&buf) as u32;
     let kinds = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
     let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), &HSTRING::from(name), kinds, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
     (rc.0 == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2)]).trim_end_matches('\0').into())
+}
+
+#[cfg(not(windows))]
+fn from_registry(_name: &str) -> Option<String> {
+    None
 }
 
 /// NAME=value, one to a line. Quotes around the value, `export` and lines that start with # are allowed.

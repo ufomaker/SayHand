@@ -174,7 +174,7 @@ async fn a_session_from_the_first_word_to_the_bill() {
     });
     let dir = std::env::temp_dir().join(format!("sayhand-listener-{}", std::process::id()));
     let log = Log::open(&dir, true).unwrap();
-    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
+    let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0, ..Default::default() }, Default::default()).unwrap();
     let ((tx, rx), (out, mut got)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     let live = Arc::new(Listener { model: "live".into(), url, key: Key::fake("secret-key") });
     let run = tokio::spawn(live.listen(rx, RESPOND, ledger.clone(), log, move |e| drop(out.send(e))));

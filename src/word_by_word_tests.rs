@@ -557,11 +557,11 @@ async fn a_fraction_of_a_second_after_the_voice_the_model_is_asked() {
         }
         r.a.on_tick();
         if asked.is_none() && r.asked().is_some() {
-            asked = Some((t0.elapsed().as_millis() as u64, r.a.task.heard.clone()));
+            asked = Some((t0.elapsed().as_millis() as u64, r.a.task.heard.clone(), looking(&r)));
         }
     }
-    let (at, heard) = asked.unwrap_or_else(|| panic!("nobody was asked: {}", r.kept()));
-    assert_eq!((heard.as_str(), looking(&r)), ("打开浏览器", 1), "at {at} ms");
+    let (at, heard, in_flight) = asked.unwrap_or_else(|| panic!("nobody was asked: {}", r.kept()));
+    assert_eq!((heard.as_str(), in_flight), ("打开浏览器", 1), "at {at} ms");
     assert!((2200..2700).contains(&at), "{at}");
     assert!(r.a.written, "and later on it is certain");
 }

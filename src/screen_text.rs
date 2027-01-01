@@ -163,6 +163,7 @@ mod tests {
     /// Looks for a crash: SAYHAND_PICTURE=file.png;… SAYHAND_TIMES=400 cargo test it_can_be_read_again_and_again -- --ignored --nocapture
     /// With SAYHAND_LEAVES somebody else has set up what Windows components live in, and leaves so many seconds before the second reading: then
     /// Windows unloads them, unless SAYHAND_KEEP is there and the program holds on to it itself, as `main` does.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn it_can_be_read_again_and_again() {

@@ -11,18 +11,24 @@ use crate::input_hook::GuardEv;
 use crate::newest;
 use crate::overlay::{Press, StopButton};
 use crate::prompts::{Home, read_text};
+use crate::quota;
 use crate::trouble::{Cure, Trouble};
 use crate::ui::{Face, Front, t};
 use crate::{Args, settings_window, tray, ui};
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+#[cfg(windows)]
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+#[cfg(windows)]
 use windows::Win32::System::Threading::CreateMutexW;
+#[cfg(windows)]
 use windows::core::w;
 
 /// So long the work gets to let go of everything.
@@ -77,6 +83,7 @@ pub struct App {
     pub ball: Ball,
     /// Shared by the ball, which knows where its buttons are, and the mouse hook.
     pub buttons: StopButton,
+    pub quota: Arc<quota::Tracker>,
     folder: std::path::PathBuf,
     orders: UnboundedSender<Order>,
     /// Into the work, while there is one.
@@ -257,6 +264,7 @@ impl App {
     /// The settings are different from now on.
     pub fn changed(&self, now: bool) {
         self.accounts().apply_proxy();
+        self.quota.poke();
         let _ = self.orders.send(Order::Changed { now });
     }
 
@@ -293,6 +301,36 @@ impl App {
             0 => {}
             h => tray::menu_of_the_ball(h),
         }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl App {
+    pub fn new_for_test(
+        folder: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+        buttons: StopButton,
+        ball: Ball,
+    ) -> Arc<Self> {
+        let (orders, _rx) = unbounded_channel();
+        let quota = quota::Tracker::new(folder.clone());
+        Arc::new(Self {
+            ball,
+            buttons,
+            quota,
+            folder,
+            orders,
+            work: Mutex::default(),
+            face: Mutex::default(),
+            fresh: AtomicBool::new(false),
+            read: Mutex::default(),
+            guiding: AtomicBool::new(false),
+            hidden: AtomicBool::new(false),
+            heard: Mutex::new(Heard::Typing),
+            tray: AtomicIsize::new(0),
+            off: Switch::default(),
+            runtime,
+        })
     }
 }
 
@@ -418,7 +456,11 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
                 None | Some(Order::Quit) => return,
                 Some(Order::Changed { .. }) => break,
                 Some(Order::Wish(Wish::Press(Press::Mend))) => match trouble {
-                    Some(Cure::Again) => break,
+                    Some(Cure::Again) => {
+                        #[cfg(target_os = "macos")]
+                        crate::macos::permissions::prompt_missing(true);
+                        break;
+                    }
                     Some(Cure::Settings) => app.settings(page),
                     Some(Cure::Web(what)) => settings_window::show(what),
                     None => {}
@@ -433,12 +475,15 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
 /// The whole program, until the user leaves it. `guide`: with the first steps, even if they have been done before.
 pub fn start(guide: bool) -> Result<()> {
     // the handle is never closed, so the name is taken as long as we are there
-    let only = unsafe { CreateMutexW(None, false, w!("Local\\SayHand")) }.context("CreateMutexW");
-    if only.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Some(h) = tray::other() {
-            tray::wake(h);
+    #[cfg(windows)]
+    {
+        let only = unsafe { CreateMutexW(None, false, w!("Local\\SayHand")) }.context("CreateMutexW");
+        if only.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if let Some(h) = tray::other() {
+                tray::wake(h);
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     let home = Home::of_the_program()?;
     carry::begin(&home)?;
@@ -450,9 +495,11 @@ pub fn start(guide: bool) -> Result<()> {
         Wish::Place(p) => p.keep(),
         w => drop(wishes.send(Order::Wish(w))),
     })?;
+    let quota = quota::Tracker::new(home.0.clone());
     let app = Arc::new(App {
         ball,
         buttons,
+        quota,
         folder: home.0,
         orders,
         work: Mutex::default(),
@@ -468,6 +515,14 @@ pub fn start(guide: bool) -> Result<()> {
     });
     app.accounts().apply_proxy();
     app.speak();
+    {
+        let ball_for_quota = app.ball.clone();
+        app.quota.subscribe(move |snap| {
+            ball_for_quota.quota(snap.ball.clone());
+            settings_window::push_quota(snap);
+        });
+        app.quota.start_background(runtime.handle());
+    }
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
     let asks = app.clone();

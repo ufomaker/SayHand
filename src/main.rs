@@ -1,5 +1,5 @@
 // a program with windows: no console flashes up when it is started from the desktop
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod accounts;
 mod action;
@@ -8,6 +8,7 @@ mod afterwards;
 mod agent;
 mod annotate;
 mod annotate_demo;
+#[cfg_attr(target_os = "macos", path = "macos/annotate_window.rs")]
 mod annotate_window;
 mod app;
 mod audio;
@@ -15,6 +16,7 @@ mod auth;
 mod ball;
 mod bench;
 mod by_words;
+#[cfg_attr(target_os = "macos", path = "macos/capture.rs")]
 mod capture;
 mod carry;
 mod chatgpt;
@@ -43,6 +45,8 @@ mod latency;
 mod level_meter;
 mod listener;
 mod log;
+#[cfg(target_os = "macos")]
+mod macos;
 mod memory;
 mod newest;
 mod offers;
@@ -52,21 +56,26 @@ mod pointer_lease;
 mod probe;
 mod prompts;
 mod proxy;
+mod quota;
 mod reader;
 mod screen_text;
 mod services;
+#[cfg_attr(target_os = "macos", path = "macos/settings_window.rs")]
 mod settings_window;
 mod sim;
 mod snaps;
 mod start_menu;
 mod track;
 mod transcriber;
+#[cfg_attr(target_os = "macos", path = "macos/tray.rs")]
 mod tray;
 mod trouble;
+#[cfg_attr(target_os = "macos", path = "macos/type_box.rs")]
 mod type_box;
 mod ui;
 mod vision;
 mod voice;
+#[cfg_attr(target_os = "macos", path = "macos/wincrypt.rs")]
 mod wincrypt;
 mod wire;
 mod write_along;
@@ -78,8 +87,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+#[cfg(windows)]
 use windows::Win32::System::Console::*;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 const HELP: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), " — 语音控制 Windows 桌面
@@ -144,6 +156,7 @@ impl Args {
 }
 
 /// Write into the terminal the command was typed in, unless the output goes somewhere else.
+#[cfg(windows)]
 fn use_terminal() {
     unsafe {
         let elsewhere = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && matches!(GetFileType(h), FILE_TYPE_DISK | FILE_TYPE_PIPE));
@@ -153,7 +166,11 @@ fn use_terminal() {
     }
 }
 
+#[cfg(not(windows))]
+fn use_terminal() {}
+
 /// Selecting text in the console would freeze our output, and with it the whole program.
+#[cfg(windows)]
 fn disable_quick_edit() {
     unsafe {
         if let Ok(h) = GetStdHandle(STD_INPUT_HANDLE) {
@@ -164,6 +181,9 @@ fn disable_quick_edit() {
         }
     }
 }
+
+#[cfg(not(windows))]
+fn disable_quick_edit() {}
 
 /// "9000" or "9000:600,750": when the pretend user clicks, and where.
 fn touch_at(s: &str) -> Result<(Duration, Option<(i32, i32)>)> {
@@ -603,6 +623,8 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     // the hooks are there as long as this is
     let mut _hooks = None;
     if sim.is_none() {
+        #[cfg(target_os = "macos")]
+        macos::permissions::prompt_missing(false);
         let (gtx, app) = (tx.clone(), face.clone());
         let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
         _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
@@ -619,6 +641,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             Hearing::Open(agent::Ears::Writer(s)) => println!("语音：持续聆听，{}", s.name()),
         }
         println!("模式：{}", if execute { "执行" } else { "仅记录" });
+        #[cfg(windows)]
         if execute && !input::we_are_elevated() {
             println!("权限：非管理员，无法操作以管理员身份运行的窗口");
         }
@@ -668,9 +691,15 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
 /// Without arguments the program has its interface, with them it is a command for the terminal.
 fn main() -> Result<()> {
     let args = Args { rest: std::env::args().skip(1).collect() };
+    #[cfg(target_os = "macos")]
+    if args.rest.first().is_some_and(|a| a == "accept-m3") {
+        return macos::m3_accept::run();
+    }
+    #[cfg(windows)]
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // Before any other thread begins: the components of Windows that we call (the text reader) stay loaded for as long as somebody holds on to
     // them. Otherwise that may be a thread which only read the start menu, and once it has left they are gone while we still call them.
+    #[cfg(windows)]
     let _ = windows::core::init_mta();
     let guide = args.rest == ["guide"];
     if guide || args.rest.is_empty() {

@@ -12,6 +12,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -97,7 +98,10 @@ struct Store(PathBuf);
 
 impl Store {
     fn usual() -> Result<Self> {
+        #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME").context("缺少 HOME")?;
         Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
     }
 
@@ -142,13 +146,29 @@ impl Store {
     async fn lock(&self) -> Result<File> {
         std::fs::create_dir_all(self.0.parent().context("没有文件夹")?)?;
         let path = self.0.with_extension("lock");
-        for _ in 0..400 {
-            if let Ok(f) = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
-                return Ok(f);
+        #[cfg(windows)]
+        {
+            for _ in 0..400 {
+                if let Ok(f) = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
+                    return Ok(f);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            bail!("登录信息被另一个进程占用")
         }
-        bail!("登录信息被另一个进程占用")
+        #[cfg(target_os = "macos")]
+        {
+            let f = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+            for _ in 0..400 {
+                if crate::macos::crypto_bridge::try_flock(&f, true)? {
+                    return Ok(f);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            bail!("登录信息被另一个进程占用")
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        Ok(OpenOptions::new().write(true).create(true).truncate(false).open(&path)?)
     }
 }
 
@@ -620,7 +640,10 @@ pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     // OpenAI's terms ask for this before the first data are handled
     println!("登录后，对话文字和屏幕截图会从本机直接发送给 OpenAI，计入你的 ChatGPT 订阅。{APP} 没有服务器，只在本机加密保存登录凭据和账号邮箱；{APP} logout 退出登录。隐私说明见 README。");
     println!("在浏览器中登录 ChatGPT，并授权 {APP} 使用订阅。浏览器没有自动打开时，手动访问：\n{url}\n");
+    #[cfg(windows)]
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url.as_str()]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
     let wait = wait_for_browser(listener, attempt.state.clone(), s.client.clone());
     let (code, client) = tokio::time::timeout(Duration::from_secs(900), wait).await.context("等待登录超时")??;
 
@@ -975,5 +998,193 @@ pub mod tests {
         s.take(&json!({"access_token": "b", "refresh_token": "q", "token_type": "bearer", "expires_in": 3600, "earliest_refresh_at": at})).unwrap();
         assert_eq!(s.renew_from, chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp());
         assert!(s.left() > 3590);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn m4_oauth_roundtrip_test() -> Result<()> {
+        use crate::auth::Auth;
+        use crate::config::{Api, Budget, Price, Provider};
+        use crate::ledger::Ledger;
+        use crate::prompts::{Case, Prompts};
+        use crate::vision::{Ask, ModelEv, Vision};
+
+        let dir = std::env::temp_dir().join(format!("sayhand-m4-oauth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store(dir.join("chatgpt.dat"));
+        let mut s = store.for_login(true).await?;
+        let attempt = Attempt::new();
+
+        // 1. Loopback redirect + PKCE S256 authorize URL
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let redirect = format!("http://127.0.0.1:{port}{BACK}");
+        let auth_url = attempt.url(&s, &redirect)?;
+        let q: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+        assert_eq!(q["code_challenge_method"], "S256");
+        let expected_challenge = B64.encode(wincrypt::sha256(attempt.verifier.as_bytes()));
+        assert_eq!(q["code_challenge"], expected_challenge);
+
+        let wait_task = tokio::spawn(wait_for_browser(listener, attempt.state.clone(), s.client.clone()));
+        let cb_url = format!("http://127.0.0.1:{port}{BACK}?code=m4-code-1&state={}&client_id=oaiapp_m4", attempt.state);
+        let cb_html = reqwest::get(&cb_url).await?.text().await?;
+        assert!(cb_html.contains("登录成功") && !cb_html.contains("m4-code-1"));
+        let (code, client_id) = wait_task.await??;
+        assert_eq!((code.as_str(), client_id.as_str()), ("m4-code-1", "oaiapp_m4"));
+        s.client = client_id;
+
+        // 2. Real ephemeral RSA-2048 signed JWT + JWKS verification via macOS Security.framework
+        let header = B64.encode(r#"{"alg":"RS256","kid":"m4-k1","typ":"JWT"}"#);
+        let t_now = now();
+        let claims = json!({
+            "iss": ISSUER,
+            "aud": ["oaiapp_m4"],
+            "sub": "user-m4",
+            "email": "m4-test@example.invalid",
+            "nonce": attempt.nonce,
+            "iat": t_now,
+            "exp": t_now + 3600,
+        });
+        let payload = B64.encode(claims.to_string());
+        let signing_input = format!("{header}.{payload}");
+        let (mod_bytes, exp_bytes, sig_bytes) = crate::macos::crypto_bridge::rsa_generate_and_sign_test(signing_input.as_bytes())
+            .context("ephemeral RSA-2048 sign failed")?;
+        let id_token = format!("{signing_input}.{}", B64.encode(&sig_bytes));
+        let jwks = json!({
+            "keys": [{
+                "kid": "m4-k1",
+                "kty": "RSA",
+                "alg": "RS256",
+                "n": B64.encode(&mod_bytes),
+                "e": B64.encode(&exp_bytes),
+            }]
+        });
+        let who = identity(&id_token, &jwks, &s.client, &attempt.nonce, t_now)?;
+        assert_eq!(who["sub"], "user-m4");
+        assert_eq!(who["email"], "m4-test@example.invalid");
+
+        // 3. Complete login -> Keychain-encrypted chatgpt.dat
+        let tok_resp = json!({
+            "access_token": "tok_init",
+            "refresh_token": "ref_1",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": SCOPES,
+        });
+        s.subject = who["sub"].as_str().unwrap().into();
+        s.email = who["email"].as_str().unwrap().into();
+        store.finish_login(&mut s, &tok_resp)?;
+        let raw_file = std::fs::read(&store.0)?;
+        assert!(!raw_file.windows(8).any(|w| w == b"tok_init"), "access token must be encrypted");
+        assert!(!raw_file.windows(5).any(|w| w == b"ref_1"), "refresh token must be encrypted");
+
+        // 4. Mock token refresh + Vision Responses endpoint (tests priority tier, namespace:pc, 401 rotation, revoke)
+        let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        use std::sync::atomic::Ordering::Relaxed;
+        let saw_priority = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_namespace = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_revoke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rc, sp, sn, sr) = (refresh_count.clone(), saw_priority.clone(), saw_namespace.clone(), saw_revoke.clone());
+        let base = server(move |req| {
+            let (head, body) = req.split_once("\r\n\r\n").unwrap_or((req, ""));
+            let first = head.lines().next().unwrap_or("");
+            if first.contains("/oauth/token") {
+                let n = rc.fetch_add(1, Relaxed) + 1;
+                std::thread::sleep(Duration::from_millis(80));
+                return (200, json!({
+                    "access_token": format!("tok_rot_{n}"),
+                    "refresh_token": format!("ref_{}", n + 1),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                }).to_string());
+            }
+            if first.contains("/oauth/revoke") {
+                sr.store(true, Relaxed);
+                return (200, "{}".into());
+            }
+            if first.contains("/v1/responses") {
+                let low = head.to_lowercase();
+                if low.contains("authorization: bearer tok_init") {
+                    return (401, json!({"error": {"code": "token_expired"}}).to_string());
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    if v["service_tier"] == "priority" {
+                        sp.store(true, Relaxed);
+                    }
+                    if v["tools"].as_array().is_some_and(|a| a.iter().any(|t| t["type"] == "namespace" && t["name"] == "pc")) {
+                        sn.store(true, Relaxed);
+                    }
+                }
+                let ev = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 5}}});
+                return (200, format!("data: {ev}\n\n"));
+            }
+            (404, "not found".into())
+        }).await;
+
+        let loaded = store.load()?.context("reload saved")?;
+        let mut plan = Plan::with(store.clone(), loaded)?;
+        Arc::get_mut(&mut plan).unwrap().renew_at = format!("{base}oauth/token");
+        let plan2 = {
+            let l2 = store.load()?.unwrap();
+            let mut p2 = Plan::with(store.clone(), l2)?;
+            Arc::get_mut(&mut p2).unwrap().renew_at = format!("{base}oauth/token");
+            p2
+        };
+
+        let vision = Vision {
+            http: crate::vision::client()?,
+            auth: Auth::Plan(plan.clone()),
+            provider: Provider {
+                api: Api::OpenAi,
+                url: format!("{base}v1"),
+                model: "gpt-test".into(),
+                tier: "fast".into(),
+                ..Default::default()
+            },
+            quality: 80,
+            prompts: Arc::new(Prompts::default()),
+            case: Case {
+                screens: false, small: false, parts: false, twice: false, precise: false, ahead: false,
+                ask_first: false, elevated: false, whole: true, film: false, open_task: false,
+                memory: false, records: false, english: false, short_wait: false, wipe_step: false,
+                lines: false, words: false,
+            },
+            line: None,
+        };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Price::default())?.on_plan(true);
+        let hold = ledger.hold("gpt-test", "fast", 0).context("ledger hold")?;
+        let mut got_end = false;
+        let frame = Arc::new(crate::frame::Frame::new(1, 1, vec![0; 4]));
+        vision.ask(Ask::about(frame, (1, 1), "M4 OAuth test".into()), hold, |_, ev| {
+            if matches!(ev, ModelEv::End { .. }) {
+                got_end = true;
+            }
+        }).await;
+        assert!(got_end, "Vision call on Auth::Plan should succeed after 401 rotation");
+        assert!(saw_priority.load(Relaxed), "expected service_tier=priority");
+        assert!(saw_namespace.load(Relaxed), "expected tools namespace=pc");
+        assert_eq!(refresh_count.load(Relaxed), 1, "expected 1 refresh on 401");
+
+        // 5. Concurrent refresh across two Plan instances shares ONE refresh under POSIX flock
+        let mut s_exp = store.load()?.unwrap();
+        s_exp.until = now() + 5;
+        store.save(&s_exp)?;
+        *plan.saved.lock().unwrap() = s_exp.clone();
+        *plan2.saved.lock().unwrap() = s_exp;
+        let (b1, b2) = tokio::join!(plan.bearer(), plan2.bearer());
+        assert_eq!(b1?.to_str()?, "Bearer tok_rot_2");
+        assert_eq!(b2?.to_str()?, "Bearer tok_rot_2");
+        assert_eq!(refresh_count.load(Relaxed), 2, "concurrent callers must share one refresh under flock");
+
+        // 6. Revoke & sign out
+        let (st, _) = post(&http()?, &format!("{base}oauth/revoke"), &[("token", "ref_3"), ("client_id", "oaiapp_m4")]).await?;
+        assert!(st.is_success() && saw_revoke.load(Relaxed));
+        let mut s_out = store.load()?.unwrap();
+        s_out.sign_out();
+        store.save(&s_out)?;
+        assert!(store.load()?.unwrap().refresh.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("[M4] Part E ChatGPT OAuth/PKCE/RS256/Vision/401-rotation/flock-refresh/revoke OK");
+        Ok(())
     }
 }

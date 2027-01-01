@@ -9,8 +9,11 @@ use crate::prompts::{Home, ORIGINALS, PROMPTS, SETTINGS, read_text};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+#[cfg(windows)]
 use windows::Win32::Foundation::ERROR_SUCCESS;
+#[cfg(windows)]
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
+#[cfg(windows)]
 use windows::core::{HSTRING, PWSTR, w};
 
 /// The copy, in the user's own folder.
@@ -149,6 +152,7 @@ fn beside(new: &Path) -> Vec<PathBuf> {
 }
 
 /// Windows 11 keeps a list of the programs that have shown an icon beside the clock, for the page of its settings about them.
+#[cfg(windows)]
 fn with_icons() -> Vec<PathBuf> {
     const LIST: windows::core::PCWSTR = w!("Control Panel\\NotifyIconSettings");
     let mut all = vec![];
@@ -176,6 +180,11 @@ fn with_icons() -> Vec<PathBuf> {
         let _ = RegCloseKey(key);
     }
     all
+}
+
+#[cfg(not(windows))]
+fn with_icons() -> Vec<PathBuf> {
+    vec![]
 }
 
 #[cfg(test)]
