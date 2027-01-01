@@ -255,7 +255,13 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step), (LINES, c.lines), (ASK_ONCE, c.lines && c.ask_first)])
+        let base = pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step), (LINES, c.lines), (ASK_ONCE, c.lines && c.ask_first)]);
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) {
+            let apps = crate::macos::start_menu::installed_apps_summary(40);
+            return format!("{base}\n\n{}", macos_addendum(&apps));
+        }
+        base
     }
 
     /// What the model reads about one of its functions, or about a field of one.
@@ -267,6 +273,24 @@ impl Prompts {
     pub fn note(&self, name: &str, values: &[(&str, u64)]) -> String {
         values.iter().fold(self.notes.get(name).to_string(), |s, (k, v)| s.replace(&format!("{{{k}}}"), &v.to_string()))
     }
+}
+
+/// macOS-specific guidance appended to the system prompt at runtime so models use
+/// native shortcuts, direct `open_app`, and disciplined batching instead of Windows idioms.
+#[cfg(target_os = "macos")]
+fn macos_addendum(apps: &str) -> String {
+    let mut s = String::from(
+        "Platform note (macOS, not Windows):\n\
+- Use cmd shortcuts (cmd+c, cmd+v, cmd+l, cmd+t, cmd+w, cmd+q, cmd+a, cmd+z), the top menu bar, and top-left window traffic lights.\n\
+- Prefer calling open_app(\"应用名\") directly to launch or switch to an app; do not click the Dock or open Spotlight to search for apps.\n\
+- Keep batches disciplined: after clicking a tab, link, or search field, or opening an app or context menu, stop the batch and wait for the updated screen before acting on new elements.",
+    );
+    let trimmed = apps.trim();
+    if !trimmed.is_empty() {
+        s.push_str("\n- Installed macOS apps: ");
+        s.push_str(trimmed);
+    }
+    s
 }
 
 /// The folder with the user's files.
@@ -685,5 +709,14 @@ mod tests {
         assert_eq!(dir_for_exe(app_exe, Some(home)), home.join("Library/Application Support/SayHand"));
         let cli_exe = Path::new("/usr/local/bin/sayhand");
         assert_eq!(dir_for_exe(cli_exe, Some(home)), Path::new("/usr/local/bin"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_prompt_addendum_mentions_cmd_open_app_and_apps() {
+        let text = macos_addendum("备忘录(Notes), 微信(WeChat)");
+        assert!(text.contains("macOS") && text.contains("cmd+c") && text.contains("open_app("));
+        assert!(text.contains("备忘录(Notes), 微信(WeChat)"));
+        assert!(!Prompts::default().main(Case::default()).is_empty());
     }
 }

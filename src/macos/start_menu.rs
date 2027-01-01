@@ -92,6 +92,38 @@ pub fn programs() -> Result<Vec<String>> {
     Ok(crate::start_menu::only_programs(pairs))
 }
 
+/// Concise comma-separated summary of installed macOS apps for prompt injection.
+/// Prefers the Chinese localized display name, appending `(EnglishName)` when distinct.
+pub fn installed_apps_summary(limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let mut out: Vec<String> = vec![];
+    let mut seen: Vec<String> = vec![];
+    for e in scan_all() {
+        let primary = e.preferred_name().trim();
+        if primary.is_empty() {
+            continue;
+        }
+        let key = primary.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let en = if !e.en_name.is_empty() { e.en_name.trim() } else { e.stem.trim() };
+        let label = if !en.is_empty() && !en.eq_ignore_ascii_case(primary) {
+            format!("{primary}({en})")
+        } else {
+            primary.to_string()
+        };
+        out.push(label);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.join(", ")
+}
+
 pub fn resolve_app(query: &str) -> Option<PathBuf> {
     let q = query.trim();
     if q.is_empty() {
@@ -135,5 +167,8 @@ mod tests {
         assert!(notes.ends_with("Notes.app"), "{notes:?}");
         let textedit = resolve_app("文本编辑").expect("resolve 文本编辑");
         assert!(textedit.ends_with("TextEdit.app"), "{textedit:?}");
+        let summary = installed_apps_summary(15);
+        assert!(!summary.is_empty(), "installed_apps_summary should not be empty");
+        assert!(summary.split(", ").count() <= 15, "{summary}");
     }
 }
