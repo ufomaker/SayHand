@@ -83,19 +83,36 @@ pub use win::Reader;
 pub struct Reader;
 
 #[cfg(target_os = "macos")]
+static WARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn enabled() -> bool {
+    !matches!(
+        std::env::var("SAYHAND_MACOS_VISION_OCR").as_deref(),
+        Ok("0" | "false" | "FALSE" | "False")
+    )
+}
+
+#[cfg(target_os = "macos")]
 impl Reader {
     pub const fn new() -> Self {
         Self
     }
 
+    /// Triggers one-time Apple Vision model warmup (~13s cold load on first call per process,
+    /// ~40ms thereafter). Call from a background thread at startup so clicks never block.
     pub fn ready(&self) -> bool {
-        // Apple Vision `VNRecognizeTextRequest` hits `e5rtError 13` / 4-18s latency on macOS 26.5 / M5,
-        // exceeding `by_words::PATIENCE` (250ms). Keep it opt-in until Apple fixes e5rt stability.
-        std::env::var_os("SAYHAND_MACOS_VISION_OCR").is_some_and(|v| v == "1" || v == "true")
+        if !enabled() {
+            return false;
+        }
+        *WARMED.get_or_init(|| {
+            let bgra = vec![255u8; 64 * 32 * 4];
+            crate::macos::bridge::vision_ocr_bgra(&bgra, 64, 32).is_some()
+        })
     }
 
     pub fn read(&self, px: &[u8], (w, h): (u32, u32)) -> Result<Lines> {
-        if !self.ready() {
+        if !enabled() || WARMED.get() != Some(&true) {
             return Ok(vec![]);
         }
         let Some(raw) = crate::macos::bridge::vision_ocr_bgra(px, w, h) else {
@@ -119,6 +136,25 @@ impl Reader {
             .filter(|line: &Vec<Word>| !line.is_empty())
             .collect();
         Ok(out)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_vision_ocr_warms_and_reads_menu_fast() {
+        let reader = Reader::new();
+        assert!(reader.ready(), "Apple Vision OCR warmup failed");
+        let frame = crate::frame::Frame::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/menu.png").as_path()).unwrap();
+        let t0 = std::time::Instant::now();
+        let lines = reader.read(&frame.bgra, (frame.w, frame.h)).unwrap();
+        let elapsed = t0.elapsed();
+        let text: String = lines.iter().flat_map(|l| l.iter().map(|w| w.text.as_str())).collect();
+        eprintln!("macOS Vision OCR read in {:?}: {text}", elapsed);
+        assert!(text.contains("编辑"), "expected 编辑 in OCR output, got: {text}");
+        assert!(elapsed < std::time::Duration::from_millis(250), "OCR too slow after warmup: {elapsed:?}");
     }
 }
 

@@ -525,6 +525,10 @@ pub fn start(guide: bool) -> Result<()> {
     }
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| {
+        let _ = crate::by_words::ready();
+    });
     let asks = app.clone();
     runtime.spawn(newest::watch(move || asks.accounts().checks_updates(), settings_window::refresh));
     let ears = Arc::downgrade(&app);

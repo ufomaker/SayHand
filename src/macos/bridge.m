@@ -1187,6 +1187,12 @@ char *sh_vision_ocr_bgra(const uint8_t *bgra, uint32_t w, uint32_t h) {
             return NULL;
         }
 
+        static NSLock *ocrLock = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            ocrLock = [[NSLock alloc] init];
+        });
+
         VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
         req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         req.usesLanguageCorrection = NO;
@@ -1194,7 +1200,10 @@ char *sh_vision_ocr_bgra(const uint8_t *bgra, uint32_t w, uint32_t h) {
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
         NSError *err = nil;
+        // Serialize Vision calls so concurrent OCR threads never contend in Apple's ANE/e5rt runtime.
+        [ocrLock lock];
         BOOL ok = [handler performRequests:@[req] error:&err];
+        [ocrLock unlock];
         CGImageRelease(img);
         if (!ok || !req.results) {
             return NULL;
