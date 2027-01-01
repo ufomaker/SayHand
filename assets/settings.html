@@ -246,6 +246,7 @@ const WORDS = {
     signin: "登录", loginBad: "登录失败", again: "重试", other: "换个账号", team: "团队账号可能被管理员限制", url: "地址", modelName: "模型名", choose: "选择或搜索", listing: "正在获取…", noList: "没有取到模型列表，请手动填写", noModel: "选择模型", addService: "添加服务商", label: "名称", edit: "编辑", save: "保存",
     dropSure: (name) => `删除 ${name}？`, dropped: (then) => "会停下正在做的事，" + then.map(([side, who]) => (who ? `${side}改用 ${who}` : `${side}变为未设置`)).join("，"), test: "测试", testing: "正在测试…", use: "使用",
     speed: "响应速度", "more-plan": "快速更耗订阅额度", "more-api": "快速费用更高", "more-token": "快速消耗更多 token", "no-account": "订阅账户不支持快速模式", "no-project": "API 项目不支持快速模式", "no-now": "快速暂时不可用", normal: "普通", quick: "快速", precise: "精确点击", "about-precise": "点击经常不准时再开启。\n每次点击前会先放大确认位置，每次慢约 1 秒。", about: "说明", off: "关", on: "开", pointer: "鼠标移动速度", slow: "慢", fast: "快", language: "语言", prefs: "自定义指令", reset: "恢复默认", resetSure: "恢复默认设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
+    dsBal: "DeepSeek 余额", refresh: "刷新", refreshing: "刷新中…", balNA: "暂未获取", granted: "含赠送",
     mic: "麦克风", mics: "系统默认", nomic: "没有麦克风", quiet: "没有声音", way: "说话方式", key: "按住说话", open: "持续聆听", hot: "快捷键", press: "按下想用的键", badkey: "这个键不能用",
     tryKey: (k) => ["按住 ", k, " 说话"], tryOpen: "说句话试试", add: "添加", drop: "删除", whole: "展开", done: "完成", left: (n) => `还能写 ${n} 字`, over: (n) => `超出 ${n} 字`, tooMuch: (n, most) => `共 ${n} 字，只用前 ${most} 字`, giveUp: "放弃这次修改？", giveUpYes: "放弃", clearPrefs: "清空自定义指令", clearLog: "清空使用记录", sureP: "清空自定义指令？", sureL: "清空使用记录？", clear: "清空",
     // what can be added with one press: on the button, and as it is written down; … is for the user to fill in
@@ -258,6 +259,7 @@ const WORDS = {
     signin: "Sign in", loginBad: "Sign-in failed", again: "Try again", other: "Use another account", team: "Team accounts may be restricted by their admin", url: "Address", modelName: "Model", choose: "Choose or search", listing: "Loading…", noList: "No list of models here. Enter the name", noModel: "Choose a model", addService: "Add a provider", label: "Name", edit: "Edit", save: "Save",
     dropSure: (name) => `Delete ${name}?`, dropped: (then) => "Stops what it is doing. " + then.map(([side, who]) => (who ? `${side} changes to ${who}` : `${side} will not be set`)).join(". "), test: "Test", testing: "Testing…", use: "Use it",
     speed: "Response speed", "more-plan": "Fast uses more of your plan", "more-api": "Fast costs more", "more-token": "Fast uses more tokens", "no-account": "No fast mode on this plan", "no-project": "No fast mode in this project", "no-now": "Unavailable for now", normal: "Normal", quick: "Fast", precise: "Precise clicking", "about-precise": "Turn this on if clicks often miss.\nBefore every click the spot is enlarged and checked, which takes about 1 second more each time.", about: "More about this", off: "Off", on: "On", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Custom instructions", reset: "Restore defaults", resetSure: "Restore defaults?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
+    dsBal: "DeepSeek balance", refresh: "Refresh", refreshing: "Refreshing…", balNA: "Unavailable", granted: "incl. grant",
     mic: "Microphone", mics: "System default", nomic: "No microphone", quiet: "No sound", way: "How to talk", key: "Hold to talk", open: "Just talk", hot: "Shortcut", press: "Press a key", badkey: "This key can’t be used",
     tryKey: (k) => ["Hold ", k, " and talk"], tryOpen: "Just talk", add: "Add", drop: "Delete", whole: "Open", done: "Done", left: (n) => `${n} characters left`, over: (n) => `${n} characters too many`, tooMuch: (n, most) => `${n} characters, only the first ${most} are used`, giveUp: "Discard this change?", giveUpYes: "Discard", clearPrefs: "Clear custom instructions", clearLog: "Clear history", sureP: "Clear custom instructions?", sureL: "Clear history?", clear: "Clear",
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
@@ -727,12 +729,31 @@ const PAGES = {
 
   home: () => {
     const deaf = !state.hear, speaks = (row) => { if (deaf) { row.classList.add("dim"); row.inert = true; } return row; };
+    const balRow = () => {
+      const q = state.quota;
+      if (!q || (!state.acc?.deepseek && !q.deepseek_balance_text && q.provider !== "deepseek")) return null;
+      const val = q.deepseek_balance_text || (q.provider === "deepseek" && q.real_balance_available ? q.real_balance_text : "");
+      const sub = [
+        q.deepseek_granted_text && `${w("granted")} ${q.deepseek_granted_text}`,
+        q.updated_at && q.updated_at.slice(0, 5),
+      ].filter(Boolean).join(" · ");
+      const main = q.refreshing ? w("refreshing") : (val || q.last_error || w("balNA"));
+      const btn = el("button", { class: "text", id: "refresh-quota", style: "margin-left:8px;font-size:13px", disabled: !!q.refreshing, onclick: () => tell("refresh_quota") }, w("refresh"));
+      return el("div", { class: "row", id: "deepseek-balance" },
+        el("span", {}, w("dsBal")),
+        el("span", { style: "flex:1" }),
+        el("span", { style: "text-align:right;line-height:1.25" },
+          el("span", { style: "font-weight:600;color:" + (q.deepseek_balance_low ? "#c94040" : "var(--ink)") }, main),
+          sub && el("span", { class: "tiny", style: "display:block;font-size:11.5px" }, sub)),
+        btn);
+    };
     return [
       space(90),
       el("div", { class: "said", role: "status" }, view.said && el("span", {}, view.said)),
       el("div", { class: "cards", style: "margin:2px 0 14px" }, ["work", "hear"].map((side) =>
         el("button", { class: "card" + (state[side] ? "" : " miss"), id: side, onclick: () => open(side) }, el("span", { class: "top" }, w(side), icon(side)), el("b", { class: big(side).length > 14 && "long" }, big(side)), el("small", {}, small(side) || "\u00a0")))),
       el("div", { class: "rows close" },
+        balRow(),
         speaks(choice(ways())), speaks(hotkey()), speaks(micRow()), state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
         state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
         el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
@@ -1105,6 +1126,11 @@ const SAYS = {
   full(m) {
     for (const x of m.services) Object.assign(state.services.find((y) => y.id === x.id) || {}, { full: x.full });
     if (["home", "model", "custom"].includes(view.page) && document.activeElement?.tagName !== "INPUT") draw();
+  },
+  quota(m) {
+    if (!state) return;
+    state.quota = m.quota;
+    if (view.page === "home" && document.activeElement?.tagName !== "INPUT") draw();
   },
   pasted(m) {
     if (document.getElementById("key") && !view.busy) move({ key: m.text, wrong: "" });

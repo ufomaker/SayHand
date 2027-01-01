@@ -11,7 +11,7 @@
 //!   (when an Admin Key works) or local `costs.jsonl` spend.
 //! - DeepSeek's `GET /user/balance` returns the true real-time account balance (`is_estimate = false`).
 
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, OPENAI, Provider};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, Ear, OPENAI, Provider};
 use crate::key::{Key, Safe};
 use crate::ledger;
 use crate::ui::t;
@@ -55,6 +55,9 @@ pub struct Snapshot {
     pub over_budget: bool,
     pub over_amount: f64,
     pub official_balance_text: Option<String>,
+    pub deepseek_balance_text: Option<String>,
+    pub deepseek_granted_text: Option<String>,
+    pub deepseek_balance_low: bool,
     pub source_label: String,
     pub notice: String,
     pub has_admin_key: bool,
@@ -333,6 +336,14 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
         return None;
     }
     let updated = snap.updated_at.as_deref();
+    if snap.provider == "chatgpt_plan"
+        && let Some(ds_bal) = &snap.deepseek_balance_text
+    {
+        return Some(BallQuota {
+            text: with_time(t(format!("DeepSeek 余额 {ds_bal}"), format!("DeepSeek {ds_bal}")), updated),
+            warn: snap.deepseek_balance_low,
+        });
+    }
     let show_openai = snap.provider == "openai_api" || (snap.provider == "chatgpt_plan" && has_openai_key);
     if show_openai {
         if let Some(total) = snap.total {
@@ -385,7 +396,7 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
         {
             return Some(BallQuota {
                 text: with_time(t(format!("真实余额 {bal}"), format!("Balance {bal}")), updated),
-                warn: false,
+                warn: snap.deepseek_balance_low,
             });
         }
         if let Some(total) = snap.total {
@@ -458,6 +469,12 @@ fn build_snapshot(
         retry_in_s,
         ..Snapshot::default()
     };
+
+    if let Some(bal) = &remote.deepseek_balance {
+        snap.deepseek_balance_text = Some(bal.display.clone());
+        snap.deepseek_granted_text = bal.granted.filter(|g| *g > 0.0).map(|g| fmt_money(g, &bal.currency));
+        snap.deepseek_balance_low = bal.amount <= 1.0;
+    }
 
     match provider_kind {
         "deepseek" => {
@@ -757,11 +774,12 @@ impl Tracker {
         let mut got_transient = false;
 
         let active_is_deepseek = cfg.provider.api == Api::DeepSeek && has_deepseek;
+        let deepseek_in_use = has_deepseek && (active_is_deepseek || cfg.ear == Some(Ear::DeepSeek) || manual);
         let active_is_openai = (cfg.provider.api == Api::OpenAi && cfg.provider.auth == AuthMode::ApiKey && has_openai)
             || (!active_is_deepseek && has_openai);
 
         if let Ok(client) = http_client() {
-            if active_is_deepseek
+            if deepseek_in_use
                 && let Ok(p) = cfg.named(DEEPSEEK)
                 && let Ok(key) = cfg.key(&p.key_env)
             {
@@ -776,7 +794,8 @@ impl Tracker {
                         remote.transient_error = Some(redact_secrets(&m));
                     }
                 }
-            } else if active_is_openai
+            }
+            if active_is_openai
                 && let Some(ak) = &admin_key
                 && let Ok(p) = cfg.named(OPENAI)
             {
@@ -792,7 +811,7 @@ impl Tracker {
                     }
                 }
             }
-        } else if active_is_deepseek || (active_is_openai && admin_key.is_some()) {
+        } else if deepseek_in_use || (active_is_openai && admin_key.is_some()) {
             got_transient = true;
             remote.transient_error = Some(t("无法创建 HTTP 客户端", "Failed to build HTTP client").into());
         }
@@ -1059,8 +1078,29 @@ mod tests {
         assert!(snap.real_balance_available);
         assert_eq!(snap.real_balance_text, "¥48.90");
         assert!(snap.real_balance_reason.contains("含赠送 ¥10.00"));
+        assert_eq!(snap.deepseek_balance_text.as_deref(), Some("¥48.90"));
+        assert_eq!(snap.deepseek_granted_text.as_deref(), Some("¥10.00"));
+        assert!(!snap.deepseek_balance_low);
         assert_eq!(snap.ball.as_ref().unwrap().text, "真实余额 ¥48.90 · 19:00");
         assert_eq!(snap.official_used, None);
+    }
+
+    #[test]
+    fn hybrid_chatgpt_plan_with_deepseek_ear_shows_real_deepseek_balance() {
+        let mut cfg = Config::delivered();
+        cfg.provider.api = Api::OpenAi;
+        cfg.provider.auth = AuthMode::Chatgpt;
+        cfg.ear = Some(Ear::DeepSeek);
+        let bal = DeepSeekBalance { currency: "CNY".into(), amount: 0.85, granted: Some(0.50), display: "¥0.85".into() };
+        let remote = RemoteOutcome { deepseek_balance: Some(bal), openai_official_usd: None, permission_note: None, transient_error: None };
+        let snap = build_snapshot(&cfg, &ledger::Summary::default(), true, true, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
+        assert_eq!(snap.provider, "chatgpt_plan");
+        assert_eq!(snap.deepseek_balance_text.as_deref(), Some("¥0.85"));
+        assert_eq!(snap.deepseek_granted_text.as_deref(), Some("¥0.50"));
+        assert!(snap.deepseek_balance_low);
+        let ball = snap.ball.as_ref().unwrap();
+        assert_eq!(ball.text, "DeepSeek 余额 ¥0.85 · 18:30");
+        assert!(ball.warn);
     }
 
     #[test]

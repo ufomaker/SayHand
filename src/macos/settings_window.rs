@@ -28,8 +28,12 @@ static OPEN_PTR: AtomicUsize = AtomicUsize::new(0);
 static WANTED: Mutex<&'static str> = Mutex::new("");
 static OPEN_STATE: Mutex<Option<Arc<WinState>>> = Mutex::new(None);
 
-/// Kept for `app.rs` compatibility; upstream v0.3.0 `assets/settings.html` does not render a quota tab.
-pub fn push_quota(_snap: &crate::quota::Snapshot) {}
+/// Push live quota/balance snapshot into the open macOS settings window.
+pub fn push_quota(snap: &crate::quota::Snapshot) {
+    if let Some(st) = OPEN_STATE.lock().unwrap().clone() {
+        st.say(&json!({"say": "quota", "quota": snap}));
+    }
+}
 
 pub fn is_open() -> bool {
     OPEN_PTR.load(Ordering::SeqCst) != 0
@@ -285,6 +289,7 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
     s["services"] = more(app, s["services"].take());
+    s["quota"] = json!(app.quota.snapshot());
     s
 }
 
@@ -307,6 +312,7 @@ fn connected(app: &App, mics: &[String], side: Side, who: Who, first: bool) -> V
         app.first_account();
     }
     app.changed(false);
+    app.quota.poke();
     json!({"say": "connected", "side": side.name(), "who": who.name(), "state": state_of(app, mics)})
 }
 
@@ -568,6 +574,12 @@ impl WinState {
                 if let Some(text) = ui_bridge::clipboard_read() {
                     self.say(&json!({"say": "pasted", "text": text}));
                 }
+            }
+            "refresh_quota" => {
+                let app = self.app.clone();
+                self.app.runtime.spawn(async move {
+                    let _ = app.quota.refresh_now().await;
+                });
             }
             "open" => show(s("what")),
             "agent" => {
