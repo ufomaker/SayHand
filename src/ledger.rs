@@ -322,6 +322,7 @@ pub struct UsagePeriod {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct UsageBreakdown {
+    pub last5h: UsagePeriod,
     pub today: UsagePeriod,
     pub days7: UsagePeriod,
     pub all: UsagePeriod,
@@ -348,12 +349,32 @@ fn record_period(p: &mut UsagePeriod, voice: bool, tokens: (u64, u64, u64, u64),
     add_finite(&mut p.total_plan_worth_usd, worth);
 }
 
+fn parse_entry_time(raw: &str) -> Option<chrono::NaiveDateTime> {
+    let s = raw.trim();
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+}
+
 pub fn summarize_usage(costs_path: &Path) -> UsageBreakdown {
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    summarize_usage_for_today(costs_path, &today)
+    summarize_usage_at(costs_path, chrono::Local::now().naive_local())
 }
 
 pub fn summarize_usage_for_today(costs_path: &Path, today: &str) -> UsageBreakdown {
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(today.trim(), "%Y-%m-%d")
+        && let Some(now) = date.and_hms_opt(23, 59, 59)
+    {
+        return summarize_usage_at(costs_path, now);
+    }
+    summarize_usage_with_cutoff(costs_path, today, None)
+}
+
+pub fn summarize_usage_at(costs_path: &Path, now: chrono::NaiveDateTime) -> UsageBreakdown {
+    let today = now.format("%Y-%m-%d").to_string();
+    summarize_usage_with_cutoff(costs_path, &today, Some(now))
+}
+
+fn summarize_usage_with_cutoff(costs_path: &Path, today: &str, now: Option<chrono::NaiveDateTime>) -> UsageBreakdown {
     let Ok(text) = std::fs::read_to_string(costs_path) else {
         return UsageBreakdown::default();
     };
@@ -372,7 +393,8 @@ pub fn summarize_usage_for_today(costs_path: &Path, today: &str) -> UsageBreakdo
             continue;
         }
         let is_voice = matches!(kind_raw, "transcribe" | "listener" | "live");
-        let day = v["at"].as_str().and_then(|a| a.get(..10)).unwrap_or("");
+        let at_raw = v["at"].as_str().unwrap_or("");
+        let day = at_raw.get(..10).unwrap_or("");
         let info = &v["info"];
         let usd = v["usd"].as_f64().unwrap_or(0.0);
         let worth = info["worth"].as_f64().or_else(|| v["worth"].as_f64()).unwrap_or(0.0);
@@ -402,15 +424,23 @@ pub fn summarize_usage_for_today(costs_path: &Path, today: &str) -> UsageBreakdo
             .unwrap_or(if is_voice { "voice" } else { "unknown" })
             .to_string();
 
-        record_period(&mut out.all, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+        let tokens = (in_tok, cached_tok, out_tok, thought_tok);
+        record_period(&mut out.all, is_voice, tokens, secs, api_usd, plan_worth_usd);
+        if let Some(now_ts) = now
+            && let Some(entry_ts) = parse_entry_time(at_raw)
+            && entry_ts <= now_ts
+            && now_ts.signed_duration_since(entry_ts) <= chrono::Duration::hours(5)
+        {
+            record_period(&mut out.last5h, is_voice, tokens, secs, api_usd, plan_worth_usd);
+        }
         if day == today {
-            record_period(&mut out.today, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+            record_period(&mut out.today, is_voice, tokens, secs, api_usd, plan_worth_usd);
         }
         if let Some(s) = &since_7d
             && day >= s.as_str()
             && day <= today
         {
-            record_period(&mut out.days7, is_voice, (in_tok, cached_tok, out_tok, thought_tok), secs, api_usd, plan_worth_usd);
+            record_period(&mut out.days7, is_voice, tokens, secs, api_usd, plan_worth_usd);
         }
 
         let bucket_kind = if is_voice { "voice" } else { "work" }.to_string();
@@ -659,5 +689,61 @@ mod tests {
         assert!((u.all.voice.audio_seconds - 15.5).abs() < 1e-9);
         assert!((u.all.total_api_usd - 0.1709).abs() < 1e-9);
         assert_eq!(u.by_model.len(), 4);
+    }
+
+    #[test]
+    fn summarize_usage_at_tracks_rolling_5h_window_and_separates_plan_worth() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-5h-{}.jsonl", std::process::id()));
+        let now = chrono::NaiveDateTime::parse_from_str("2027-01-02T01:30:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let rows = [
+            // 5h01m before now -> excluded from last5h
+            json!({
+                "at": "2027-01-01T20:29:00.000",
+                "kind": "model",
+                "usd": 0.0,
+                "info": { "model": "gpt-6.1-terra", "usage": { "in": 1000, "out": 50 }, "worth": 0.01 }
+            }).to_string(),
+            // 4h59m before now (previous calendar day!) -> included in last5h
+            json!({
+                "at": "2027-01-01T20:31:00.123",
+                "kind": "model",
+                "usd": 0.0,
+                "info": { "model": "gpt-6.1-terra", "usage": { "in": 2000, "out": 60 }, "worth": 0.02 }
+            }).to_string(),
+            // Cross-midnight 2h before now (no fractional seconds) -> included in last5h
+            json!({
+                "at": "2027-01-01T23:30:00",
+                "kind": "transcribe",
+                "usd": 0.003,
+                "info": { "model": "deepseek-asr", "seconds": 4.0 }
+            }).to_string(),
+            // Future timestamp -> excluded from last5h
+            json!({
+                "at": "2027-01-02T02:00:00.000",
+                "kind": "model",
+                "usd": 0.5,
+                "info": { "model": "deepseek-chat", "usage": { "in": 500, "out": 20 } }
+            }).to_string(),
+            // Legacy day summary -> skipped
+            json!({ "at": "2027-01-02", "kind": "day", "usd": 10.0, "info": {} }).to_string(),
+        ];
+        std::fs::write(&p, rows.join("\n")).unwrap();
+        let u = summarize_usage_at(&p, now);
+        let _ = std::fs::remove_file(&p);
+
+        assert_eq!(u.last5h.work.calls, 1);
+        assert_eq!(u.last5h.work.input_tokens, 2000);
+        assert_eq!(u.last5h.work.output_tokens, 60);
+        assert_eq!(u.last5h.work.api_usd, 0.0);
+        assert!((u.last5h.work.plan_worth_usd - 0.02).abs() < 1e-9);
+        assert_eq!(u.last5h.voice.calls, 1);
+        assert!((u.last5h.voice.audio_seconds - 4.0).abs() < 1e-9);
+        assert!((u.last5h.total_api_usd - 0.003).abs() < 1e-9);
+        assert!((u.last5h.total_plan_worth_usd - 0.02).abs() < 1e-9);
+        // Today only sees 2027-01-02 (future entry still in calendar day), not 2027-01-01
+        assert_eq!(u.today.voice.calls, 0);
+        assert_eq!(u.today.work.calls, 1);
+        assert!((u.today.total_api_usd - 0.5).abs() < 1e-9);
+        assert_eq!(u.today.total_plan_worth_usd, 0.0);
     }
 }

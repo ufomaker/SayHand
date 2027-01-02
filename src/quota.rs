@@ -45,6 +45,9 @@ pub struct Snapshot {
     pub real_balance_available: bool,
     pub real_balance_text: String,
     pub real_balance_reason: String,
+    pub plan_quota_available: bool,
+    pub plan_quota_status: String,
+    pub plan_quota_reason: String,
     pub currency: String,
     pub total: Option<f64>,
     pub used: Option<f64>,
@@ -347,12 +350,16 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
     }
     let show_openai = snap.provider == "openai_api" || (snap.provider == "chatgpt_plan" && has_openai_key);
     if show_openai {
+        let prefix = if snap.provider == "chatgpt_plan" { "OpenAI API " } else { "" };
         if let Some(total) = snap.total {
             let used = snap.used.unwrap_or(0.0);
             if snap.over_budget {
                 return Some(BallQuota {
                     text: with_time(
-                        t(format!("预算估算超支 ${:.2}", snap.over_amount), format!("Budget over ${:.2}", snap.over_amount)),
+                        t(
+                            format!("{prefix}预算估算超支 ${:.2}", snap.over_amount),
+                            format!("{prefix}budget over ${:.2}", snap.over_amount),
+                        ),
                         updated,
                     ),
                     warn: true,
@@ -362,7 +369,10 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
             let warn = rem <= total * 0.10;
             return Some(BallQuota {
                 text: with_time(
-                    t(format!("预算估算余 ${rem:.2}"), format!("Budget est. ${rem:.2}")),
+                    t(
+                        format!("{prefix}预算估算余 ${rem:.2}"),
+                        format!("{prefix}budget est. ${rem:.2}"),
+                    ),
                     updated,
                 ),
                 warn,
@@ -371,7 +381,10 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
         if let Some(off) = snap.official_used {
             return Some(BallQuota {
                 text: with_time(
-                    t(format!("余额无法获取 · 官用 ${off:.2}"), format!("No bal API · Costs ${off:.2}")),
+                    t(
+                        format!("{prefix}余额无法获取 · 官用 ${off:.2}"),
+                        format!("{prefix}no bal API · Costs ${off:.2}"),
+                    ),
                     updated,
                 ),
                 warn: false,
@@ -380,14 +393,20 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
         if snap.local_used > 0.0 {
             return Some(BallQuota {
                 text: with_time(
-                    t(format!("余额无法获取 · 本地用 ${:.2}", snap.local_used), format!("No bal API · Local ${:.2}", snap.local_used)),
+                    t(
+                        format!("{prefix}余额无法获取 · 本地用 ${:.2}", snap.local_used),
+                        format!("{prefix}no bal API · Local ${:.2}", snap.local_used),
+                    ),
                     updated,
                 ),
                 warn: false,
             });
         }
         return Some(BallQuota {
-            text: with_time(t("真实余额无法获取".into(), "Real bal unavailable".into()), updated),
+            text: with_time(
+                t(format!("{prefix}真实余额无法获取"), format!("{prefix}real bal unavailable")),
+                updated,
+            ),
             warn: false,
         });
     }
@@ -593,11 +612,19 @@ fn build_snapshot(
             snap.is_estimate = false;
             snap.delayed = false;
             snap.real_balance_available = false;
-            snap.real_balance_text = t("无法获取（订阅配额见官网）", "Unavailable (web only)").into();
-            snap.real_balance_reason = t(
-                "ChatGPT 订阅无官方剩余额度接口，请在官网查看实时配额".to_string(),
-                "No official remaining-quota API for ChatGPT plan; view usage on web".to_string(),
-            );
+            snap.plan_quota_available = false;
+            snap.plan_quota_status = t(
+                "5 小时 / 每周剩余额度及重置时间：无法获取",
+                "5h / weekly remaining quota & reset time: Unavailable",
+            )
+            .into();
+            snap.plan_quota_reason = t(
+                "OpenAI 官方「使用 ChatGPT 登录」(SIWC) 接口暂未提供 5 小时/每周剩余限额与重置时间；本程序不以 API 美元估算限额，也不调用非官方接口，请前往 ChatGPT 官网查看实时限额。",
+                "OpenAI's official Sign in with ChatGPT (SIWC) API does not expose 5-hour/weekly remaining limits or reset times. Limits are never estimated from API dollars and unofficial endpoints are never called; check your live allowance on ChatGPT.",
+            )
+            .into();
+            snap.real_balance_text = t("5 小时/每周限额无法获取（见官网）", "5h/weekly limits unavailable (web only)").into();
+            snap.real_balance_reason = snap.plan_quota_reason.clone();
             snap.local_used = summary.openai_usd;
             snap.today_used = summary.openai_today_usd;
             snap.used = if has_openai_key { Some(summary.openai_usd) } else { None };
@@ -610,9 +637,10 @@ fn build_snapshot(
             }
             snap.source_label = t("ChatGPT 订阅", "ChatGPT plan").into();
             snap.notice = t(
-                "当前使用 ChatGPT 订阅额度，请点击「官方账单」查看实时配额。".to_string(),
-                "Using ChatGPT plan allowance; click Billing to view real-time usage.".to_string(),
-            );
+                "当前使用 ChatGPT 订阅（不按 API 扣费）；5 小时/每周剩余限额及重置时间无法通过官方接口获取，美元数仅为 API 等价估算（非实际扣费），请前往 ChatGPT 官网查看实时限额。",
+                "Using ChatGPT plan (not billed as API). 5h/weekly remaining quota and reset times are unavailable via official API; any dollar figure is an API-equivalent estimate (not actual billing). Check ChatGPT web for live limits.",
+            )
+            .into();
         }
         _ => {
             snap.mode = "unconfigured".into();
@@ -712,9 +740,10 @@ impl Tracker {
     pub fn sync_local(&self) {
         let folder = self.inner.lock().unwrap().folder.clone();
         let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now_local = chrono::Local::now().naive_local();
+        let today = now_local.format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
-        let usage = ledger::summarize_usage_for_today(&costs, &today);
+        let usage = ledger::summarize_usage_at(&costs, now_local);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
         let snap = {
             let mut st = self.inner.lock().unwrap();
@@ -762,9 +791,10 @@ impl Tracker {
         };
 
         let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now_local = chrono::Local::now().naive_local();
+        let today = now_local.format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
-        let usage = ledger::summarize_usage_for_today(&costs, &today);
+        let usage = ledger::summarize_usage_at(&costs, now_local);
         let mtime = costs.metadata().ok().and_then(|m| m.modified().ok());
         let now_utc = Utc::now();
 
@@ -1106,6 +1136,54 @@ mod tests {
         let ball = snap.ball.as_ref().unwrap();
         assert_eq!(ball.text, "DeepSeek 余额 ¥0.85 · 18:30");
         assert!(ball.warn);
+    }
+
+    #[test]
+    fn chatgpt_plan_explicitly_marks_5h_and_weekly_limits_unavailable() {
+        let mut cfg = Config::delivered();
+        cfg.provider.api = Api::OpenAi;
+        cfg.provider.auth = AuthMode::Chatgpt;
+        let remote = RemoteOutcome {
+            deepseek_balance: None,
+            openai_official_usd: None,
+            permission_note: None,
+            transient_error: None,
+        };
+        let snap = build_snapshot(&cfg, &ledger::Summary::default(), false, false, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
+        assert_eq!(snap.provider, "chatgpt_plan");
+        assert_eq!(snap.mode, "subscription");
+        assert!(!snap.plan_quota_available);
+        assert!(!snap.real_balance_available);
+        assert!(snap.plan_quota_status.contains("5 小时"));
+        assert!(snap.plan_quota_status.contains("每周"));
+        assert!(snap.plan_quota_status.contains("无法获取"));
+        assert!(snap.plan_quota_reason.contains("SIWC"));
+        assert!(snap.plan_quota_reason.contains("非官方"));
+        assert!(snap.notice.contains("API 等价估算（非实际扣费）"));
+        assert_eq!(snap.used, None);
+        assert_eq!(snap.remaining, None);
+        assert_eq!(snap.ball, None);
+    }
+
+    #[test]
+    fn chatgpt_plan_with_openai_key_prefixes_ball_as_openai_api() {
+        let mut cfg = Config::delivered();
+        cfg.provider.api = Api::OpenAi;
+        cfg.provider.auth = AuthMode::Chatgpt;
+        cfg.budget.total_usd = 10.0;
+        let summary = ledger::Summary { openai_usd: 2.5, openai_today_usd: 0.5, ..Default::default() };
+        let remote = RemoteOutcome {
+            deepseek_balance: None,
+            openai_official_usd: None,
+            permission_note: None,
+            transient_error: None,
+        };
+        let snap = build_snapshot(&cfg, &summary, true, false, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
+        assert_eq!(snap.ball.as_ref().unwrap().text, "OpenAI API 预算估算余 $7.50 · 18:30");
+
+        cfg.budget.total_usd = 0.0;
+        let no_budget = build_snapshot(&cfg, &ledger::Summary::default(), true, false, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
+        assert_eq!(no_budget.ball.as_ref().unwrap().text, "OpenAI API 真实余额无法获取 · 18:30");
     }
 
     #[test]

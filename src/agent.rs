@@ -1439,7 +1439,7 @@ impl Agent {
         self.log.ev("exit", json!({"usd": run, "acting_answers": all, "with_several_steps": rows, "most_steps": most}));
         say!("费用：本次 ${run:.4}，今日 ${today:.3}，累计 ${total:.3}");
         if self.vision.auth.plan().is_some() {
-            say!("模型请求使用 ChatGPT 订阅，按 API 价格约 ${:.4}。用量：{}", self.ledger.worth(), crate::chatgpt::USAGE);
+            say!("模型请求使用 ChatGPT 订阅（不按 API 扣费；API 等价估算 ${:.4}，非实际扣费）。5 小时/每周剩余限额与重置时间请查看：{}", self.ledger.worth(), crate::chatgpt::USAGE);
         }
     }
 
