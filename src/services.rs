@@ -19,6 +19,11 @@ pub struct Service {
     pub speech_model: String,
 }
 
+/// Nobody gives a variable this name for another program. Windows does not tell capitals from small letters here.
+pub fn is_ours(name: &str) -> bool {
+    name.get(..OURS.len()).is_some_and(|n| n.eq_ignore_ascii_case(OURS))
+}
+
 impl Service {
     pub fn key_name(id: &str) -> String {
         format!("{OURS}KEY_{}", id.to_ascii_uppercase())
@@ -26,7 +31,7 @@ impl Service {
 
     /// Nobody else uses this key: it was entered for this service.
     pub fn key_is_its_own(&self) -> bool {
-        self.key_env.starts_with(OURS)
+        is_ours(&self.key_env)
     }
 
     /// An id becomes a part of the name of a variable and of a file.

@@ -18,8 +18,10 @@ const TIDY: Duration = Duration::from_secs(6 * 3600);
 
 /// Beside the logs: where the program has crashed.
 const CRASHES: &str = "crashes.jsonl";
-/// More than this about crashes helps nobody.
-const CRASHES_MOST: u64 = 1 << 20;
+/// Beside the logs: why a sign-in with ChatGPT did not work. There may be no run yet whose log it could go into.
+const SIGN_IN: &str = "sign-in.jsonl";
+/// More than this about crashes or sign-ins helps nobody.
+const MOST: u64 = 1 << 20;
 static CRASHES_IN: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// From now on every crash of any thread is written into this folder, and on the disk, before anything else happens. Nobody sees what a
@@ -43,10 +45,37 @@ fn crashed(what: &str, place: Option<String>) {
     let thread = std::thread::current();
     let v = json!({"at": chrono::Local::now().format("%FT%T%.3f").to_string(), "version": env!("CARGO_PKG_VERSION"), "thread": thread.name(), "place": place, "what": what});
     let Some(path) = CRASHES_IN.try_lock().ok().and_then(|p| p.clone()) else { return };
-    let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > CRASHES_MOST);
-    if let Ok(mut f) = OpenOptions::new().create(true).write(true).append(!full).truncate(full).open(&path) {
+    add(&path, &v);
+}
+
+/// One more line in a file that does not grow for ever.
+fn add(path: &Path, v: &Value) {
+    let full = std::fs::metadata(path).is_ok_and(|m| m.len() > MOST);
+    if let Ok(mut f) = OpenOptions::new().create(true).write(true).append(!full).truncate(full).open(path) {
         let _ = f.write_all(format!("{v}\n").as_bytes()).and_then(|()| f.sync_all());
     }
+}
+
+/// A sign-in with ChatGPT did not work. `why` comes from us, from Windows or from the server.
+pub fn sign_in_failed(dir: &Path, why: &str) {
+    let v = json!({"at": chrono::Local::now().format("%FT%T%.3f").to_string(), "version": env!("CARGO_PKG_VERSION"), "why": nobodys(why)});
+    let _ = std::fs::create_dir_all(dir);
+    add(&dir.join(SIGN_IN), &v);
+}
+
+/// Without the name of the user's folder, and without anything as long as a token or a code: people show their logs to others.
+fn nobodys(why: &str) -> String {
+    #[cfg(windows)]
+    let why = match std::env::var("USERPROFILE").ok().filter(|h| h.len() > 3) {
+        Some(h) => why.replace(&h, "%USERPROFILE%"),
+        None => why.into(),
+    };
+    #[cfg(not(windows))]
+    let why = match std::env::var("HOME").ok().filter(|h| h.len() > 3) {
+        Some(h) => why.replace(&h, "$HOME"),
+        None => why.into(),
+    };
+    regex::Regex::new(r"[A-Za-z0-9_\-.~+/=]{48,}").unwrap().replace_all(&why, "[…]").into_owned()
 }
 
 /// What a crash says was put together while running, so it may quote what the user has said or what is on the screen: only the part that
@@ -292,9 +321,27 @@ mod tests {
         assert_eq!(of("numbers")["what"], "index out of bounds: the len is 15 but the index is 100");
         assert!(!all.contains("打") && !all.contains("记事本"), "nothing of what was said: {all}");
         // it does not grow for ever
-        std::fs::write(d.join(CRASHES), vec![b'x'; CRASHES_MOST as usize + 1]).unwrap();
+        std::fs::write(d.join(CRASHES), vec![b'x'; MOST as usize + 1]).unwrap();
         crash("after many", |_| panic!("once more"));
         assert!(std::fs::metadata(d.join(CRASHES)).unwrap().len() < 10_000);
+    }
+
+    #[test]
+    fn why_a_sign_in_failed_is_on_record_without_anything_secret() {
+        let d = folder("sign-in").join("not there yet");
+        #[cfg(windows)]
+        let (home, mark) = (std::env::var("USERPROFILE").unwrap(), "%USERPROFILE%");
+        #[cfg(not(windows))]
+        let (home, mark) = (std::env::var("HOME").unwrap(), "$HOME");
+        sign_in_failed(&d, "换取凭据失败：HTTP 403 Forbidden unsupported_country_region_territory");
+        sign_in_failed(&d, &format!("无法保存登录信息 {home}\\.sayhand\\chatgpt.part: 拒绝访问。 (os error 5)"));
+        sign_in_failed(&d, &format!("无法连接登录服务: url (https://auth.openai.com/oauth/token?code=ac_{})", "x1-_".repeat(15)));
+        let all = std::fs::read_to_string(d.join(SIGN_IN)).unwrap();
+        let why: Vec<String> = all.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["why"].as_str().unwrap().into()).collect();
+        assert_eq!(why[0], "换取凭据失败：HTTP 403 Forbidden unsupported_country_region_territory");
+        assert_eq!(why[1], format!("无法保存登录信息 {mark}\\.sayhand\\chatgpt.part: 拒绝访问。 (os error 5)"));
+        assert!(why[2].contains("无法连接登录服务") && !why[2].contains("x1-_"), "{}", why[2]);
+        assert!(!is_run_log(SIGN_IN), "the runs are counted and deleted without it");
     }
 
     #[test]

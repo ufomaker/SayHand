@@ -1062,8 +1062,8 @@ impl Tracker {
             .unwrap_or_else(|_| Config::delivered())
             .beside(folder);
         let costs = PathBuf::from(&cfg.log.dir).join("costs.jsonl");
-        let has_openai = cfg.named(OPENAI).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
-        let has_deepseek = cfg.named(DEEPSEEK).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
+        let has_openai = cfg.named(OPENAI).is_ok_and(|p| cfg.key(&p.key_env, &p.url).is_ok());
+        let has_deepseek = cfg.named(DEEPSEEK).is_ok_and(|p| cfg.key(&p.key_env, &p.url).is_ok());
         let has_plan = crate::chatgpt::signed_in();
         let plan_mail = has_plan.then(crate::chatgpt::mail).flatten();
         let admin_key = load_admin_key(&cfg.env_file);
@@ -1182,7 +1182,7 @@ impl Tracker {
         if let Ok(client) = http_client() {
             if deepseek_in_use
                 && let Ok(p) = cfg.named(DEEPSEEK)
-                && let Ok(key) = cfg.key(&p.key_env)
+                && let Ok(key) = cfg.key(&p.key_env, &p.url)
             {
                 match fetch_deepseek_balance(&client, &p, &key).await {
                     Ok(bal) => remote.deepseek_balance = Some(bal),

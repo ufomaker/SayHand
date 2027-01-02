@@ -115,7 +115,7 @@ fn places(written: &str, model: &str) -> Result<Vec<(Way, String)>, BadAddress> 
     let under = |way: Way, path: &str| roots.iter().map(|r| (way, wire::under(r, path))).collect::<Vec<_>>();
     let mut open = if ali {
         // it lies beside the usual address, not below it
-        vec![(Way::AliLine, format!("https://{host}/api-ws/v1/{LINE}"))]
+        vec![(Way::AliLine, format!("{}/api-ws/v1/{LINE}", base.origin().ascii_serialization()))]
     } else {
         under(Way::Line, LINE)
     };
@@ -131,7 +131,7 @@ fn places(written: &str, model: &str) -> Result<Vec<(Way, String)>, BadAddress> 
         None if chat => messages.collect(),
         None => {
             // DeepSeek has its form in a place of its own
-            let own = if host == "api.deepseek.com" { Some((Way::Form, format!("https://{host}/v1/tools/asr"))) } else { None };
+            let own = if host == "api.deepseek.com" { Some((Way::Form, format!("{}/v1/tools/asr", base.origin().ascii_serialization()))) } else { None };
             let forms: Vec<_> = own.into_iter().chain(under(Way::Form, FORM)).collect();
             let low = model.to_lowercase();
             if ["realtime", "streaming", "live"].iter().any(|w| low.contains(w)) {

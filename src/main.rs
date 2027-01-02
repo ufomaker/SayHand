@@ -243,8 +243,12 @@ fn describe(b: &config::Provider) -> String {
 async fn authorize(cfg: &config::Config) -> Result<Auth> {
     let b = &cfg.provider;
     if b.auth == config::AuthMode::ApiKey {
-        let key = cfg.key(&b.key_env);
-        return Ok(Auth::Key(if b.api == config::Api::Custom { key.unwrap_or_else(|_| key::Key::none()) } else { key? }));
+        let key = if b.api == config::Api::Custom {
+            cfg.optional_key(&b.key_env, &b.url)?.unwrap_or_else(key::Key::none)
+        } else {
+            cfg.key(&b.key_env, &b.url)?
+        };
+        return Ok(Auth::Key(key));
     }
     let p = chatgpt::Plan::open()?;
     println!("使用 ChatGPT 订阅，用量：{}", chatgpt::USAGE);
@@ -283,7 +287,8 @@ async fn own_service(cfg: &config::Config, auth: &Auth, http: &reqwest::Client) 
     if b.api != config::Api::Custom {
         return Ok(None);
     }
-    let found = match probe::kept(&b.url, &b.model) {
+    let origin = services::place(&b.url);
+    let found = match probe::kept(&b.url, &b.model).filter(|f| origin.is_some() && services::place(&f.address) == origin) {
         Some(f) => f,
         None => {
             println!("第一次使用 {}，先试一下它的接口", b.model);
@@ -300,7 +305,8 @@ async fn own_service(cfg: &config::Config, auth: &Auth, http: &reqwest::Client) 
 
 /// The same for a service that writes down what is said.
 async fn own_ears(to: &config::Transcribe, key: &key::Key, http: &reqwest::Client) -> Result<hearing::Heard> {
-    if let Some(h) = hearing::kept(&to.url, &to.model) {
+    let origin = services::place(&to.url);
+    if let Some(h) = hearing::kept(&to.url, &to.model).filter(|h| origin.is_some() && services::place(&h.address) == origin) {
         return Ok(h);
     }
     println!("第一次使用 {}，先试一下它的接口", to.model);
@@ -350,7 +356,7 @@ fn with_programs(mut to: config::Transcribe) -> config::Transcribe {
 async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
     let open = |by| Hearing::Open(agent::Ears::Writer(by));
     if let Some(live) = cfg.duplex() {
-        let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [hear] always 设为 false", live.model))?;
+        let key = cfg.key(&live.key_env, &live.url).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [hear] always 设为 false", live.model))?;
         return Ok(Hearing::Open(agent::Ears::Live(Arc::new(listener::Listener { model: live.model, url: live.url, key }))));
     }
     let Some(to) = cfg.transcriber().map_err(anyhow::Error::msg)? else {
@@ -359,17 +365,18 @@ async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing
     };
     let to = with_our_name(to);
     if to.api == config::Api::Custom {
-        let key = cfg.key(&to.key_env).unwrap_or_else(|_| key::Key::none());
+        let key = cfg.optional_key(&to.key_env, &to.url)?.unwrap_or_else(key::Key::none);
         let own = own_ears(&to, &key, http).await?;
         let by = Arc::new(transcriber::Transcriber::new(to, key)?.by(Some(own)));
         return Ok(if cfg.whole() { Hearing::Held(Some(by)) } else { open(by) });
     }
     if !cfg.whole() {
-        let key = cfg.key(&to.key_env).context("不按键说话需要转写服务的 key；也可以将 [hear] always 设为 false")?;
+        let key = cfg.key(&to.key_env, &to.url).context("不按键说话需要转写服务的 key；也可以将 [hear] always 设为 false")?;
         return Ok(open(Arc::new(transcriber::Transcriber::new(with_programs(to), key)?)));
     }
-    Ok(Hearing::Held(match cfg.key(&to.key_env) {
+    Ok(Hearing::Held(match cfg.key(&to.key_env, &to.url) {
         Ok(k) => Some(Arc::new(transcriber::Transcriber::new(to, k)?)),
+        Err(e) if trouble::is_held(&e) => return Err(e),
         Err(e) => {
             println!("语音转写不可用（{}），仅支持文字输入：{e:#}", to.api.name());
             None
@@ -378,18 +385,21 @@ async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing
 }
 
 fn check(cfg: &config::Config) -> Result<()> {
-    let key = |name: &str| format!("{name} {}", if cfg.key(name).is_ok() { "已设置" } else { "未设置" });
+    let key = |name: &str, url: &str| match cfg.optional_key(name, url) {
+        Ok(k) => format!("{name} {}", if k.is_some() { "已设置" } else { "未设置" }),
+        Err(e) => format!("{e:#}"),
+    };
     let b = &cfg.provider;
-    let credentials = if b.auth == config::AuthMode::Chatgpt { chatgpt::status() } else { key(&b.key_env) };
+    let credentials = if b.auth == config::AuthMode::Chatgpt { chatgpt::status() } else { key(&b.key_env, &b.url) };
     println!("模型：{}，{}，{credentials}", describe(b), b.url);
     if !cfg.provider.tier.is_empty() {
         println!("速度：{}", if cfg.provider.tier == config::STANDARD { "普通" } else { "快速" });
     }
     match (cfg.duplex(), cfg.transcriber()) {
-        (Some(l), _) => println!("语音：持续聆听，{}，{}，{}", l.model, l.url, key(&l.key_env)),
+        (Some(l), _) => println!("语音：持续聆听，{}，{}，{}", l.model, l.url, key(&l.key_env, &l.url)),
         (None, Ok(Some(t))) => {
             let how = if cfg.whole() { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) } else { "持续聆听".into() };
-            println!("语音：{how}，{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env))
+            println!("语音：{how}，{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env, &t.url))
         }
         (None, Ok(None)) => println!("语音：无，仅支持文字输入"),
         (None, Err(e)) => println!("语音：{e}"),

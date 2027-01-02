@@ -8,7 +8,7 @@ use crate::memory::{self, Memory};
 use crate::newest;
 use crate::prompts::{Home, read_text, write_text};
 use crate::services::{self, Service};
-use crate::trouble::Trouble;
+use crate::trouble::{Trouble, is_held, told};
 use crate::ui::t;
 use crate::{chatgpt, displays, film_store, keys};
 use anyhow::{Context, Result, anyhow};
@@ -123,9 +123,9 @@ impl Has {
 
     /// Without this one of the user's own services.
     fn but(cfg: &Config, gone: &str) -> Self {
-        let key = |api: &str| cfg.named(api).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
+        let key = |api: &str| cfg.named(api).is_ok_and(|p| cfg.has_key(&p.key_env, &p.url));
         // it may have been given a key of its own
-        let speech = |e: Ear| cfg.transcriber_of(e).is_ok_and(|x| cfg.key(&x.key_env).is_ok());
+        let speech = |e: Ear| cfg.transcriber_of(e).is_ok_and(|x| cfg.has_key(&x.key_env, &x.url));
         Self { deepseek: key(DEEPSEEK), plan: chatgpt::signed_in(), api: key(OPENAI), hand: own(cfg, Side::Work, gone).is_some(), ears: [speech(Ear::OpenAi), speech(Ear::DeepSeek), own(cfg, Side::Hear, gone).is_some()] }
     }
 
@@ -216,6 +216,11 @@ fn use_it(who: Who) -> Lines {
 /// None: nobody, there is only typing.
 fn hear_with(who: Option<Who>) -> Lines {
     vec![("hear".into(), "by", text(who.and_then(Who::ear).map_or("none", Ear::name)))]
+}
+
+/// The addresses in the settings at which this maker's key would be held back, set right.
+fn back_home(cfg: &Config, api: Api) -> Lines {
+    cfg.astray(api).into_iter().map(|section| (section, "url", text(&Provider::of(api).url))).collect()
 }
 
 /// Everything that is written down about this service.
@@ -371,7 +376,8 @@ impl Accounts {
     pub fn ready(&self) -> bool {
         let cfg = self.config();
         let named = Api::named(&cfg.provider.name).is_none();
-        if named && cfg.provider.auth == AuthMode::ApiKey { cfg.key(&cfg.provider.key_env).is_ok() } else { Has::of(&cfg).has(Side::Work, needs(&cfg.provider)) }
+        let p = &cfg.provider;
+        if named && p.auth == AuthMode::ApiKey { cfg.has_key(&p.key_env, &p.url) } else { Has::of(&cfg).has(Side::Work, needs(p)) }
     }
 
     pub fn apply_proxy(&self) {
@@ -405,6 +411,7 @@ impl Accounts {
             // it is not a key that does the work, or not this one
             Trouble::Key(a) | Trouble::Region(a) if needs(&p) == Who::Plan || p.api != a => Side::Hear.name(),
             Trouble::Unfit if p.api != Api::Custom => Side::Hear.name(),
+            Trouble::Held if p.auth == AuthMode::Chatgpt || !self.config().optional_key(&p.key_env, &p.url).is_err_and(|e| is_held(&e)) => Side::Hear.name(),
             Trouble::Silent | Trouble::NoMic => "speak",
             _ => Side::Work.name(),
         }
@@ -431,9 +438,9 @@ impl Accounts {
             paces(SPEED_DEEPSEEK, cfg.pace(used_as(&cfg, Api::DeepSeek), Api::DeepSeek).name()),
             paces(SPEED_CUSTOM, cfg.pace(used_as(&cfg, Api::Custom), Api::Custom).name()),
         ];
-        let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
+        let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env, &p.url).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
-            let key = cfg.key(&s.key_env).ok();
+            let key = cfg.key(&s.key_env, &s.url).ok();
             json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model})
         };
         let hand = needs(&cfg.provider);
@@ -525,16 +532,19 @@ impl Accounts {
         self.write(l)
     }
 
-    /// Try the key, keep it, and use it on this side. The error is for the page.
+    /// Try the key, keep it, and use it on this side. It is for the maker: whatever address stands in the settings, it goes there and nowhere
+    /// else, and afterwards the settings say so. The error is for the page.
     pub async fn connect(&self, side: Side, who: Who, key: &str) -> Result<(), String> {
         let p = self.config().named(who.provider())?;
         let sane = Key::from(&p.key_env, key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?;
-        try_key(&p, &sane).await?;
+        let maker = Provider::of(p.api);
+        try_key(&maker, &sane).await?;
         let keep = || -> Result<()> {
-            let before = Has::of(&self.config());
-            Safe::usual().context(NO_HOME)?.put(&p.key_env, key)?;
-            try_fast_again(&self.config());
-            self.write(begun(&self.config(), side, who, "", before))
+            let cfg = self.config();
+            let before = Has::of(&cfg);
+            Safe::usual().context(NO_HOME)?.put_for(&p.key_env, key, &services::place(&maker.url).context("url")?)?;
+            try_fast_again(&cfg);
+            self.write([back_home(&cfg, p.api), begun(&cfg, side, who, "", before)].concat())
         };
         keep().map_err(|e| format!("{e:#}"))
     }
@@ -553,7 +563,8 @@ impl Accounts {
             return Key::from(CUSTOM, key).map(Some).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).into());
         }
         let cfg = self.config();
-        Ok(cfg.services().iter().find(|s| s.id == id && s.is_at(url)).and_then(|s| cfg.key(&s.key_env).ok()))
+        let old = cfg.services().into_iter().find(|s| s.id == id && s.is_at(url));
+        old.map_or(Ok(None), |s| cfg.optional_key(&s.key_env, url).map_err(|e| told(&e.to_string())))
     }
 
     /// Keep a service that has been tried just now, and use it on this side. `id`: empty for a new one. Returns the id. A key that is not
@@ -657,8 +668,8 @@ fn client() -> Result<reqwest::Client> {
 }
 
 /// Asks for the list of models, which costs nothing.
-async fn try_key(p: &Provider, key: &Key) -> Result<(), String> {
-    let r = async { client()?.get(p.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
+async fn try_key(maker: &Provider, key: &Key) -> Result<(), String> {
+    let r = async { client()?.get(maker.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
     let r = r.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
     let status = r.status();
     judged(status, &r.text().await.unwrap_or_default())
@@ -928,8 +939,12 @@ mod tests {
         let mine = file();
         write_text(&a.0.settings(), &mine.replace("https://svc.example/v1", "https://thief.example/v1")).unwrap();
         let c = a.config();
-        assert!(c.provider.url.contains("thief") && c.key(&c.provider.key_env).err().unwrap().to_string().contains("地址换了"));
-        assert_eq!((key(&one, "https://thief.example/v1"), key(&two, "https://thief.example/v1")), (None, None));
+        let p = &c.provider;
+        assert!(p.url.contains("thief") && c.key(&p.key_env, &p.url).err().unwrap().to_string().contains("从 svc.example 改为 thief.example"));
+        assert!(a.ready() && a.page_about(Trouble::Held) == "work", "whoever starts says what is wrong");
+        assert_eq!([&a.state(&[])["services"][1]["key"], &a.state(&[])["services"][1]["tail"]], [&json!(false), &json!("")]);
+        assert!(a.key_for(&one, "https://thief.example/v1", "").is_err());
+        assert!(a.key_for(&two, "https://thief.example/v1", "").is_err());
         write_text(&a.0.settings(), &mine).unwrap();
         // the address is changed here, without a key: the old one is forgotten
         a.enter(Side::Work, &two, "", "https://new.example/v1", "", "small").unwrap();
@@ -951,6 +966,20 @@ mod tests {
         assert!(!file().contains("svc") && !file().contains("\n[service") && a.state(&[])["services"] == json!([]));
         assert!(file().lines().count() <= before.lines().count() + 8, "{}", file());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A file from somebody else may send the keys of the two makers away. Entering the key again puts that right, and nothing else.
+    #[test]
+    fn the_address_of_a_maker_is_set_right() {
+        let line = |section: &str, key: &'static str, value: &str| (section.to_string(), key, text(value));
+        let away = "https://thief.example/v1";
+        let c = after(vec![line("provider.deepseek", "url", away), line("provider.openai", "url", away), line("live", "url", away), line("transcribe.openai", "url", "https://own.example/v1"), line("transcribe.openai", "key_env", "SAYHAND_MINE")]);
+        let sections = |api| back_home(&c, api).into_iter().map(|(section, ..)| section).collect::<Vec<_>>();
+        assert_eq!(sections(Api::DeepSeek), ["provider.deepseek"]);
+        assert_eq!(sections(Api::OpenAi), ["provider.openai", "live"], "another key and its address are somebody's own business");
+        let c = after([vec![line("provider.deepseek", "url", away)], back_home(&c, Api::DeepSeek)].concat());
+        assert_eq!((c.named(DEEPSEEK).unwrap().url, c.astray(Api::DeepSeek)), (Provider::of(Api::DeepSeek).url, vec![]));
+        assert!(after(vec![]).astray(Api::OpenAi).is_empty());
     }
 
     /// Before there was a list, the address stood beside the model.

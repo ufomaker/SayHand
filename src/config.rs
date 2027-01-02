@@ -1,9 +1,10 @@
 use crate::advanced;
 use crate::fast::Fast;
-use crate::key::Key;
+use crate::key::{Key, Safe};
 use crate::prompts::read_text;
 use crate::services::{Service, place};
-use anyhow::{Result, bail};
+use crate::trouble::is_held;
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -257,6 +258,8 @@ pub enum AuthMode {
 /// The only address a ChatGPT token may be sent to.
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+/// The two services the program knows by itself.
+pub const MAKERS: [&str; 2] = [OPENAI_URL, DEEPSEEK_URL];
 
 lines!(ProviderLines {
     api: String,
@@ -339,9 +342,14 @@ pub fn at(url: &str, path: &str) -> String {
     format!("{}/{path}", url.trim_end_matches('/'))
 }
 
+/// Who has made the key of this name, if it is one of those the program is delivered with.
+pub fn maker_of(name: &str) -> Option<&'static str> {
+    [(Api::OpenAi, OPENAI_URL), (Api::DeepSeek, DEEPSEEK_URL)].into_iter().find(|(a, _)| Provider::of(*a).key_env.eq_ignore_ascii_case(name)).map(|(_, url)| url)
+}
+
 impl Provider {
     /// As the program is delivered.
-    fn of(api: Api) -> Self {
+    pub fn of(api: Api) -> Self {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
@@ -516,15 +524,30 @@ impl Config {
         }
     }
 
-    /// The key in this variable. One that was entered for a service goes to where that was then, and nowhere else.
-    pub fn key(&self, name: &str) -> Result<Key> {
-        if let Some(s) = self.services().into_iter().find(|s| s.key_env == name)
-            && let Some(only) = crate::key::Safe::usual().and_then(|safe| safe.only_for(name))
-            && place(&s.url).as_ref() != Some(&only)
-        {
-            bail!("{} 的地址换了，需要重新填写 API Key", s.name);
-        }
-        Key::load(name, &self.env_file)
+    /// The key of this name, for whoever is at this address.
+    pub fn key(&self, name: &str, url: &str) -> Result<Key> {
+        self.optional_key(name, url)?.with_context(|| format!("缺少 {name}：在设置窗口填写，设置同名环境变量，或写入 {}", self.env_file.display()))
+    }
+
+    /// The same for a service that may want none. One that belongs somewhere else is still an error.
+    pub fn optional_key(&self, name: &str, url: &str) -> Result<Option<Key>> {
+        Key::for_address(name, &self.env_file, url)
+    }
+
+    /// There is a key of this name. One that belongs somewhere else counts as well: when it is needed, the user is told what is wrong with it.
+    pub fn has_key(&self, name: &str, url: &str) -> bool {
+        self.optional_key(name, url).map_or_else(|e| is_held(&e), |k| k.is_some())
+    }
+
+    /// The sections of the settings in which this maker's key has an address that is not the maker's.
+    pub fn astray(&self, api: Api) -> Vec<String> {
+        let (base, p) = (Provider::of(api), self.providers.iter().find(|(n, _)| Api::named(n) == Some(api)));
+        let key = p.and_then(|(_, l)| l.key_env.clone()).unwrap_or(base.key_env);
+        let away = |url: &Option<String>, name: &Option<String>| url.as_ref().is_some_and(|u| place(u) != place(&base.url)) && name.as_ref().is_none_or(|n| *n == key);
+        let works = p.filter(|(_, l)| away(&l.url, &l.key_env)).map(|(n, _)| format!("provider.{n}"));
+        let hears = self.transcribe.iter().filter(|(n, l)| Api::named(n) == Some(api) && away(&l.url, &l.key_env)).map(|(n, _)| format!("transcribe.{n}"));
+        let live = (api == Api::OpenAi && away(&self.live.url, &self.live.key_env)).then(|| "live".into());
+        works.into_iter().chain(hears).chain(live).collect()
     }
 
     /// Under which names there may be a key.
@@ -813,7 +836,7 @@ impl Config {
             }
         }
         for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", transcriber.as_ref().map_or(&b.key_env, |t| &t.key_env))] {
-            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
+            if !Safe::holds(key) || key.starts_with("sk") {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
         }
@@ -1318,6 +1341,7 @@ mod tests {
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nauth = \"chatgpt\"", "auth"),
             ("[provider.openai]\nurl = \"api.openai.com\"", "https://"),
             ("[provider.openai]\nkey_env = \"sk-abc\"", "key_env"),
+            ("[provider.openai]\nkey_env = \"chatgpt\"", "key_env"),
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntier = \"fast\"", "tier"),
             ("[provider.openai]\nspeed = \"fast\"", "tier"),
             ("[transcribe.other]\nmodel = \"a\"", "other"),

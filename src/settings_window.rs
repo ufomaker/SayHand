@@ -595,6 +595,7 @@ impl Window {
                         Err(e) => {
                             let why = format!("{e:#}");
                             crate::say!("登录失败：{why}");
+                            crate::log::sign_in_failed(std::path::Path::new(&app.accounts().in_use().log.dir), &why);
                             json!({"say": "failed", "why": why_not(&why), "cure": if other_account(&why) { "other" } else { "again" }})
                         }
                     }

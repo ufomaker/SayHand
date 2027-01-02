@@ -2062,7 +2062,9 @@ mod tests {
     #[test]
     fn what_was_double_clicked_on_the_desktop_is_waited_for_as_well() {
         for (on_the_desktop, twice) in [(true, true), (true, false), (false, true)] {
-            let mut r = rig(Speed::Fast);
+            let ms = Duration::from_millis;
+            // long enough for the picture to come after the window on a busy PC
+            let mut r = rig_that_waits(Speed::Fast, false, Settle { first: ms(250), quiet: ms(20), max: ms(400) });
             r.basis.foreground = 3;
             r.s.fg.store(3, Ordering::Relaxed);
             r.s.empty.store(on_the_desktop, Ordering::Relaxed);

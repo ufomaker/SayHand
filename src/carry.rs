@@ -1,7 +1,7 @@
 //! Every version comes in a folder of its own, and the settings lie beside the program. One that begins in a new folder takes over what the user
-//! had set in the version before, as if it had been unpacked over it. The files come from the copy that is kept in the user's own folder. Up to
-//! 0.3.0 there was none, so after those they come from the old folder itself, if it can be found. Keys and the sign-in are in the user's own folder
-//! anyway, see `key::Safe`; only a key in a .env file beside the old settings has to come along.
+//! had set in the version before, as if it had been unpacked over it. The files come from the copy kept in the user's own folder, or from an old
+//! installation if no copy is available. Keys and the sign-in are in the user's own folder anyway, see `key::Safe`; only a key in a .env file
+//! beside the old settings has to come along.
 use crate::accounts::Accounts;
 use crate::config::Config;
 use crate::key::Safe;
@@ -105,11 +105,8 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
         Ok(())
     };
     one(Path::new(SETTINGS))?;
-    for name in entries(&from.join(PROMPTS)).iter().flat_map(|d| entries(d)) {
-        let name = name.strip_prefix(from).expect("it was found in there");
-        if edited(from, name) {
-            one(name)?;
-        }
+    for name in edited_prompts(from) {
+        one(&name)?;
     }
     Ok(())
 }
@@ -118,6 +115,14 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
 fn edited(folder: &Path, name: &Path) -> bool {
     let now = read_text(&folder.join(name));
     now.is_ok_and(|now| read_text(&folder.join(ORIGINALS).join(name)).ok().is_none_or(|was| was != now))
+}
+
+fn edited_prompts(folder: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    entries(&folder.join(PROMPTS))
+        .into_iter()
+        .flat_map(|dir| entries(&dir))
+        .map(move |path| path.strip_prefix(folder).expect("it was found in there").to_path_buf())
+        .filter(move |name| edited(folder, name))
 }
 
 fn entries(folder: &Path) -> Vec<PathBuf> {
@@ -129,7 +134,11 @@ fn latest(folders: Vec<PathBuf>) -> Option<Before> {
     let changed = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     // every run writes a file of its own into the folder with the logs
     let used = |f: &PathBuf| changed(f.join(SETTINGS)).max(changed(f.join("logs")));
-    let of_ours = |f: &PathBuf| f.join(ORIGINALS).join(SETTINGS).is_file() && edited(f, Path::new(SETTINGS));
+    let of_ours = |f: &PathBuf| {
+        f.join(ORIGINALS).join(SETTINGS).is_file()
+            && f.join(SETTINGS).is_file()
+            && (edited(f, Path::new(SETTINGS)) || edited_prompts(f).next().is_some())
+    };
     folders.into_iter().filter(of_ours).max_by_key(used).map(|f| Before { files: f.clone(), folder: f })
 }
 
@@ -198,10 +207,15 @@ mod tests {
 
     impl Place {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("sayhand-carry-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            // old versions are looked for a few folders up, and other tests have theirs in the same folder for temporary files
+            let dir = (1..UP).fold(Self::top(name), |d, _| d.join("in"));
+            let _ = std::fs::remove_dir_all(Self::top(name));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
+        }
+
+        fn top(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!("sayhand-carry-{name}-{}", std::process::id()))
         }
 
         fn home(&self, name: &str) -> Home {
@@ -221,7 +235,7 @@ mod tests {
 
     impl Drop for Place {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(self.0.ancestors().nth(UP - 1).unwrap());
         }
     }
 
@@ -289,6 +303,33 @@ mod tests {
         assert!(!new.0.join(".env").exists(), "it lies nowhere where others can read it");
         // the old one still works as it did
         is_as_before(&old);
+    }
+
+    #[test]
+    fn a_new_version_keeps_an_edited_prompt_with_or_without_a_snapshot() {
+        for (scenario, from_snapshot) in [("prompt-from-folder", false), ("prompt-from-snapshot", true)] {
+            let p = Place::new(scenario);
+            let old = p.home("installations/versions/sayhand-previous");
+            old.prepare().unwrap();
+            // The old version delivered a different hotkey, which the user never changed.
+            set(&old, "hotkeys", "talk", "\"f7\"");
+            std::fs::copy(old.settings(), old.0.join(ORIGINALS).join(SETTINGS)).unwrap();
+
+            let name = "prompts/deepseek/notes.toml";
+            let edited = format!("// mine\n{}", read_text(&old.0.join(name)).unwrap());
+            write_text(&old.0.join(name), &edited).unwrap();
+
+            if from_snapshot {
+                keep_in(&p.safe().folder().join(LAST), &old).unwrap();
+                std::fs::remove_dir_all(&old.0).unwrap();
+            }
+
+            let new = p.home("installations/versions/sayhand-next");
+            p.begin(&new);
+
+            assert!(read_text(&new.0.join(name)).unwrap() == edited, "{scenario}: the edited prompt should be copied");
+            assert_eq!(cfg(&new).hotkeys.talk, Config::delivered().hotkeys.talk, "{scenario}: the new default should apply");
+        }
     }
 
     #[test]

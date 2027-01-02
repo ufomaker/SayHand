@@ -79,7 +79,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode. If OpenAI refuses it for this account or project, the work goes on without it.
 - `small_height` (600, 0 for DeepSeek and your own API): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes; otherwise 300 to 1080. Smaller is cheaper, and small print is misread more often.
 - `keep_tokens` (20000 for GPT, 48000 for DeepSeek, 24000 for your own API): drop old screenshots when the conversation gets longer than this. DeepSeek and your own API are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
-- `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
+- `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself. `OPENAI_API_KEY` and `DEEPSEEK_API_KEY` are only sent to the official addresses; for any other address, add a custom API in the settings window.
 
 DeepSeek and your own services:
 
@@ -107,7 +107,7 @@ The settings window writes them, one section `[service.<id>]` each, as many as y
 
 - `name`: what the settings window shows.
 - `url`: the address of the service. It begins with `https://` or `http://` and usually ends with `/v1`; SayHand adds the rest. With a wrong one you will be told that it cannot connect or that nothing is there.
-- `key_env`: the name of its key, `SAYHAND_KEY_<ID>` if nothing is written. The key itself is not in this file: enter it in the settings window, or set an environment variable or a line in `.env` of this name. A key entered in the window only goes to the address it was entered for. If you change the address here, enter the key again.
+- `key_env`: the name of its key, `SAYHAND_KEY_<ID>` if nothing is written. The key itself is not in this file: enter it in the settings window, or set an environment variable or a line in `.env` of this name; the name of an environment variable has to start with `SAYHAND_`. A key goes to one address only: the one it was entered for in the window, otherwise the one it was first used with. If you change the address here, enter the key again in the settings window.
 - `model`: its model that does the work, which must be able to see images. `speech_model`: its model that writes down speech. Write the names exactly as the service does, or it will refuse them. In the settings window you can choose them from a list and test them.
 
 Which one is used: `service = "<id>"` in `[provider.custom]` with `[model] provider = "custom"` for the work, and in `[transcribe.custom]` with `[hear] by = "custom"` for speech. It can be the same one or two different ones. If there is no service with that id, the message names those there are.
@@ -189,7 +189,7 @@ These go by the estimated cost, not by the bill.
 
 ### [log]
 
-- `dir` (`"logs"`): where the logs are, relative to `settings.toml`. If the program crashes, the place in the code and the version are written into `crashes.jsonl` there, without anything you said or what was on the screen.
+- `dir` (`"logs"`): where the logs are, relative to `settings.toml`. If the program crashes, the place in the code and the version are written into `crashes.jsonl` there, without anything you said or what was on the screen. If signing in with ChatGPT fails, the reason is written into `sign-in.jsonl`.
 - `text` (false): write what was said and typed into the log.
 - `thoughts` (false): write what DeepSeek thinks into the log. That includes what is on the screen.
 - `keep_days` (14): how many days logs are kept. 0: for ever.
