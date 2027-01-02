@@ -834,8 +834,16 @@ function slider({ id, unit, per = 1, also }, picture) {
   // whatever takes the focus away ends it as well, and so does drawing it anew: then there is nothing to keep
   const keep = () => {
     held = 0;
-    if (moved && at !== state.advanced[id].value) put(id, at);
+    if (!moved) return;
     moved = false;
+    if (at !== state.advanced[id].value) put(id, at);
+  };
+  // WebKit (WKWebView) suppresses `change` when `input.value` is rewritten during `input`, and does not focus range inputs on drag.
+  const endDrag = () => {
+    removeEventListener("pointerup", endDrag, true);
+    removeEventListener("pointercancel", endDrag, true);
+    removeEventListener("mouseup", endDrag, true);
+    keep();
   };
   // it stays a little longer where it was when it was delivered, but the places beside that can be reached, too
   input.addEventListener("input", () => change(Math.abs(input.value - placeOf(usual)) < 0.8 ? usual : valueAt(Math.round(input.value))));
@@ -846,7 +854,10 @@ function slider({ id, unit, per = 1, also }, picture) {
     hold();
     change(valueAt(within(Math.round(placeOf(at)) + by)));
   });
-  input.addEventListener("pointerdown", hold);
+  input.addEventListener("pointerdown", () => {
+    hold();
+    for (const up of ["pointerup", "pointercancel", "mouseup"]) addEventListener(up, endDrag, true);
+  });
   for (const end of ["change", "keyup", "blur"]) input.addEventListener(end, keep);
   show(value);
   return [el("span", { class: "slide", style: `--usual:${placeOf(usual) / last}` }, input, el("i")), number];
