@@ -127,4 +127,69 @@ pub mod tests {
         assert!(!rs256(&n, &e, msg, &bad_sig));
         assert!(!rs256(&[1u8; 64], &e, msg, &sig));
     }
+
+    #[test]
+    fn master_key_file_persists_across_seals_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Guard {
+            dir: std::path::PathBuf,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var("SAYHAND_MASTER_KEY_FILE", v),
+                        None => std::env::remove_var("SAYHAND_MASTER_KEY_FILE"),
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("sayhand-mk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join(".master-key");
+        std::fs::write(&key_path, [0x5Au8; 32]).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _guard = Guard {
+            dir,
+            prev: std::env::var_os("SAYHAND_MASTER_KEY_FILE"),
+        };
+        unsafe { std::env::set_var("SAYHAND_MASTER_KEY_FILE", &key_path) };
+
+        let svc = CString::new("com.sayhand.master-key").unwrap();
+        let plain = b"persisted-across-rebuild-secret";
+        let (mut sealed_ptr, mut sealed_len) = (std::ptr::null_mut(), 0usize);
+        let st = unsafe {
+            crypto_bridge::sh_keychain_seal(svc.as_ptr(), false, plain.as_ptr(), plain.len(), &mut sealed_ptr, &mut sealed_len)
+        };
+        assert_eq!(st, 0);
+        assert!(!sealed_ptr.is_null());
+        let sealed = unsafe {
+            let v = std::slice::from_raw_parts(sealed_ptr, sealed_len).to_vec();
+            crypto_bridge::sh_crypto_free(sealed_ptr, sealed_len);
+            v
+        };
+        assert!(!sealed.windows(7).any(|w| w == b"rebuild"));
+
+        let (mut out_ptr, mut out_len) = (std::ptr::null_mut(), 0usize);
+        let st2 = unsafe {
+            crypto_bridge::sh_keychain_unseal(svc.as_ptr(), false, sealed.as_ptr(), sealed.len(), &mut out_ptr, &mut out_len)
+        };
+        assert_eq!(st2, 0);
+        assert!(!out_ptr.is_null());
+        let out = unsafe {
+            let v = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+            crypto_bridge::sh_crypto_free(out_ptr, out_len);
+            v
+        };
+        assert_eq!(out, plain);
+
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "master key file permissions must be tightened to 0600");
+    }
 }

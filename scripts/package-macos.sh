@@ -6,20 +6,32 @@ cd "$ROOT"
 
 PROFILE="release"
 CARGO_FLAGS="--release"
-if [[ "${1:-}" == "--debug" ]]; then
-  PROFILE="debug"
-  CARGO_FLAGS=""
-fi
+INSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --debug)
+      PROFILE="debug"
+      CARGO_FLAGS=""
+      ;;
+    --install)
+      INSTALL=1
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT/dist"
-APP_DIR="$DIST_DIR/SayHand.app"
+ICONSET="$(mktemp -d "${TMPDIR:-/tmp}/sayhand-iconset.XXXXXX")/AppIcon.iconset"
+DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sayhand-dmg.XXXXXX")"
+APP_DIR="$DMG_STAGE/SayHand.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
-ICONSET="$(mktemp -d "${TMPDIR:-/tmp}/sayhand-iconset.XXXXXX")/AppIcon.iconset"
-DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sayhand-dmg.XXXXXX")"
 ZIP_PATH="$DIST_DIR/SayHand-${VERSION}-macos-${ARCH}.zip"
 DMG_PATH="$DIST_DIR/SayHand-${VERSION}-macos-${ARCH}.dmg"
 
@@ -50,11 +62,13 @@ do
 done
 
 echo "[3/6] Assembling $APP_DIR..."
-rm -rf "$APP_DIR" "$ZIP_PATH" "$DMG_PATH"
-mkdir -p "$MACOS_DIR" "$RESOURCES"
+mkdir -p "$DIST_DIR" "$MACOS_DIR" "$RESOURCES"
+rm -rf "$DIST_DIR/SayHand.app" "$ZIP_PATH" "$DMG_PATH"
 cp "$ROOT/target/$PROFILE/sayhand" "$MACOS_DIR/sayhand"
 chmod 755 "$MACOS_DIR/sayhand"
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS/Info.plist"
 iconutil -c icns "$ICONSET" -o "$RESOURCES/AppIcon.icns"
 
 echo "[4/6] Signing SayHand.app (identity: ${SIGN_IDENTITY:--})..."
@@ -66,12 +80,22 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 unzip -t "$ZIP_PATH" >/dev/null
 
 echo "[6/6] Creating and verifying DMG package..."
-cp -R "$APP_DIR" "$DMG_STAGE/SayHand.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 hdiutil create -volname "SayHand" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
 hdiutil verify "$DMG_PATH" >/dev/null
 
+if [[ "$INSTALL" -eq 1 ]]; then
+  echo "[Install] Installing to /Applications/SayHand.app..."
+  rm -rf /Applications/SayHand.app
+  ditto "$APP_DIR" /Applications/SayHand.app
+  codesign --verify --deep --strict /Applications/SayHand.app
+fi
+
 echo ""
 echo "=== macOS Artifacts Ready ==="
-ls -lh "$APP_DIR" "$ZIP_PATH" "$DMG_PATH"
+if [[ "$INSTALL" -eq 1 ]]; then
+  ls -lh /Applications/SayHand.app "$ZIP_PATH" "$DMG_PATH"
+else
+  ls -lh "$ZIP_PATH" "$DMG_PATH"
+fi
 shasum -a 256 "$ZIP_PATH" "$DMG_PATH"

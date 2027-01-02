@@ -6,12 +6,16 @@
 #import <Security/Security.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <errno.h>
+#import <fcntl.h>
+#import <limits.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/file.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 static const uint8_t SH_SEAL_MAGIC[4] = {'S', 'H', 'M', '1'};
 static const size_t SH_KEY_LEN = 32;
@@ -349,6 +353,120 @@ static void sh_keychain_cleanup_ephemeral(void) {
     }
 }
 
+static bool sh_master_key_file_path(
+    const char *service_cstr,
+    bool ephemeral,
+    char *buf,
+    size_t cap
+) {
+    if (!service_cstr || !buf || cap == 0 || ephemeral) {
+        return false;
+    }
+    if (strcmp(service_cstr, "com.sayhand.master-key") != 0) {
+        return false;
+    }
+    const char *override_path = getenv("SAYHAND_MASTER_KEY_FILE");
+    if (override_path && override_path[0] != '\0') {
+        int n = snprintf(buf, cap, "%s", override_path);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *home = getenv("HOME");
+    if (!home || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(buf, cap, "%s/.sayhand/.master-key", home);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool sh_read_master_key_file(const char *path, uint8_t out_key[32]) {
+    if (!path || !out_key) {
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_size != (off_t)SH_KEY_LEN) {
+        close(fd);
+        return false;
+    }
+    if ((st.st_mode & 0077) != 0) {
+        (void)fchmod(fd, 0600);
+    }
+    size_t total = 0;
+    while (total < SH_KEY_LEN) {
+        ssize_t n = read(fd, out_key + total, SH_KEY_LEN - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            sh_zero(out_key, SH_KEY_LEN);
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            sh_zero(out_key, SH_KEY_LEN);
+            close(fd);
+            return false;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    return true;
+}
+
+static bool sh_write_master_key_file(const char *path, const uint8_t key[32]) {
+    if (!path || !key) {
+        return false;
+    }
+    char parent[PATH_MAX];
+    int pn = snprintf(parent, sizeof(parent), "%s", path);
+    if (pn <= 0 || (size_t)pn >= sizeof(parent)) {
+        return false;
+    }
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        if (mkdir(parent, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
+    char tmp[PATH_MAX];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        return false;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    (void)fchmod(fd, 0600);
+    size_t total = 0;
+    while (total < SH_KEY_LEN) {
+        ssize_t n = write(fd, key + total, SH_KEY_LEN - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            (void)unlink(tmp);
+            return false;
+        }
+        total += (size_t)n;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        (void)unlink(tmp);
+        return false;
+    }
+    if (close(fd) != 0) {
+        (void)unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
 static OSStatus sh_load_master_key(
     const char *service_cstr,
     bool ephemeral,
@@ -362,13 +480,22 @@ static OSStatus sh_load_master_key(
     NSString *account = [NSString stringWithUTF8String:SH_KEYCHAIN_ACCOUNT];
     if (!service) return errSecParam;
 
+    char file_path[PATH_MAX];
+    bool use_file = sh_master_key_file_path(service_cstr, ephemeral, file_path, sizeof(file_path));
+    NSString *cacheKey = use_file ? [NSString stringWithFormat:@"%@::%s", service, file_path] : service;
+
     @synchronized(sh_cache_lock()) {
         if (!bypass_cache) {
-            NSData *cached = g_key_cache[service];
+            NSData *cached = g_key_cache[cacheKey];
             if (cached && cached.length == SH_KEY_LEN) {
                 memcpy(out_key, cached.bytes, SH_KEY_LEN);
                 return errSecSuccess;
             }
+        }
+
+        if (use_file && sh_read_master_key_file(file_path, out_key)) {
+            g_key_cache[cacheKey] = [NSData dataWithBytes:out_key length:SH_KEY_LEN];
+            return errSecSuccess;
         }
 
         NSDictionary *query = @{
@@ -384,8 +511,11 @@ static OSStatus sh_load_master_key(
             NSData *data = (__bridge_transfer NSData *)result;
             if (data.length == SH_KEY_LEN) {
                 memcpy(out_key, data.bytes, SH_KEY_LEN);
-                g_key_cache[service] = data;
+                g_key_cache[cacheKey] = data;
                 if (ephemeral) [g_ephemeral_services addObject:service];
+                if (use_file) {
+                    (void)sh_write_master_key_file(file_path, out_key);
+                }
                 return errSecSuccess;
             }
             return errSecDecode;
@@ -399,6 +529,7 @@ static OSStatus sh_load_master_key(
         if (!sh_random_bytes(generated, sizeof(generated))) {
             return errSecInternalError;
         }
+        bool file_saved = use_file && sh_write_master_key_file(file_path, generated);
         NSData *keyData = [NSData dataWithBytes:generated length:sizeof(generated)];
         NSDictionary *add = @{
             (__bridge NSString *)kSecClass: (__bridge NSString *)kSecClassGenericPassword,
@@ -409,9 +540,9 @@ static OSStatus sh_load_master_key(
             (__bridge NSString *)kSecValueData: keyData,
         };
         st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
-        if (st == errSecSuccess) {
+        if (st == errSecSuccess || file_saved) {
             memcpy(out_key, generated, sizeof(generated));
-            g_key_cache[service] = keyData;
+            g_key_cache[cacheKey] = keyData;
             if (ephemeral) [g_ephemeral_services addObject:service];
             sh_zero(generated, sizeof(generated));
             return errSecSuccess;
@@ -425,8 +556,11 @@ static OSStatus sh_load_master_key(
                 NSData *data = (__bridge_transfer NSData *)result;
                 if (data.length == SH_KEY_LEN) {
                     memcpy(out_key, data.bytes, SH_KEY_LEN);
-                    g_key_cache[service] = data;
+                    g_key_cache[cacheKey] = data;
                     if (ephemeral) [g_ephemeral_services addObject:service];
+                    if (use_file) {
+                        (void)sh_write_master_key_file(file_path, out_key);
+                    }
                     return errSecSuccess;
                 }
                 return errSecDecode;
