@@ -1087,9 +1087,12 @@ typedef void (*ShMenuActionCb)(void *ctx, int32_t action_id);
 }
 
 - (void)onMenuPick:(NSMenuItem *)sender {
-    if (_action_cb) {
-        _action_cb(_ctx, (int32_t)sender.tag);
-    }
+    int32_t tag = (int32_t)sender.tag;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_action_cb) {
+            self->_action_cb(self->_ctx, tag);
+        }
+    });
 }
 @end
 
@@ -1239,6 +1242,18 @@ typedef void (*ShWebClosedCb)(void *ctx);
 }
 @end
 
+static void sh_activate_window(NSWindow *win) {
+    if (!win) return;
+    [win deminiaturize:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [[NSRunningApplication currentApplication] activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    [win orderFrontRegardless];
+    [win makeKeyAndOrderFront:nil];
+}
+
 void *sh_settings_open(
     const char *html_utf8,
     float width,
@@ -1298,6 +1313,7 @@ void *sh_settings_open(
             win.titlebarAppearsTransparent = YES;
             win.backgroundColor = [NSColor colorWithSRGBRed:0xFC/255.0 green:0xFC/255.0 blue:0xFD/255.0 alpha:1.0];
             win.releasedWhenClosed = NO;
+            win.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
             win.delegate = h;
 
             WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, cw, ch) configuration:cfg];
@@ -1309,8 +1325,7 @@ void *sh_settings_open(
             h->_window = win;
             h->_web = web;
             [web loadHTMLString:html baseURL:nil];
-            [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-            [win makeKeyAndOrderFront:nil];
+            sh_activate_window(win);
         }
     });
     return (void *)CFBridgingRetain(h);
@@ -1333,9 +1348,7 @@ void sh_settings_focus(void *ptr) {
     ShSettingsHandle *h = (__bridge ShSettingsHandle *)ptr;
     sh_on_main(^{
         if (atomic_load(&h->_closed) || !h->_window) return;
-        [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-        [h->_window deminiaturize:nil];
-        [h->_window makeKeyAndOrderFront:nil];
+        sh_activate_window(h->_window);
     });
 }
 
