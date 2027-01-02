@@ -271,6 +271,15 @@ main.advanced>header{display:none}
 .u-big.low{color:var(--bad)}
 .u-status{font-size:15px;font-weight:600;line-height:1.4;color:var(--ink)}
 .u-note{font-size:12px;line-height:1.5;color:var(--sub)}
+.u-bars{display:grid;gap:10px;margin-top:2px}
+.u-bar-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px}
+.u-bar-head b{font-size:15px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+.u-bar-head b.low{color:var(--bad)}
+.u-bar-sub{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.u-track{height:6px;border-radius:999px;background:var(--track);overflow:hidden;margin-top:5px}
+.u-fill{height:100%;border-radius:999px;background:var(--ink);transition:width .25s var(--out)}
+.u-fill.low{background:var(--bad)}
+.u-badge{display:inline-block;padding:1px 7px;border-radius:999px;background:var(--track);font-size:11px;font-weight:500;color:var(--sub);margin-left:6px;text-transform:capitalize}
 .u-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;font-size:13px;color:var(--sub)}
 .u-grid b{display:block;font-size:14px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
 .u-m{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
@@ -337,6 +346,11 @@ const WORDS = {
     uCalls: "调用次数", uCallUnit: "次", uIn: "输入 Token", uCache: "缓存命中", uOut: "输出 Token", uThought: "思考",
     uSecs: "音频时长", uSecUnit: "秒", uApiSpend: "API 费用", uPlanEquiv: "API 等价估算（非实际扣费）", uPlanEquivShort: "API 等价估算（非实际扣费）",
     uPlanLimitTitle: "ChatGPT 订阅限额（5 小时 / 每周）",
+    uPlanLimitLiveTitle: "ChatGPT 订阅限额",
+    uPlan5hLeft: "5 小时剩余", uPlanWkLeft: "每周剩余",
+    uPlanUsedPrefix: "已用", uPlanResetAt: "重置",
+    uPlanWkShort: "周", uPlanLeftWord: "剩",
+    uPlanWebShort: "官网",
     uPlanUnavail: "5 小时 / 每周剩余额度及重置时间：无法获取",
     uPlanReason: "OpenAI 官方“使用 ChatGPT 登录”接口暂未提供 5 小时/每周剩余配额及重置时间，不以 API 美元推算，也不调用非官方接口。",
     uPlanOpenWeb: "前往 ChatGPT 官网查看实时限额",
@@ -377,6 +391,11 @@ const WORDS = {
     uCalls: "Calls", uCallUnit: "calls", uIn: "Input tokens", uCache: "Cache hit", uOut: "Output tokens", uThought: "Thought",
     uSecs: "Audio duration", uSecUnit: "s", uApiSpend: "API spend", uPlanEquiv: "API-equivalent estimate (not actual billing)", uPlanEquivShort: "API equiv. est. (not billed)",
     uPlanLimitTitle: "ChatGPT plan limits (5h / weekly)",
+    uPlanLimitLiveTitle: "ChatGPT plan limits",
+    uPlan5hLeft: "5-hour remaining", uPlanWkLeft: "Weekly remaining",
+    uPlanUsedPrefix: "used", uPlanResetAt: "resets",
+    uPlanWkShort: "Wk", uPlanLeftWord: "left",
+    uPlanWebShort: "Web",
     uPlanUnavail: "5h / weekly remaining & reset time: Unavailable",
     uPlanReason: "OpenAI's official Sign in with ChatGPT API does not expose 5-hour/weekly remaining limits or reset times. Limits are not estimated from API dollars and unofficial endpoints are not used.",
     uPlanOpenWeb: "View live limits on ChatGPT",
@@ -995,7 +1014,7 @@ const PAGES = {
           el("span", {}, w("dsBal")),
           el("span", { class: "note" + (state.quota.deepseek_balance_low ? " bal-low" : "") }, state.quota.deepseek_balance_text + (state.quota.deepseek_balance_low ? " · " + w("dsLow") : "")),
           el("button", { class: "mini", onclick: () => tell("refresh_quota") }, state.quota.refreshing ? w("refreshing") : w("refresh"))),
-        el("button", { class: "row", id: "usage-nav", onclick: () => move({ page: "usage" }) },
+        el("button", { class: "row", id: "usage-nav", onclick: () => { move({ page: "usage" }); tell("refresh_quota"); } },
           el("span", {}, w("usageNav")),
           el("span", { class: "note" }, usageSummary(state.quota)),
           icon("more")),
@@ -1024,10 +1043,31 @@ const PAGES = {
       el("h1", { style: "margin-bottom:12px" }, w("usageTitle")),
       el("div", { style: "margin-bottom:12px;flex:none" }, segWide("period", pKey, [["last5h", w("p5h")], ["today", w("pToday")], ["days7", w("p7d")], ["all", w("pAll")]], (v) => move({ period: v }), "four")),
       el("div", { class: "u-scroll" },
-        showPlan && el("div", { class: "u-card", id: "plan-limit-card" },
+        showPlan && (q.plan_quota_available && q.plan_quota ? (() => {
+          const pq = q.plan_quota;
+          const barRow = (label, win, lowAt) => {
+            const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent || 0)));
+            const used = Math.max(0, Math.min(100, Math.round(win.used_percent || 0)));
+            const isLow = pq.limit_reached || rem <= lowAt;
+            const sub = `${w("uPlanUsedPrefix")} ${used}%` + (win.resets_at_text ? ` · ${state.lang === "zh" ? `${win.resets_at_text} ${w("uPlanResetAt")}` : `${w("uPlanResetAt")} ${win.resets_at_text}`}` : "");
+            return el("div", {},
+              el("div", { class: "u-bar-head" },
+                el("span", {}, label),
+                el("span", {}, el("b", { class: isLow ? "low" : "" }, `${rem}%`), " ", el("span", { class: "u-bar-sub" }, sub))),
+              el("div", { class: "u-track" }, el("div", { class: "u-fill" + (isLow ? " low" : ""), style: `width:${rem}%` })));
+          };
+          return el("div", { class: "u-card", id: "plan-limit-card" },
+            el("h3", {},
+              el("span", {}, w("uPlanLimitLiveTitle"), pq.plan_type && el("span", { class: "u-badge" }, pq.plan_type)),
+              text(w("uPlanWebShort"), () => tell("open", { what: "usage" }), { class: "u-link" })),
+            el("div", { class: "u-bars" },
+              pq.primary && barRow(w("uPlan5hLeft"), pq.primary, 15),
+              pq.secondary && barRow(w("uPlanWkLeft"), pq.secondary, 10)),
+            el("div", { class: "u-note" }, q.plan_quota_reason, q.refreshing ? ` · ${w("refreshing")}` : (q.updated_at ? ` · ${w("uUpdated")} ${q.updated_at}` : "")));
+        })() : el("div", { class: "u-card", id: "plan-limit-card" },
           el("h3", {}, el("span", {}, w("uPlanLimitTitle")), text(w("uPlanOpenWeb"), () => tell("open", { what: "usage" }), { class: "u-link" })),
           el("div", { class: "u-status" }, q.plan_quota_status || w("uPlanUnavail")),
-          el("div", { class: "u-note" }, q.plan_quota_reason || w("uPlanReason"))),
+          el("div", { class: "u-note" }, q.plan_quota_reason || w("uPlanReason")))),
         el("div", { class: "u-card" },
           el("h3", {}, el("span", {}, w("uWork"))),
           el("div", { class: "u-big" }, planPrimary ? `${fmtNum(work.calls || 0)} ${w("uCallUnit")} · ${fmtNum(workTok)} tok` : fmtUsd(work.api_usd || 0)),
@@ -1238,6 +1278,13 @@ const fmtUsd = (v) => { const n = Number(v || 0); return "$" + (n === 0 ? "0.00"
 const fmtNum = (v) => Number(v || 0).toLocaleString("en-US");
 function usageSummary(q) {
   const onPlan = state.work === "plan" || q?.provider === "chatgpt_plan";
+  if (onPlan && q?.plan_quota_available && q.plan_quota) {
+    const pq = q.plan_quota;
+    const parts = [];
+    if (pq.primary) parts.push(state.lang === "zh" ? `5h ${w("uPlanLeftWord")} ${Math.round(pq.primary.remaining_percent)}%` : `5h ${Math.round(pq.primary.remaining_percent)}%`);
+    if (pq.secondary) parts.push(state.lang === "zh" ? `${w("uPlanWkShort")}${w("uPlanLeftWord")} ${Math.round(pq.secondary.remaining_percent)}%` : `${w("uPlanWkShort")} ${Math.round(pq.secondary.remaining_percent)}%`);
+    if (parts.length) return parts.join(" · ");
+  }
   const t = q?.usage?.today;
   if (!t) return onPlan ? w("uPlanHomeTag") : "";
   const calls = (t.work?.calls || 0) + (t.voice?.calls || 0);

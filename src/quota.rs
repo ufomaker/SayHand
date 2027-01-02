@@ -35,6 +35,24 @@ pub struct BallQuota {
     pub warn: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlanWindow {
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    pub window_mins: u64,
+    pub resets_at: Option<i64>,
+    pub resets_at_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PlanQuota {
+    pub plan_type: String,
+    pub source: String,
+    pub primary: Option<PlanWindow>,
+    pub secondary: Option<PlanWindow>,
+    pub limit_reached: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Snapshot {
     pub provider: String,
@@ -48,6 +66,7 @@ pub struct Snapshot {
     pub plan_quota_available: bool,
     pub plan_quota_status: String,
     pub plan_quota_reason: String,
+    pub plan_quota: Option<PlanQuota>,
     pub currency: String,
     pub total: Option<f64>,
     pub used: Option<f64>,
@@ -118,11 +137,268 @@ pub struct DeepSeekBalance {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum CodexQuotaErr {
+    NotInstalled(String),
+    NotSignedIn(String),
+    NotChatgpt(String),
+    AccountMismatch(String),
+    Transient(String),
+}
+
+impl CodexQuotaErr {
+    fn message(&self) -> &str {
+        match self {
+            Self::NotInstalled(m)
+            | Self::NotSignedIn(m)
+            | Self::NotChatgpt(m)
+            | Self::AccountMismatch(m)
+            | Self::Transient(m) => m,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct RemoteOutcome {
     deepseek_balance: Option<DeepSeekBalance>,
     openai_official_usd: Option<f64>,
+    plan_quota: Option<PlanQuota>,
+    codex_note: Option<String>,
     permission_note: Option<String>,
     transient_error: Option<String>,
+}
+
+fn find_codex_binary() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("SAYHAND_CODEX_BIN") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("bin").join(name));
+        candidates.push(h.join(".npm-global").join("bin").join(name));
+        candidates.push(h.join(".cargo").join("bin").join(name));
+    }
+    if !cfg!(windows) {
+        candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn format_reset_ts(ts: i64, now_local: chrono::DateTime<chrono::Local>) -> Option<String> {
+    let dt = chrono::DateTime::from_timestamp(ts, 0)?.with_timezone(&chrono::Local);
+    if dt.date_naive() == now_local.date_naive() {
+        Some(dt.format("%H:%M").to_string())
+    } else {
+        Some(dt.format("%m-%d %H:%M").to_string())
+    }
+}
+
+fn parse_plan_window(v: &Value, now_local: chrono::DateTime<chrono::Local>) -> Option<PlanWindow> {
+    if !v.is_object() {
+        return None;
+    }
+    let raw_used = v.get("usedPercent").map(parse_amount_value)?;
+    let used_percent = raw_used.clamp(0.0, 100.0);
+    let remaining_percent = (100.0 - used_percent).clamp(0.0, 100.0);
+    let window_mins = v["windowDurationMins"].as_u64().unwrap_or(0);
+    let resets_at = v["resetsAt"].as_i64().filter(|ts| *ts > 0);
+    let resets_at_text = resets_at.and_then(|ts| format_reset_ts(ts, now_local));
+    Some(PlanWindow { used_percent, remaining_percent, window_mins, resets_at, resets_at_text })
+}
+
+fn parse_codex_rpc_result(
+    account_resp: &Value,
+    limits_resp: &Value,
+    sayhand_mail: Option<&str>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<PlanQuota, CodexQuotaErr> {
+    let account = &account_resp["result"]["account"];
+    let Some(acct_type) = account["type"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(CodexQuotaErr::NotSignedIn(
+            t(
+                "本机 Codex CLI 尚未登录 ChatGPT 账号，无法同步实时额度".into(),
+                "Local Codex CLI is not signed in to a ChatGPT account".into(),
+            ),
+        ));
+    };
+    if !acct_type.eq_ignore_ascii_case("chatgpt") {
+        return Err(CodexQuotaErr::NotChatgpt(
+            t(
+                "本机 Codex CLI 当前未使用 ChatGPT 订阅登录，无法同步订阅额度".into(),
+                "Local Codex CLI is not using ChatGPT subscription auth".into(),
+            ),
+        ));
+    }
+    let codex_mail = account["email"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(sh), Some(cx)) = (sayhand_mail.map(str::trim).filter(|s| !s.is_empty()), codex_mail)
+        && !sh.eq_ignore_ascii_case(cx)
+    {
+        return Err(CodexQuotaErr::AccountMismatch(t(
+            format!("本机 Codex CLI 登录账号（{cx}）与 SayHand 当前账号（{sh}）不一致，已跳过同步以避免混淆"),
+            format!("Local Codex CLI account ({cx}) does not match SayHand account ({sh}); skipped sync"),
+        )));
+    }
+
+    let result = &limits_resp["result"];
+    let limits = if result["rateLimits"].is_object() {
+        &result["rateLimits"]
+    } else if result["rateLimitsByLimitId"]["codex"].is_object() {
+        &result["rateLimitsByLimitId"]["codex"]
+    } else {
+        return Err(CodexQuotaErr::Transient(
+            t(
+                "Codex CLI 返回的额度数据格式不完整".into(),
+                "Codex CLI returned incomplete rate-limit data".into(),
+            ),
+        ));
+    };
+
+    let primary = parse_plan_window(&limits["primary"], now_local);
+    let secondary = parse_plan_window(&limits["secondary"], now_local);
+    if primary.is_none() && secondary.is_none() {
+        return Err(CodexQuotaErr::Transient(
+            t(
+                "Codex CLI 未返回 5 小时或每周限额窗口数据".into(),
+                "Codex CLI returned no 5h or weekly limit windows".into(),
+            ),
+        ));
+    }
+    let plan_type = limits["planType"]
+        .as_str()
+        .or_else(|| account["planType"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let ordinary_allowed = result["ordinaryUsageAllowed"].as_bool().unwrap_or(true);
+    let reached_type = limits["rateLimitReachedType"].as_str().is_some_and(|s| !s.is_empty());
+    let window_zero = primary.as_ref().is_some_and(|w| w.remaining_percent <= 0.0)
+        || secondary.as_ref().is_some_and(|w| w.remaining_percent <= 0.0);
+    let limit_reached = !ordinary_allowed || reached_type || window_zero;
+
+    Ok(PlanQuota {
+        plan_type,
+        source: "codex_app_server".into(),
+        primary,
+        secondary,
+        limit_reached,
+    })
+}
+
+async fn fetch_codex_plan_quota(sayhand_mail: Option<&str>) -> Result<PlanQuota, CodexQuotaErr> {
+    let Some(bin) = find_codex_binary() else {
+        return Err(CodexQuotaErr::NotInstalled(
+            t(
+                "未检测到本机 Codex CLI，无法免跳转同步 5 小时/每周剩余额度".into(),
+                "Local Codex CLI not found; cannot sync live 5h/weekly limits".into(),
+            ),
+        ));
+    };
+    let mail = sayhand_mail.map(str::to_string);
+    tokio::task::spawn_blocking(move || fetch_codex_plan_quota_sync(&bin, mail.as_deref()))
+        .await
+        .map_err(|e| CodexQuotaErr::Transient(redact_secrets(&format!("Codex 额度同步任务异常：{e}"))))?
+}
+
+fn fetch_codex_plan_quota_sync(bin: &Path, sayhand_mail: Option<&str>) -> Result<PlanQuota, CodexQuotaErr> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(bin)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CodexQuotaErr::Transient(redact_secrets(&format!("启动 Codex CLI 失败：{e}"))))?;
+
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    if let Some(out) = stdout {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let send = |stdin: &mut Option<std::process::ChildStdin>, v: Value| -> Result<(), CodexQuotaErr> {
+        let s = stdin.as_mut().ok_or_else(|| CodexQuotaErr::Transient("Codex CLI stdin 不可用".into()))?;
+        writeln!(s, "{v}")
+            .and_then(|_| s.flush())
+            .map_err(|e| CodexQuotaErr::Transient(redact_secrets(&format!("写入 Codex CLI 失败：{e}"))))
+    };
+    let wait_id = |target: i64| -> Result<Value, CodexQuotaErr> {
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(CodexQuotaErr::Transient(
+                    t("读取 Codex CLI 实时额度超时".into(), "Timed out reading live Codex CLI limits".into()),
+                ));
+            }
+            match rx.recv_timeout(rem) {
+                Ok(v) if v["id"].as_i64() == Some(target) => {
+                    if v.get("error").is_some_and(|e| !e.is_null()) {
+                        let msg = redact_secrets(&v["error"].to_string());
+                        return Err(CodexQuotaErr::Transient(t(
+                            format!("Codex CLI 返回错误：{msg}"),
+                            format!("Codex CLI RPC error: {msg}"),
+                        )));
+                    }
+                    return Ok(v);
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    return Err(CodexQuotaErr::Transient(
+                        t("读取 Codex CLI 实时额度超时或连接中断".into(), "Codex CLI RPC closed or timed out".into()),
+                    ));
+                }
+            }
+        }
+    };
+
+    let res = (|| {
+        send(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "sayhand",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+        )?;
+        let _ = wait_id(1)?;
+        send(&mut stdin, serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))?;
+        send(&mut stdin, serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "account/read", "params": {}}))?;
+        let account_resp = wait_id(2)?;
+        send(&mut stdin, serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "account/rateLimits/read", "params": {}}))?;
+        let limits_resp = wait_id(3)?;
+        parse_codex_rpc_result(&account_resp, &limits_resp, sayhand_mail, chrono::Local::now())
+    })();
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    res
 }
 
 fn http_client() -> Result<Client, String> {
@@ -340,6 +616,30 @@ fn build_ball_quota(snap: &Snapshot, show_on_ball: bool, has_openai_key: bool) -
         return None;
     }
     let updated = snap.updated_at.as_deref();
+    if snap.provider == "chatgpt_plan"
+        && let Some(pq) = &snap.plan_quota
+    {
+        let mut parts = Vec::new();
+        if let Some(p) = &pq.primary {
+            parts.push(format!("5h {:.0}%", p.remaining_percent.round()));
+        }
+        if let Some(s) = &pq.secondary {
+            parts.push(t(
+                format!("周 {:.0}%", s.remaining_percent.round()),
+                format!("Wk {:.0}%", s.remaining_percent.round()),
+            ));
+        }
+        let warn = pq.limit_reached
+            || pq.primary.as_ref().is_some_and(|w| w.remaining_percent <= 15.0)
+            || pq.secondary.as_ref().is_some_and(|w| w.remaining_percent <= 10.0)
+            || snap.deepseek_balance_low;
+        let base = if let Some(ds_bal) = &snap.deepseek_balance_text {
+            format!("{} · DS {ds_bal}", parts.join(" · "))
+        } else {
+            t(format!("订阅 {}", parts.join(" · ")), format!("Plan {}", parts.join(" · ")))
+        };
+        return Some(BallQuota { text: with_time(base, updated), warn });
+    }
     if snap.provider == "chatgpt_plan"
         && let Some(ds_bal) = &snap.deepseek_balance_text
     {
@@ -612,19 +912,6 @@ fn build_snapshot(
             snap.is_estimate = false;
             snap.delayed = false;
             snap.real_balance_available = false;
-            snap.plan_quota_available = false;
-            snap.plan_quota_status = t(
-                "5 小时 / 每周剩余额度及重置时间：无法获取",
-                "5h / weekly remaining quota & reset time: Unavailable",
-            )
-            .into();
-            snap.plan_quota_reason = t(
-                "OpenAI 官方「使用 ChatGPT 登录」(SIWC) 接口暂未提供 5 小时/每周剩余限额与重置时间；本程序不以 API 美元估算限额，也不调用非官方接口，请前往 ChatGPT 官网查看实时限额。",
-                "OpenAI's official Sign in with ChatGPT (SIWC) API does not expose 5-hour/weekly remaining limits or reset times. Limits are never estimated from API dollars and unofficial endpoints are never called; check your live allowance on ChatGPT.",
-            )
-            .into();
-            snap.real_balance_text = t("5 小时/每周限额无法获取（见官网）", "5h/weekly limits unavailable (web only)").into();
-            snap.real_balance_reason = snap.plan_quota_reason.clone();
             snap.local_used = summary.openai_usd;
             snap.today_used = summary.openai_today_usd;
             snap.used = if has_openai_key { Some(summary.openai_usd) } else { None };
@@ -635,12 +922,66 @@ fn build_snapshot(
                 snap.remaining = Some(rem.max(0.0));
                 snap.is_estimate = true;
             }
-            snap.source_label = t("ChatGPT 订阅", "ChatGPT plan").into();
-            snap.notice = t(
-                "当前使用 ChatGPT 订阅（不按 API 扣费）；5 小时/每周剩余限额及重置时间无法通过官方接口获取，美元数仅为 API 等价估算（非实际扣费），请前往 ChatGPT 官网查看实时限额。",
-                "Using ChatGPT plan (not billed as API). 5h/weekly remaining quota and reset times are unavailable via official API; any dollar figure is an API-equivalent estimate (not actual billing). Check ChatGPT web for live limits.",
-            )
-            .into();
+            if let Some(pq) = &remote.plan_quota {
+                snap.plan_quota_available = true;
+                snap.plan_quota = Some(pq.clone());
+                let mut status_parts = Vec::new();
+                if let Some(p) = &pq.primary {
+                    status_parts.push(t(
+                        format!("5h 剩 {:.0}%", p.remaining_percent.round()),
+                        format!("5h {:.0}% left", p.remaining_percent.round()),
+                    ));
+                }
+                if let Some(s) = &pq.secondary {
+                    status_parts.push(t(
+                        format!("每周剩 {:.0}%", s.remaining_percent.round()),
+                        format!("Weekly {:.0}% left", s.remaining_percent.round()),
+                    ));
+                }
+                let joined = status_parts.join(" · ");
+                snap.plan_quota_status = if pq.limit_reached {
+                    t(format!("{joined}（已达上限）"), format!("{joined} (limit reached)"))
+                } else {
+                    joined
+                };
+                snap.plan_quota_reason = t(
+                    "通过本机官方 Codex CLI 实时同步（同一 ChatGPT 账号共享池，无需跳转网页；单应用上限仍以官网为准）。",
+                    "Synced live via local official Codex CLI (shared pool for the same ChatGPT account; per-app limits remain on ChatGPT web).",
+                )
+                .into();
+                snap.real_balance_text = snap.plan_quota_status.clone();
+                snap.real_balance_reason = snap.plan_quota_reason.clone();
+                snap.source_label = t("ChatGPT 订阅 · 实时同步", "ChatGPT plan · Live").into();
+                snap.notice = t(
+                    "上方 5 小时/每周剩余额度通过本机官方 Codex CLI 实时同步；下方美元数仅为 API 等价估算（非实际扣费）。",
+                    "5h/weekly remaining limits above are synced live via local official Codex CLI; dollar figures below are API-equivalent estimates (not actual billing).",
+                )
+                .into();
+            } else {
+                snap.plan_quota_available = false;
+                snap.plan_quota = None;
+                snap.plan_quota_status = t(
+                    "5 小时 / 每周剩余额度及重置时间：无法获取",
+                    "5h / weekly remaining quota & reset time: Unavailable",
+                )
+                .into();
+                let base_reason = t(
+                    "OpenAI 官方「使用 ChatGPT 登录」(SIWC) 接口暂未提供 5 小时/每周剩余限额与重置时间；本程序不以 API 美元估算限额，也不调用非官方接口，请前往 ChatGPT 官网查看实时限额。",
+                    "OpenAI's official Sign in with ChatGPT (SIWC) API does not expose 5-hour/weekly remaining limits or reset times. Limits are never estimated from API dollars and unofficial endpoints are never called; check your live allowance on ChatGPT.",
+                );
+                snap.plan_quota_reason = match &remote.codex_note {
+                    Some(note) => format!("{note}。{base_reason}"),
+                    None => base_reason.into(),
+                };
+                snap.real_balance_text = t("5 小时/每周限额无法获取（见官网）", "5h/weekly limits unavailable (web only)").into();
+                snap.real_balance_reason = snap.plan_quota_reason.clone();
+                snap.source_label = t("ChatGPT 订阅", "ChatGPT plan").into();
+                snap.notice = t(
+                    "当前使用 ChatGPT 订阅（不按 API 扣费）；5 小时/每周剩余限额及重置时间无法通过官方接口获取，美元数仅为 API 等价估算（非实际扣费），请前往 ChatGPT 官网查看实时限额。",
+                    "Using ChatGPT plan (not billed as API). 5h/weekly remaining quota and reset times are unavailable via official API; any dollar figure is an API-equivalent estimate (not actual billing). Check ChatGPT web for live limits.",
+                )
+                .into();
+            }
         }
         _ => {
             snap.mode = "unconfigured".into();
@@ -688,6 +1029,8 @@ impl Tracker {
                 remote: RemoteOutcome {
                     deepseek_balance: None,
                     openai_official_usd: None,
+                    plan_quota: None,
+                    codex_note: None,
                     permission_note: None,
                     transient_error: None,
                 },
@@ -713,7 +1056,7 @@ impl Tracker {
         self.inner.lock().unwrap().snapshot.clone()
     }
 
-    fn load_context(folder: &Path) -> (Config, PathBuf, bool, bool, bool, Option<Key>) {
+    fn load_context(folder: &Path) -> (Config, PathBuf, bool, bool, bool, Option<String>, Option<Key>) {
         let home = crate::prompts::Home(folder.to_path_buf());
         let cfg = Config::load(&home.settings(), None, None)
             .unwrap_or_else(|_| Config::delivered())
@@ -722,8 +1065,9 @@ impl Tracker {
         let has_openai = cfg.named(OPENAI).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
         let has_deepseek = cfg.named(DEEPSEEK).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
         let has_plan = crate::chatgpt::signed_in();
+        let plan_mail = has_plan.then(crate::chatgpt::mail).flatten();
         let admin_key = load_admin_key(&cfg.env_file);
-        (cfg, costs, has_openai, has_deepseek, has_plan, admin_key)
+        (cfg, costs, has_openai, has_deepseek, has_plan, plan_mail, admin_key)
     }
 
     fn broadcast(&self, snap: &Snapshot) {
@@ -739,7 +1083,7 @@ impl Tracker {
     /// Recalculate local spend/budget immediately without hitting the network.
     pub fn sync_local(&self) {
         let folder = self.inner.lock().unwrap().folder.clone();
-        let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
+        let (cfg, costs, has_openai, has_deepseek, has_plan, _plan_mail, admin_key) = Self::load_context(&folder);
         let now_local = chrono::Local::now().naive_local();
         let today = now_local.format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
@@ -790,7 +1134,7 @@ impl Tracker {
             self.inner.lock().unwrap().folder.clone()
         };
 
-        let (cfg, costs, has_openai, has_deepseek, has_plan, admin_key) = Self::load_context(&folder);
+        let (cfg, costs, has_openai, has_deepseek, has_plan, plan_mail, admin_key) = Self::load_context(&folder);
         let now_local = chrono::Local::now().naive_local();
         let today = now_local.format("%Y-%m-%d").to_string();
         let summary = ledger::summary(&costs, Some(&cfg.budget.since), &today);
@@ -801,16 +1145,39 @@ impl Tracker {
         let mut remote = RemoteOutcome {
             deepseek_balance: None,
             openai_official_usd: None,
+            plan_quota: None,
+            codex_note: None,
             permission_note: None,
             transient_error: None,
         };
         let mut got_perm_error = false;
         let mut got_transient = false;
+        let mut preserve_plan_quota = false;
 
         let active_is_deepseek = cfg.provider.api == Api::DeepSeek && has_deepseek;
         let deepseek_in_use = has_deepseek && (active_is_deepseek || cfg.ear == Some(Ear::DeepSeek) || manual);
         let active_is_openai = (cfg.provider.api == Api::OpenAi && cfg.provider.auth == AuthMode::ApiKey && has_openai)
             || (!active_is_deepseek && has_openai);
+        let active_is_plan = (cfg.provider.api == Api::OpenAi && cfg.provider.auth == AuthMode::Chatgpt && has_plan)
+            || (!active_is_deepseek && !active_is_openai && has_plan);
+
+        if active_is_plan {
+            match fetch_codex_plan_quota(plan_mail.as_deref()).await {
+                Ok(pq) => {
+                    remote.plan_quota = Some(pq);
+                }
+                Err(CodexQuotaErr::Transient(m)) => {
+                    got_transient = true;
+                    preserve_plan_quota = true;
+                    remote.transient_error = Some(redact_secrets(&m));
+                }
+                Err(other) => {
+                    // Non-transient states (not installed / signed out / mismatched account)
+                    // must clear any stale cached plan quota rather than showing wrong data.
+                    remote.codex_note = Some(redact_secrets(other.message()));
+                }
+            }
+        }
 
         if let Ok(client) = http_client() {
             if deepseek_in_use
@@ -864,12 +1231,15 @@ impl Tracker {
                 } else {
                     st.retry_at = None;
                 }
-                // Preserve previous good remote value on transient network hiccup.
+                // Preserve previous good remote value on transient hiccup.
                 if remote.deepseek_balance.is_none() {
                     remote.deepseek_balance = st.remote.deepseek_balance.clone();
                 }
                 if remote.openai_official_usd.is_none() {
                     remote.openai_official_usd = st.remote.openai_official_usd;
+                }
+                if preserve_plan_quota && remote.plan_quota.is_none() {
+                    remote.plan_quota = st.remote.plan_quota.clone();
                 }
             } else {
                 st.consecutive_errors = 0;
@@ -939,9 +1309,10 @@ impl Tracker {
                 }
 
                 let now = tokio::time::Instant::now();
+                let due_after_call = mtime_changed && now.duration_since(last_remote) >= Duration::from_secs(15);
                 let due_retry = !perm_blocked && me.inner.lock().unwrap().retry_at.is_some_and(|t| now >= t);
                 let due_periodic = interval_s > 0 && now.duration_since(last_remote) >= Duration::from_secs(interval_s);
-                if due_retry || due_periodic {
+                if due_after_call || due_retry || due_periodic {
                     last_remote = now;
                     let _ = me.do_refresh(false).await;
                 }
@@ -992,6 +1363,8 @@ mod tests {
         let remote = RemoteOutcome {
             deepseek_balance: None,
             openai_official_usd: None,
+            plan_quota: None,
+            codex_note: None,
             permission_note: None,
             transient_error: None,
         };
@@ -1056,7 +1429,7 @@ mod tests {
 
         let mut cfg = Config::delivered();
         cfg.budget.total_usd = 10.0;
-        let remote = RemoteOutcome { deepseek_balance: None, openai_official_usd: Some(usd), permission_note: None, transient_error: None };
+        let remote = RemoteOutcome { deepseek_balance: None, openai_official_usd: Some(usd), plan_quota: None, codex_note: None, permission_note: None, transient_error: None };
         let snap = build_snapshot(&cfg, &ledger::Summary::default(), true, false, false, true, &remote, Some(("19:00:12".into(), 1)), false, None);
         assert_eq!(snap.mode, "official_costs_budget");
         assert!(snap.is_estimate);
@@ -1105,7 +1478,7 @@ mod tests {
 
         let mut cfg = Config::delivered();
         cfg.provider.api = Api::DeepSeek;
-        let remote = RemoteOutcome { deepseek_balance: Some(bal), openai_official_usd: None, permission_note: None, transient_error: None };
+        let remote = RemoteOutcome { deepseek_balance: Some(bal), openai_official_usd: None, plan_quota: None, codex_note: None, permission_note: None, transient_error: None };
         let snap = build_snapshot(&cfg, &ledger::Summary::default(), false, true, false, false, &remote, Some(("19:00:12".into(), 1)), false, None);
         assert_eq!(snap.mode, "official_balance");
         assert!(!snap.is_estimate);
@@ -1127,7 +1500,7 @@ mod tests {
         cfg.provider.auth = AuthMode::Chatgpt;
         cfg.ear = Some(Ear::DeepSeek);
         let bal = DeepSeekBalance { currency: "CNY".into(), amount: 0.85, granted: Some(0.50), display: "¥0.85".into() };
-        let remote = RemoteOutcome { deepseek_balance: Some(bal), openai_official_usd: None, permission_note: None, transient_error: None };
+        let remote = RemoteOutcome { deepseek_balance: Some(bal), openai_official_usd: None, plan_quota: None, codex_note: None, permission_note: None, transient_error: None };
         let snap = build_snapshot(&cfg, &ledger::Summary::default(), true, true, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
         assert_eq!(snap.provider, "chatgpt_plan");
         assert_eq!(snap.deepseek_balance_text.as_deref(), Some("¥0.85"));
@@ -1146,6 +1519,8 @@ mod tests {
         let remote = RemoteOutcome {
             deepseek_balance: None,
             openai_official_usd: None,
+            plan_quota: None,
+            codex_note: None,
             permission_note: None,
             transient_error: None,
         };
@@ -1175,6 +1550,8 @@ mod tests {
         let remote = RemoteOutcome {
             deepseek_balance: None,
             openai_official_usd: None,
+            plan_quota: None,
+            codex_note: None,
             permission_note: None,
             transient_error: None,
         };
@@ -1184,6 +1561,133 @@ mod tests {
         cfg.budget.total_usd = 0.0;
         let no_budget = build_snapshot(&cfg, &ledger::Summary::default(), true, false, true, false, &remote, Some(("18:30:05".into(), 1)), false, None);
         assert_eq!(no_budget.ball.as_ref().unwrap().text, "OpenAI API 真实余额无法获取 · 18:30");
+    }
+
+    #[test]
+    fn parse_codex_rpc_result_parses_matching_account_5h_and_weekly_windows() {
+        let now_local = chrono::Local::now();
+        let reset_5h = now_local.timestamp() + 3600;
+        let reset_wk = now_local.timestamp() + 86400 * 3;
+        let acct = serde_json::json!({
+            "result": { "account": { "type": "chatgpt", "email": "User@Example.com", "planType": "team" } }
+        });
+        let limits = serde_json::json!({
+            "result": {
+                "ordinaryUsageAllowed": true,
+                "rateLimits": {
+                    "planType": "team",
+                    "primary": { "usedPercent": 9, "windowDurationMins": 300, "resetsAt": reset_5h },
+                    "secondary": { "usedPercent": 3, "windowDurationMins": 10080, "resetsAt": reset_wk },
+                    "rateLimitReachedType": null
+                }
+            }
+        });
+        let pq = parse_codex_rpc_result(&acct, &limits, Some("user@example.com"), now_local).unwrap();
+        assert_eq!(pq.plan_type, "team");
+        assert_eq!(pq.source, "codex_app_server");
+        assert!(!pq.limit_reached);
+        let p = pq.primary.unwrap();
+        assert!((p.used_percent - 9.0).abs() < 1e-9);
+        assert!((p.remaining_percent - 91.0).abs() < 1e-9);
+        assert_eq!(p.window_mins, 300);
+        assert!(p.resets_at_text.is_some());
+        let s = pq.secondary.unwrap();
+        assert!((s.remaining_percent - 97.0).abs() < 1e-9);
+        assert_eq!(s.window_mins, 10080);
+        assert!(s.resets_at_text.is_some());
+    }
+
+    #[test]
+    fn parse_codex_rpc_result_rejects_mismatched_email_and_non_chatgpt() {
+        let now_local = chrono::Local::now();
+        let limits = serde_json::json!({
+            "result": {
+                "rateLimits": {
+                    "primary": { "usedPercent": 20, "windowDurationMins": 300 }
+                }
+            }
+        });
+        let mismatch = serde_json::json!({
+            "result": { "account": { "type": "chatgpt", "email": "other@example.com" } }
+        });
+        let err = parse_codex_rpc_result(&mismatch, &limits, Some("mine@example.com"), now_local).unwrap_err();
+        assert!(matches!(err, CodexQuotaErr::AccountMismatch(_)));
+        assert!(err.message().contains("other@example.com"));
+
+        let apikey = serde_json::json!({
+            "result": { "account": { "type": "apiKey" } }
+        });
+        let err2 = parse_codex_rpc_result(&apikey, &limits, Some("mine@example.com"), now_local).unwrap_err();
+        assert!(matches!(err2, CodexQuotaErr::NotChatgpt(_)));
+    }
+
+    #[test]
+    fn parse_codex_rpc_result_handles_weekly_only_pro_plan() {
+        let now_local = chrono::Local::now();
+        let acct = serde_json::json!({
+            "result": { "account": { "type": "chatgpt", "email": "pro@example.com", "planType": "pro" } }
+        });
+        let limits = serde_json::json!({
+            "result": {
+                "ordinaryUsageAllowed": true,
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "planType": "pro",
+                        "primary": null,
+                        "secondary": { "usedPercent": 100, "windowDurationMins": 10080, "resetsAt": now_local.timestamp() + 7200 }
+                    }
+                }
+            }
+        });
+        let pq = parse_codex_rpc_result(&acct, &limits, Some("pro@example.com"), now_local).unwrap();
+        assert_eq!(pq.plan_type, "pro");
+        assert!(pq.primary.is_none());
+        assert_eq!(pq.secondary.as_ref().unwrap().remaining_percent, 0.0);
+        assert!(pq.limit_reached);
+    }
+
+    #[test]
+    fn chatgpt_plan_with_live_codex_quota_populates_snapshot_and_ball() {
+        let mut cfg = Config::delivered();
+        cfg.provider.api = Api::OpenAi;
+        cfg.provider.auth = AuthMode::Chatgpt;
+        let pq = PlanQuota {
+            plan_type: "team".into(),
+            source: "codex_app_server".into(),
+            primary: Some(PlanWindow { used_percent: 9.0, remaining_percent: 91.0, window_mins: 300, resets_at: None, resets_at_text: Some("16:00".into()) }),
+            secondary: Some(PlanWindow { used_percent: 3.0, remaining_percent: 97.0, window_mins: 10080, resets_at: None, resets_at_text: Some("01-09 05:00".into()) }),
+            limit_reached: false,
+        };
+        let remote = RemoteOutcome {
+            deepseek_balance: None,
+            openai_official_usd: None,
+            plan_quota: Some(pq.clone()),
+            codex_note: None,
+            permission_note: None,
+            transient_error: None,
+        };
+        let snap = build_snapshot(&cfg, &ledger::Summary::default(), false, false, true, false, &remote, Some(("11:30:00".into(), 1)), false, None);
+        assert!(snap.plan_quota_available);
+        assert_eq!(snap.plan_quota.as_ref().unwrap().plan_type, "team");
+        assert_eq!(snap.plan_quota_status, "5h 剩 91% · 每周剩 97%");
+        assert_eq!(snap.ball.as_ref().unwrap().text, "订阅 5h 91% · 周 97% · 11:30");
+        assert!(!snap.ball.as_ref().unwrap().warn);
+
+        // Hybrid mode with DeepSeek ear shows live plan % + DS balance
+        let ds = DeepSeekBalance { currency: "CNY".into(), amount: 48.9, granted: None, display: "¥48.90".into() };
+        let hybrid_remote = RemoteOutcome { deepseek_balance: Some(ds), ..remote };
+        let hybrid = build_snapshot(&cfg, &ledger::Summary::default(), false, true, true, false, &hybrid_remote, Some(("11:30:00".into(), 1)), false, None);
+        assert_eq!(hybrid.ball.as_ref().unwrap().text, "5h 91% · 周 97% · DS ¥48.90 · 11:30");
+        assert!(!hybrid.ball.as_ref().unwrap().warn);
+
+        // Low 5h remaining triggers warning flag on ball
+        let low_pq = PlanQuota {
+            primary: Some(PlanWindow { used_percent: 90.0, remaining_percent: 10.0, window_mins: 300, resets_at: None, resets_at_text: None }),
+            ..pq
+        };
+        let low_remote = RemoteOutcome { deepseek_balance: None, openai_official_usd: None, plan_quota: Some(low_pq), codex_note: None, permission_note: None, transient_error: None };
+        let low_snap = build_snapshot(&cfg, &ledger::Summary::default(), false, false, true, false, &low_remote, Some(("11:30:00".into(), 1)), false, None);
+        assert!(low_snap.ball.as_ref().unwrap().warn);
     }
 
     #[test]
